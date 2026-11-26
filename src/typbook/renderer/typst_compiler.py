@@ -1,14 +1,19 @@
 """Discover the external Typst CLI and publish its PDF after preflight."""
 
 import os
+import re
 import shutil
 import subprocess
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
 from typbook.domain.errors import RenderError
+
+RETRY_DELAYS = (0, 0.2, 0.5, 1.0)
+ACCESS_DENIED = re.compile(r"\bos error 5\b|拒绝访问|access is denied", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -80,30 +85,43 @@ def compile_pdf(
     command = [str(compiler), "compile", "--root", str(root)]
     for directory in resolve_font_paths(font_paths):
         command.extend(("--font-path", str(directory)))
-    temporary = None
     try:
         output.parent.mkdir(parents=True, exist_ok=True)
-        # Let Typst create the PDF so Windows never has to overwrite a reserved file.
-        temporary = output.with_name(f".{output.stem}.{uuid4().hex}.tmp.pdf")
-        result = _run([*command, str(source), str(temporary)])
-        diagnostic = result.stderr.strip()
-        if result.returncode:
-            detail = diagnostic or result.stdout.strip()
-            raise RenderError(f"Typst 编译失败（退出码 {result.returncode}）\n{detail}")
-        if strict_fonts and "unknown font family" in diagnostic.casefold():
-            raise RenderError(f"Typst 缺少字体\n{diagnostic}")
-        if not temporary.is_file() or not temporary.stat().st_size:
-            raise RenderError(f"Typst 未生成非空 PDF\n{diagnostic}".rstrip())
+        for attempt, delay in enumerate(RETRY_DELAYS, start=1):
+            if delay:
+                time.sleep(delay)
+            can_retry = attempt < len(RETRY_DELAYS)
+            # Let Typst create the PDF so Windows never has to overwrite a reserved file.
+            temporary = output.with_name(f".{output.stem}.{uuid4().hex}.tmp.pdf")
+            try:
+                result = _run([*command, str(source), str(temporary)])
+                diagnostic = result.stderr.strip()
+                missing_font = strict_fonts and "unknown font family" in diagnostic.casefold()
+                if result.returncode:
+                    if can_retry and not missing_font and ACCESS_DENIED.search(diagnostic):
+                        continue
+                    detail = diagnostic or result.stdout.strip()
+                    raise RenderError(f"Typst 编译失败（退出码 {result.returncode}）\n{detail}")
+                if missing_font:
+                    raise RenderError(f"Typst 缺少字体\n{diagnostic}")
+                if not temporary.is_file() or not temporary.stat().st_size:
+                    raise RenderError(f"Typst 未生成非空 PDF\n{diagnostic}".rstrip())
 
-        warnings = [diagnostic] if diagnostic else []
-        info = _run([str(compiler), "--version"])
-        version = info.stdout.strip() if info.returncode == 0 else ""
-        if not version:
-            warnings.append(f"未能读取 Typst 版本（退出码 {info.returncode}）\n{info.stderr}".rstrip())
-        os.replace(temporary, output)
-        return CompileResult(version or "未知", tuple(warnings))
+                warnings = [diagnostic] if diagnostic else []
+                info = _run([str(compiler), "--version"])
+                version = info.stdout.strip() if info.returncode == 0 else ""
+                if not version:
+                    warnings.append(
+                        f"未能读取 Typst 版本（退出码 {info.returncode}）\n{info.stderr}".rstrip()
+                    )
+                try:
+                    os.replace(temporary, output)
+                except PermissionError:
+                    if can_retry:
+                        continue
+                    raise
+                return CompileResult(version or "未知", tuple(warnings))
+            finally:
+                temporary.unlink(missing_ok=True)
     except OSError as exc:
         raise RenderError(f"Typst 编译或写入 {output} 失败：{exc}") from exc
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)

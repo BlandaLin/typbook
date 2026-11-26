@@ -1,5 +1,6 @@
 """Shared IR values. Record IDs are allocated before insertion for bulk imports."""
 
+from datetime import UTC, datetime
 from decimal import Decimal
 from enum import StrEnum
 from typing import Annotated
@@ -30,6 +31,12 @@ class ParagraphStatus(StrEnum):
     POLISHED = "polished"
     FAILED = "failed"
     SKIPPED = "skipped"
+
+
+class OCRPageStatus(StrEnum):
+    PENDING = "pending"
+    DONE = "done"
+    FAILED = "failed"
 
 
 class PresetName(StrEnum):
@@ -89,6 +96,34 @@ class ChapterRecord(Record):
     position: NonNegativeInt
     title: str = ""
     summary: str = ""
+
+
+class OCRPageRecord(Record):
+    book_id: Name
+    page_num: PositiveInt
+    image_sha256: str = ""
+    raw_markdown: str = ""
+    cleaned_markdown: str = ""
+    status: OCRPageStatus = OCRPageStatus.PENDING
+    model: str = ""
+    input_tokens: NonNegativeInt = 0
+    output_tokens: NonNegativeInt = 0
+    cost_usd: Money = Decimal(0)
+    error_message: str = ""
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+
+class OCRProgress(Value):
+    done: NonNegativeInt = 0
+    failed: NonNegativeInt = 0
+    pending: NonNegativeInt = 0
+    input_tokens: NonNegativeInt = 0
+    output_tokens: NonNegativeInt = 0
+    cost_usd: Money = Decimal(0)
+
+    @property
+    def total_tokens(self) -> int:
+        return self.input_tokens + self.output_tokens
 
 
 class ParagraphRecord(Record):

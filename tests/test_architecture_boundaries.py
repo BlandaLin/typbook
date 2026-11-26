@@ -6,10 +6,11 @@ import pytest
 
 PACKAGE = Path(__file__).resolve().parents[1] / "src" / "typbook"
 FORBIDDEN = {
-    "domain": {"storage", "parser", "translator", "renderer", "cli"},
-    "parser": {"translator", "renderer", "cli", "httpx", "openai", "anthropic"},
-    "translator": {"parser", "renderer", "cli", "fitz", "pymupdf"},
-    "renderer": {"parser", "translator", "fitz", "pymupdf", "httpx", "openai"},
+    "domain": {"storage", "parser", "ocr", "translator", "renderer", "cli"},
+    "parser": {"ocr", "translator", "renderer", "cli", "httpx", "openai", "anthropic"},
+    "ocr": {"translator", "renderer", "cli", "parser"},
+    "translator": {"parser", "ocr", "renderer", "cli", "fitz", "pymupdf"},
+    "renderer": {"parser", "ocr", "translator", "fitz", "pymupdf", "httpx", "openai"},
 }
 
 

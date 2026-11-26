@@ -2,12 +2,17 @@
 
 **Book translation and Chinese typesetting with a local SQLite intermediate representation**
 
-Typbook 将带文本层的 PDF 拆成有角色的段落，按章翻译，再用 Typst 排成可印刷的 A5 中文阅读版。原文、术语表、各版译文和用量记录保存在本地 SQLite 文件里。可以中途退出、只重译一章，或用同一份译稿同时制作单语 PDF 和双语 Markdown。
+Typbook 将 PDF 或 Markdown 拆成有角色的段落，按章翻译，再用 Typst 排成可印刷的 A5 中文阅读版。原文、术语表、各版译文和用量记录保存在本地 SQLite 文件里。可以中途退出、只重译一章，或用同一份译稿同时制作单语 PDF 和双语 Markdown。
 
 ```mermaid
 flowchart LR
     A[带文本层的 PDF] --> P[解析层 · PyMuPDF]
+    B[Markdown] --> M[解析层 · 确定性 Markdown]
+    C[扫描 PDF] --> O[云端 OCR · 逐页保存]
+    O -->|CLI 导入| M
+    O -->|逐页检查点| DB
     P --> DB[(SQLite IR<br/>书 / 章 / 段落 / 术语 / 用量)]
+    M --> DB
     DB <--> T[翻译层 · 准备 / 初译 / 润色]
     T <--> API[聊天补全 API]
     DB --> R[渲染层 · 单语 / 双语]
@@ -61,6 +66,30 @@ uv run typbook render .\work\book.db --format markdown --output .\out\book.md
 ```
 
 `translate --chapters 1,3-5` 只处理指定章节。译稿中断后可用相同参数续跑。想先审阅样章，可在 `render` 后加 `--allow-partial`，缺译段落保留原文，摘要列出回退数。通过 `skip-chapter` 跳过的段落会从导出稿省略。数据库含多本书时用 `render --book <ID>` 选书。
+
+### 无文字层/扫描 PDF 处理
+
+**轨道 B · 导入现有 Markdown。** 用外部工具转出 UTF-8 `.md` 或 `.markdown`，然后直接导入。同一个源文件以 SHA-256 判重，明确需要覆盖时使用 `--replace`。如转换器提供 `<!-- typbook:page 12 -->` 形式的页标记，Typbook 会将页码写入段落记录。
+
+```powershell
+uv run typbook parse .\scan.md --db .\work\book.db --title '书名' --source-lang en --target-lang zh-CN
+```
+
+**轨道 C · 用 DeepSeek-OCR 逐页识别。** 默认模型是 `deepseek-ai/DeepSeek-OCR`。先离线查看目标页、可跳过页和费用估算，再配置提供兼容 `/chat/completions` 接口的视觉服务。正式运行会把目标页的 JPEG 发给该服务。
+
+```powershell
+uv run typbook ocr .\scan.pdf --db .\work\scan.db --pages 1-20 --dry-run
+$env:TYPBOOK_OCR_BASE_URL = 'https://api.siliconflow.cn/v1'
+$env:TYPBOOK_OCR_API_KEY = Read-Host 'OCR API key' -MaskInput
+uv run typbook ocr .\scan.pdf --db .\work\scan.db --pages 1-20 --export-md .\work\ocr.md
+uv run typbook status .\work\scan.db
+```
+
+每页结果即时保存，重跑会跳过成功页。用 `--retry-failed` 只补跑失败页，用 `--force` 重新识别成功页。默认将已完成页合并、清洗并导入章节和段落。`--export-md` 可保存带页码锚点的校阅稿。需要先人工校对时，加 `--no-ingest --export-md`，再用 `typbook parse` 将校订稿导入译稿库。
+
+用 `--base-url`、`--model` 和 `--api-key` 指定本次调用的配置，优先级高于 `TYPBOOK_OCR_BASE_URL`、`TYPBOOK_OCR_MODEL` 和 `TYPBOOK_OCR_API_KEY`。密钥还支持 `SILICONFLOW_API_KEY` 与 `OPENAI_API_KEY` 回退。通用视觉模型可用 `--prompt-style generic`，也可用 `--prompt` 指定文本。栅格化默认使用 150 DPI 灰度 JPEG，`--color` 切换彩色。
+
+按服务商费率设置 `--input-usd-per-1m` 和 `--output-usd-per-1m`。默认记账费率均为每百万 token 0.10 美元，离线估算按每页 1,500 输入 token 和 1,500 输出 token 计算。`--max-cost-usd` 按本次运行的已记账费用熔断。单页费用在响应后才能确定，触发熔断的最后一页可能使账面费用超过阈值。
 
 ## 预设与 DeepSeek Prefix Caching
 

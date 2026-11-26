@@ -8,6 +8,7 @@ CREATE TABLE IF NOT EXISTS books (
     source_language TEXT NOT NULL,
     target_language TEXT NOT NULL,
     brief_prepared INTEGER NOT NULL DEFAULT 0 CHECK (brief_prepared IN (0,1)),
+    ocr_ingest_sha256 TEXT NOT NULL DEFAULT '',
     profile TEXT NOT NULL CHECK (json_valid(profile))
 );
 CREATE UNIQUE INDEX IF NOT EXISTS books_source_sha ON books(source_sha256) WHERE source_sha256 <> '';
@@ -84,3 +85,21 @@ CREATE TABLE IF NOT EXISTS clean_audit_logs (
     page INTEGER CHECK (page > 0)
 );
 CREATE INDEX IF NOT EXISTS audit_book ON clean_audit_logs(book_id);
+
+CREATE TABLE IF NOT EXISTS ocr_pages (
+    id TEXT PRIMARY KEY NOT NULL,
+    book_id TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+    page_num INTEGER NOT NULL CHECK (page_num > 0),
+    image_sha256 TEXT NOT NULL DEFAULT '',
+    raw_markdown TEXT NOT NULL DEFAULT '',
+    cleaned_markdown TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL CHECK (status IN ('pending','done','failed')),
+    model TEXT NOT NULL DEFAULT '',
+    input_tokens INTEGER NOT NULL DEFAULT 0 CHECK (input_tokens >= 0),
+    output_tokens INTEGER NOT NULL DEFAULT 0 CHECK (output_tokens >= 0),
+    cost_nanousd INTEGER NOT NULL DEFAULT 0 CHECK (cost_nanousd >= 0),
+    error_message TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    UNIQUE (book_id, page_num)
+);
+CREATE INDEX IF NOT EXISTS ocr_pages_book_status_page ON ocr_pages(book_id, status, page_num);

@@ -1,0 +1,278 @@
+from hashlib import sha256
+
+import pytest
+from typer.testing import CliRunner
+
+from typbook.cli.main import app
+from typbook.domain.models import BookRecord
+from typbook.parser.markdown_parser import MarkdownBookParser, clean_grounding
+from typbook.storage.db import connect
+from typbook.storage.repository import BookRepository
+
+PARSER = MarkdownBookParser()
+
+
+def parse_markdown(text):
+    return PARSER.parse_text(text, book=BookRecord(id="test-book", title="A Markdown book"))
+
+
+def test_closing_fence_is_a_hard_boundary_and_code_stays_literal():
+    code = (
+        "````python\n"
+        "def read():\n"
+        "\n"
+        "    # <|ref|>header<|/ref|><|det|>[[0,0,1,1]]<|/det|>\n"
+        "    # <!-- typbook:page 99 -->\n"
+        "    ```\n"
+        "    return 1  \n"
+        "````"
+    )
+    parsed = parse_markdown(code + "\nRegular prose is on the next line.\n")
+    assert [p.source_text for p in parsed.paragraphs] == [code, "Regular prose is on the next line."]
+    assert parsed.clean_logs == ()
+    assert parsed.diagnostics.total_pages == 1
+    triple = "```text\nfirst\n\n  second\n```"
+    parsed = parse_markdown(triple + "\nafter the closing fence")
+    assert [p.source_text for p in parsed.paragraphs] == [triple, "after the closing fence"]
+
+
+def test_deepseek_grounding_drops_only_labelled_furniture_and_keeps_audit():
+    markdown = (
+        "<!-- typbook:page 12 -->\n"
+        "<|ref|>header<|/ref|><|det|>[[0,0,80,6]]<|/det|>\n"
+        "A running header\n"
+        "<|ref|>title<|/ref|>\n<|det|>[[0,6,80,12]]<|/det|>\n"
+        "# Chapter title\n"
+        "<|ref|>text<|/ref|><|det|>\n[[0,12,80,90]]\n<|/det|>\n"
+        "This important inter-\n"
+        "national passage includes a page number, 12.\n\n"
+        "<|ref|>page_number<|/ref|><|det|>[[5,95,10,99]]<|/det|>12\n"
+        "<|ref|>footer<|/ref|><|det|>[[12,95,50,99]]<|/det|>Footnote to the edition\n"
+    )
+    parsed = parse_markdown(markdown)
+    assert [p.role for p in parsed.paragraphs] == ["heading_1", "body"]
+    assert [p.source_text for p in parsed.paragraphs] == [
+        "Chapter title", "This important international passage includes a page number, 12.",
+    ]
+    assert [(log.rule, log.before_text, log.page) for log in parsed.clean_logs] == [
+        ("running_header", "A running header", 12),
+        ("page_number", "12", 12),
+        ("running_footer", "Footnote to the edition", 12),
+    ]
+    cleaned, logs = clean_grounding(markdown, book=parsed.book)
+    assert "<|ref|>" not in cleaned and "<|det|>" not in cleaned
+    assert logs == parsed.clean_logs
+    assert all(p.page_start == p.page_end == 12 for p in parsed.paragraphs)
+
+
+def test_grounding_preserves_untagged_structures_after_furniture():
+    furniture = "<|ref|>header<|/ref|><|det|>[[0,0,50,6]]<|/det|>\n\nRunning title\n"
+    parsed = parse_markdown(
+        furniture + "# Untagged heading\n"
+        + furniture + "Column | Value\n--- | ---\nx | y\n"
+        + furniture + "```\nliteral code\n```\n"
+        + "<|ref|>title<|/ref|><|det|>[[0,0,50,6]]<|/det|> Plain tagged title\n"
+    )
+    assert [p.source_text for p in parsed.paragraphs] == [
+        "Untagged heading", "Column | Value\n--- | ---\nx | y", "```\nliteral code\n```",
+        "Plain tagged title",
+    ]
+    assert [c.title for c in parsed.chapters] == ["Untagged heading", "Plain tagged title"]
+    assert [log.before_text for log in parsed.clean_logs] == ["Running title"] * 3
+
+
+def test_heading_footnote_blockquote_captions_and_other_markdown_boundaries():
+    parsed = parse_markdown(
+        "An untitled preface.\n\n"
+        "## A chapter\n"
+        "### A subsection\n"
+        "#### A detail\n"
+        "> A quotation\n> on two lines\n"
+        "[^note]: A footnote\n    with an indented continuation\n"
+        "Fig. 1: A caption\n\n"
+        "表 2 示例\n\n"
+        "![Diagram](diagram.jpg)\na caption under the image\n\n"
+        "Term | Meaning\n--- | ---\none | two\n"
+        "$$\nx = y + z\n$$\n"
+        "- First item\n  continued here\n- Second item\n"
+        "---\n"
+        "Ordinary text on a first line\nand a second line.\n"
+        "## Last chapter\nLast paragraph."
+    )
+    assert [chapter.title for chapter in parsed.chapters] == ["Body", "A chapter", "Last chapter"]
+    assert [p.role for p in parsed.paragraphs] == [
+        "body", "heading_2", "heading_3", "heading_4", "blockquote", "footnote",
+        "caption", "caption", "body", "caption", "body", "body", "body", "body", "body",
+        "heading_2", "body",
+    ]
+    assert [p.source_text for p in parsed.paragraphs[10:15]] == [
+        "Term | Meaning\n--- | ---\none | two", "$$\nx = y + z\n$$",
+        "- First item\n  continued here\n- Second item", "---",
+        "Ordinary text on a first line and a second line.",
+    ]
+    assert all(p.page_start is None for p in parsed.paragraphs)
+    assert all(p.chapter_id in {c.id for c in parsed.chapters} for p in parsed.paragraphs)
+
+
+def test_short_standalone_image_caption_across_a_blank_line():
+    parsed = parse_markdown(
+        "![Image](diagram.jpg)\n\nA short description.\n\n"
+        "![Another image](second.jpg)\n\nAn ordinary paragraph\nwrapped over two lines.\n"
+    )
+    assert [p.role for p in parsed.paragraphs] == ["body", "caption", "body", "body"]
+
+
+def test_notes_are_classified_before_unescaping_non_code_text():
+    code = "```text\n\\* literal code\n```"
+    parsed = parse_markdown(
+        "\\* Note text\n† Dagger note\n‡ Double dagger note\n[^1]: Numbered note\n"
+        "* bullet\n\n"
+        r"\[brackets\] \_ \(parentheses\) \- \# \* `\*` ``\_ with ` inside`` \*"
+        "\n\n" + code
+    )
+    assert [(p.role, p.source_text) for p in parsed.paragraphs] == [
+        ("footnote", "* Note text"),
+        ("footnote", "† Dagger note"),
+        ("footnote", "‡ Double dagger note"),
+        ("footnote", "[^1]: Numbered note"),
+        ("body", "* bullet"),
+        ("body", r"[brackets] _ (parentheses) - # * `\*` ``\_ with ` inside`` *"),
+        ("body", code),
+    ]
+
+
+@pytest.mark.parametrize("next_page", [2, 3])
+def test_page_anchor_continuations_require_adjacent_physical_pages(next_page):
+    parsed = parse_markdown(
+        "# Chapter\n\n"
+        "<!-- typbook:page 1 -->\n"
+        "The long passage ends with an inter-\n\n"
+        f"<!-- typbook:page {next_page} -->\n\n"
+        "national story.\n\n"
+        f"<!-- typbook:page {next_page + 1} -->\n"
+        "A separate paragraph."
+    )
+    heading, *body = parsed.paragraphs
+    assert heading.page_start is None
+    expected = [(1, 2, True), (3, 3, False)] if next_page == 2 else [
+        (1, 1, False), (3, 3, False), (4, 4, False),
+    ]
+    assert [(p.page_start, p.page_end, p.continues_from_prev) for p in body] == expected
+    assert parsed.diagnostics.cross_page_merges == int(next_page == 2)
+    if next_page == 2:
+        assert body[0].source_text == "The long passage ends with an international story."
+
+
+@pytest.mark.parametrize(
+    "left, right, expected",
+    [
+        ("The file is pri-", "vate today.", "The file is private today."),
+        ("The file is —", "private today.", "The file is — private today."),
+        ("For several rea-", "sons we paused.", "For several reasons we paused."),
+        ("They wrote Comin-", "tern on the board.", "They wrote Comintern on the board."),
+        ("She said “wait”", "-- then she left.", "She said “wait” -- then she left."),
+        ("The light faded --", "… until dawn.", "The light faded -- … until dawn."),
+        ("还未结束——", "下页继续。", "还未结束——下页继续。"),
+        ("「We chose", "Morgan.」", "「We chose Morgan.」"),
+        ("The whole council voted unanimously FOR", "Morgan.",
+         "The whole council voted unanimously FOR Morgan."),
+        ("The whole council voted at noon;", "Morgan abstained.",
+         "The whole council voted at noon; Morgan abstained."),
+    ],
+)
+def test_page_notes_follow_the_complete_blockquote(left, right, expected):
+    parsed = parse_markdown(
+        f"<!-- typbook:page 1 -->\n> {left}\n\\* Footnote\n† Another note\n"
+        f"<!-- typbook:page 2 -->\n{right}\n\nA separate paragraph."
+    )
+    quote, *notes, body = parsed.paragraphs
+    assert (quote.role, quote.source_text) == ("blockquote", expected)
+    assert (quote.page_start, quote.page_end, quote.continues_from_prev) == (1, 2, True)
+    assert [(p.role, p.source_text, p.page_start, p.position) for p in notes] == [
+        ("footnote", "* Footnote", 1, 2),
+        ("footnote", "† Another note", 1, 3),
+    ]
+    assert (body.source_text, body.page_start, body.position) == ("A separate paragraph.", 2, 4)
+    assert parsed.diagnostics.cross_page_merges == 1
+
+
+def test_capitalized_page_continuation_completes_unclosed_blockquote_before_footnote():
+    parsed = parse_markdown(
+        "<!-- typbook:page 1 -->\n> “The council named him a\n\\* Note\n"
+        "<!-- typbook:page 2 -->\nMinister before dawn.”"
+    )
+    quote, note = parsed.paragraphs
+    assert (quote.role, quote.source_text) == (
+        "blockquote", "“The council named him a Minister before dawn.”",
+    )
+    assert (quote.page_start, quote.page_end, quote.continues_from_prev) == (1, 2, True)
+    assert (note.role, note.source_text, note.page_start, note.position) == (
+        "footnote", "* Note", 1, 2,
+    )
+
+
+@pytest.mark.parametrize(
+    "left, page, right",
+    [
+        ("> A pri-", 3, "vate file."),
+        ("> She said “wait.”", 2, "then she left."),
+        ("> Her answer:", 2, "then she left."),
+        ("> Her answer", 2, "Then she left."),
+        ("> “The council named him a", 3, "Minister before dawn.”"),
+        ("> “We should wait.", 2, "Then she left."),
+        ("> The council voted at noon —", 2, "Morgan abstained."),
+        ("> A pri-\n```\ncode\n```", 2, "vate file."),
+        ("> A pri-", 2, "```\ncode\n```\nvate file."),
+    ],
+)
+def test_page_notes_do_not_bypass_continuation_boundaries(left, page, right):
+    parsed = parse_markdown(
+        f"<!-- typbook:page 1 -->\n{left}\n\\* Footnote\n<!-- typbook:page {page} -->\n{right}"
+    )
+    assert parsed.diagnostics.cross_page_merges == 0
+    assert parsed.paragraphs[0].page_end == 1
+    note = next(p for p in parsed.paragraphs if p.role == "footnote")
+    assert (note.source_text, note.page_start, note.page_end) == ("* Footnote", 1, 1)
+
+
+def test_markdown_cli_parse_replace_estimate_and_typst_render(tmp_path):
+    source = tmp_path / "book.md"
+    source.write_text("# A chapter\n\nA useful paragraph.\n\n\\* Note text\n", encoding="utf-8")
+    db = tmp_path / "output" / "book.db"
+    output = tmp_path / "rendered.typ"
+    runner = CliRunner()
+    args = [
+        "parse", str(source), "--db", str(db), "--title", "Custom title", "--author", "Author",
+        "--source-lang", "fr", "--target-lang", "zh-TW",
+    ]
+    result = runner.invoke(app, args)
+    assert result.exit_code == 0, result.output
+    renamed = tmp_path / "copy.markdown"
+    renamed.write_bytes(source.read_bytes())
+    args[1] = str(renamed)
+    duplicate = runner.invoke(app, args)
+    assert duplicate.exit_code and "already exists" in " ".join(duplicate.output.split())
+    assert runner.invoke(app, args + ["--replace"]).exit_code == 0
+    with connect(db) as conn:
+        repo = BookRepository(conn)
+        book, = repo.list_books()
+        assert (book.title, book.author, book.source_language, book.target_language) == (
+            "Custom title", "Author", "fr", "zh-TW",
+        )
+        assert book.source_sha256 == sha256(source.read_bytes()).hexdigest()
+        chapter, = repo.chapters(book.id)
+        assert [(p.role, p.source_text) for p in repo.paragraphs(chapter.id)] == [
+            ("heading_1", "A chapter"),
+            ("body", "A useful paragraph."),
+            ("footnote", "* Note text"),
+        ]
+    estimated = runner.invoke(app, ["estimate", str(db)])
+    assert estimated.exit_code == 0 and "Balanced" in estimated.output
+    rendered = runner.invoke(app, [
+        "render", str(db), "--format", "typst", "--allow-partial", "--output", str(output),
+    ])
+    assert rendered.exit_code == 0, rendered.output
+    typst = output.read_text(encoding="utf-8")
+    assert "A useful paragraph." in typst
+    assert "#fn[Note text]" in typst
+    assert r"\\\*" not in typst

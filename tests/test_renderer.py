@@ -3,6 +3,7 @@
 import os
 import re
 import subprocess
+import time
 from importlib.resources import files
 from pathlib import Path
 from unittest.mock import Mock
@@ -218,11 +219,82 @@ def test_compile_pdf_publishes_atomically(monkeypatch, tmp_path, existing):
 
 
 @pytest.mark.parametrize(
+    "failures, stderr",
+    [
+        (2, "failed to write PDF file (拒绝访问。 (os error 5))"),
+        (1, "拒绝访问"),
+        (1, "ACCESS IS DENIED"),
+        (4, "OS ERROR 5"),
+        (1, None),
+    ],
+    ids=["typst-recovers", "chinese", "english", "exhausted", "replace-recovers"],
+)
+def test_compile_pdf_retries_transient_write_errors(monkeypatch, tmp_path, failures, stderr):
+    source = tmp_path / "book.typ"
+    source.write_text("Hello", encoding="utf-8")
+    output = source.with_suffix(".pdf")
+    output.write_bytes(b"previous edition")
+    compiler = fake_executable(tmp_path / "typst.exe")
+    temporary_paths, delays, publications = [], [], []
+    replace = os.replace
+
+    def assert_no_residue():
+        assert output.read_bytes() == b"previous edition"
+        assert all(not path.exists() for path in temporary_paths)
+
+    def run(argv, **kwargs):
+        if argv[1] == "--version":
+            return subprocess.CompletedProcess(argv, 0, "typst test", "")
+        assert argv[1] == "compile"
+        assert_no_residue()
+        temporary = Path(argv[-1])
+        assert temporary.parent == output.parent
+        assert re.fullmatch(r"\.book\.[a-f0-9]{32}\.tmp\.pdf", temporary.name)
+        assert not temporary.exists() and temporary not in temporary_paths
+        temporary_paths.append(temporary)
+        if stderr is not None and len(temporary_paths) <= failures:
+            temporary.write_bytes(b"partial output")
+            return subprocess.CompletedProcess(argv, 1, "", stderr)
+        temporary.write_bytes(b"%PDF-new edition")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    def publish(temporary, destination):
+        assert temporary == temporary_paths[-1] and destination == output
+        assert output.read_bytes() == b"previous edition"
+        publications.append(temporary)
+        if stderr is None and len(publications) <= failures:
+            raise PermissionError("temporary sharing violation")
+        replace(temporary, destination)
+
+    def sleep(delay):
+        assert_no_residue()
+        delays.append(delay)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(os, "replace", publish)
+    monkeypatch.setattr(time, "sleep", sleep)
+    args = {"root": tmp_path, "compiler": compiler}
+    if failures == 4:
+        with pytest.raises(RenderError, match=stderr):
+            compile_pdf(source, output, **args)
+        assert_no_residue()
+        assert not publications
+    else:
+        assert compile_pdf(source, output, **args).version == "typst test"
+        assert output.read_bytes() == b"%PDF-new edition"
+        assert publications == (temporary_paths if stderr is None else temporary_paths[-1:])
+
+    assert delays == [0.2, 0.5, 1.0][:failures]
+    assert len(temporary_paths) == len(delays) + 1
+    assert not list(tmp_path.glob(".*.tmp.pdf"))
+
+
+@pytest.mark.parametrize(
     "exit_code, payload, stderr",
     [
         (0, b"%PDF-draft", FONT_WARNING),
         (1, b"%PDF-partial", "syntax error: unclosed delimiter"),
-        (0, b"", ""),
+        (0, b"", "Access is denied"),
         (0, None, ""),
     ],
 )
@@ -233,10 +305,12 @@ def test_failed_proof_keeps_old_pdf(monkeypatch, tmp_path, exit_code, payload, s
     output = source.with_suffix(".pdf")
     output.write_bytes(b"existing print edition")
     before = set(tmp_path.iterdir())
+    calls, delays = [], []
 
     def run(argv, **kwargs):
         if "--version" in argv:
             return subprocess.CompletedProcess(argv, 0, "typst test", "")
+        calls.append(argv)
         temp = Path(argv[-1])
         assert temp.parent == output.parent and temp != output
         assert not temp.exists()
@@ -245,12 +319,14 @@ def test_failed_proof_keeps_old_pdf(monkeypatch, tmp_path, exit_code, payload, s
         return subprocess.CompletedProcess(argv, exit_code, "", stderr)
 
     monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(time, "sleep", delays.append)
     with pytest.raises(RenderError) as error:
         compile_pdf(source, output, root=tmp_path, compiler=compiler, strict_fonts=True)
     if stderr:
         assert stderr in str(error.value)
     assert set(tmp_path.iterdir()) == before
     assert output.read_bytes() == b"existing print edition"
+    assert len(calls) == 1 and not delays
 
 
 def test_pdf_cli_accepts_font_warnings_when_requested(repo, book, db_path, tmp_path, monkeypatch):

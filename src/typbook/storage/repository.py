@@ -19,6 +19,7 @@ from typbook.domain.models import (
     PresetName,
     TranslationRunRecord,
 )
+from typbook.storage.ocr import OCRRepositoryMixin
 from typbook.storage.translation import TranslationRepositoryMixin
 
 if TYPE_CHECKING:
@@ -38,7 +39,7 @@ INSERT_LOG = """INSERT INTO clean_audit_logs (id,book_id,rule,before_text,after_
     VALUES (:id,:book_id,:rule,:before_text,:after_text,:page,:evidence_json)"""
 
 
-class BookRepository(TranslationRepositoryMixin):
+class BookRepository(OCRRepositoryMixin, TranslationRepositoryMixin):
     """Each write method commits atomically. The caller owns the connection."""
 
     def __init__(self, db: sqlite3.Connection):
@@ -72,6 +73,11 @@ class BookRepository(TranslationRepositoryMixin):
             self._insert_book(book)
         return book
 
+    def _insert_parsed_content(self, parsed: "ParseResult") -> None:
+        self.db.executemany(INSERT_CHAPTER, (c.model_dump() for c in parsed.chapters))
+        self.db.executemany(INSERT_PARAGRAPH, (p.model_dump() for p in parsed.paragraphs))
+        self.db.executemany(INSERT_LOG, (log.model_dump() for log in parsed.clean_logs))
+
     def save_parsed_book(self, parsed: "ParseResult", *, replace: bool = False) -> None:
         digest = parsed.book.source_sha256
         if not digest:
@@ -83,17 +89,16 @@ class BookRepository(TranslationRepositoryMixin):
                 elif self.db.execute("SELECT 1 FROM books WHERE source_sha256=?", (digest,)).fetchone():
                     raise StorageError(f"Source SHA256 {digest} already exists. Use --replace to overwrite.")
                 self._insert_book(parsed.book)
-                self.db.executemany(INSERT_CHAPTER, (c.model_dump() for c in parsed.chapters))
-                self.db.executemany(INSERT_PARAGRAPH, (p.model_dump() for p in parsed.paragraphs))
-                self.db.executemany(INSERT_LOG, (log.model_dump() for log in parsed.clean_logs))
+                self._insert_parsed_content(parsed)
         except sqlite3.Error as exc:
             raise StorageError(str(exc)) from exc
 
     @staticmethod
     def _book(row: sqlite3.Row) -> BookRecord:
-        return BookRecord(
-            **{**dict(row), "profile": BookProfile.model_validate_json(row["profile"])}
-        )
+        values = dict(row)
+        values.pop("ocr_ingest_sha256", None)
+        values["profile"] = BookProfile.model_validate_json(row["profile"])
+        return BookRecord(**values)
 
     def list_books(self) -> list[BookRecord]:
         return [self._book(row) for row in self.db.execute("SELECT * FROM books ORDER BY title,id")]

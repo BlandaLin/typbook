@@ -201,6 +201,7 @@ def test_scan_rejected_even_with_override_and_no_db_created(tmp_path, page_numbe
     db = tmp_path / "missing" / "scan.db"
     result = CliRunner().invoke(app, ["parse", str(source), "--db", str(db)])
     assert result.exit_code and "No usable text" in result.output and "Valid chars" in result.output
+    assert 'typbook ocr' in result.output and 'typbook parse "<file.md>"' in result.output
     assert not db.parent.exists()
 
 

@@ -30,9 +30,11 @@ def connect(
             if not create:
                 columns = {r["name"] for r in db.execute("PRAGMA table_info(paragraphs)")}
                 runs = {r["name"] for r in db.execute("PRAGMA table_info(translation_runs)")}
-                books = {r["name"] for r in db.execute("PRAGMA table_info(books)")} 
+                books = {r["name"] for r in db.execute("PRAGMA table_info(books)")}
                 if columns and (not {"text_final", "text_draft", "text_polished", "error_message"} <= columns
-                                or "reasoning_tokens" not in runs or "brief_prepared" not in books):
+                                or "reasoning_tokens" not in runs
+                                or not {"brief_prepared", "ocr_ingest_sha256"} <= books
+                                or not db.execute("PRAGMA table_info(ocr_pages)").fetchone()):
                     _migrate(db)
             yield db
         finally:
@@ -91,3 +93,5 @@ def _migrate(db: sqlite3.Connection) -> None:
 
         if books and "brief_prepared" not in books:
             db.execute("ALTER TABLE books ADD COLUMN brief_prepared INTEGER NOT NULL DEFAULT 0")
+        if books and "ocr_ingest_sha256" not in books:
+            db.execute("ALTER TABLE books ADD COLUMN ocr_ingest_sha256 TEXT NOT NULL DEFAULT ''")

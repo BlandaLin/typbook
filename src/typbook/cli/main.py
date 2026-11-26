@@ -1,17 +1,17 @@
-import re
 from collections import Counter
-from contextlib import contextmanager
 from pathlib import Path
 from time import perf_counter
 from typing import Annotated
 
 import typer
 from pydantic import TypeAdapter, ValidationError
-from rich.console import Console
+from rich.console import Console, Group
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
+from typbook.cli.common import cli_errors, errors, page_range
+from typbook.cli.ocr import ocr
 from typbook.cli.translation import (
     BookOption,
     chapters,
@@ -22,6 +22,7 @@ from typbook.cli.translation import (
 )
 from typbook.domain.errors import ScanOnlyPdfError, TypbookError
 from typbook.domain.models import ModelPricing
+from typbook.parser.markdown_parser import MarkdownBookParser
 from typbook.parser.pymupdf_parser import PyMuPDFBookParser
 from typbook.renderer.base import RenderFormat, RenderMode
 from typbook.renderer.typst_renderer import TypstRenderer
@@ -35,16 +36,6 @@ app = typer.Typer(
     add_completion=False,
 )
 console = Console()
-errors = Console(stderr=True)
-
-
-@contextmanager
-def cli_errors():
-    try:
-        yield
-    except (TypbookError, OSError, ValueError) as exc:
-        errors.print(Text(f"typbook: {exc}", style="red"))
-        raise typer.Exit(1) from exc
 
 
 @app.command()
@@ -73,6 +64,11 @@ def status(db_path: Path) -> None:
             table.add_row("Total tokens", str(usage.total_tokens))
             table.add_row("Input cache hit", f"{usage.cache_hit_rate:.2%}")
             table.add_row("Cost (USD)", f"{usage.cost_usd:.9f}")
+            ocr_progress = repo.ocr_progress(book.id)
+            if ocr_progress.done or ocr_progress.failed or ocr_progress.pending:
+                table.add_row("OCR completed pages", str(ocr_progress.done))
+                table.add_row("OCR failed pages", str(ocr_progress.failed))
+                table.add_row("OCR cost (USD)", f"{ocr_progress.cost_usd:.9f}")
             console.print(table)
 
 
@@ -128,9 +124,9 @@ def estimate(
 
 @app.command(no_args_is_help=True)
 def parse(
-    pdf_path: Path,
+    input_path: Path,
     db: Annotated[Path, typer.Option(help="Destination SQLite database.")],
-    pages: Annotated[str | None, typer.Option(help="Inclusive physical page range, e.g. 1-30.")] = None,
+    pages: Annotated[str | None, typer.Option(help="Inclusive physical or marked page range, e.g. 1-30.")] = None,
     title: str | None = None,
     author: str | None = None,
     source_lang: str = "en",
@@ -138,18 +134,20 @@ def parse(
     replace: Annotated[bool, typer.Option("--replace", help="Replace the book with the same source SHA256.")] = False,
     allow_low_text: Annotated[bool, typer.Option("--allow-low-text", help="Accept sparse readable text.")] = False,
 ) -> None:
-    """Parse a native PDF into a new or existing Phase 1 SQLite database."""
+    """Import a text-layer PDF or a UTF-8 Markdown book into SQLite."""
     start = perf_counter()
     with cli_errors():
-        scope = None
-        if pages is not None:
-            match = re.fullmatch(r"([0-9]+)-([0-9]+)", pages)
-            if not match:
-                raise ValueError("Expected --pages START-END, e.g. 1-30.")
-            scope = (int(match[1]), int(match[2]))
+        scope = page_range(pages)
+        suffix = input_path.suffix.lower()
+        if suffix == ".pdf":
+            parser = PyMuPDFBookParser()
+        elif suffix in {".md", ".markdown"}:
+            parser = MarkdownBookParser()
+        else:
+            raise ValueError("Expected a .pdf, .md or .markdown input file.")
         try:
-            parsed = PyMuPDFBookParser().parse(
-                pdf_path, pages=scope, title=title, author=author, source_lang=source_lang,
+            parsed = parser.parse(
+                input_path, pages=scope, title=title, author=author, source_lang=source_lang,
                 target_lang=target_lang, allow_low_text=allow_low_text,
             )
         except ScanOnlyPdfError as exc:
@@ -157,7 +155,12 @@ def parse(
             for page in exc.diagnostics.pages:
                 table.add_row(str(page.page), page.kind, str(page.effective_characters),
                               str(page.images), str(page.pua), str(page.replacements))
-            errors.print(Panel(table, title=str(exc), border_style="red"))
+            next_steps = Text(
+                f'Track C · Cloud OCR\n  typbook ocr "{input_path}" --db "{db}"\n'
+                'Track B · Convert the PDF to Markdown with an external tool, then run\n'
+                f'  typbook parse "<file.md>" --db "{db}"'
+            )
+            errors.print(Panel(Group(table, next_steps), title=str(exc), border_style="red"))
             raise typer.Exit(1) from exc
         if not parsed.paragraphs:
             raise TypbookError("No pages to translate in the selected range.")
@@ -188,6 +191,7 @@ app.command()(chapters)
 app.command()(skip_chapter)
 app.command()(glossary)
 app.command()(translate)
+app.command(no_args_is_help=True)(ocr)
 
 
 @app.command(no_args_is_help=True)

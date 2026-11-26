@@ -1,4 +1,5 @@
 import sqlite3
+from dataclasses import replace
 from decimal import Decimal
 
 import pytest
@@ -6,14 +7,19 @@ import pytest
 from typbook.domain.errors import StorageError
 from typbook.domain.models import (
     BookRecord,
+    ChapterRecord,
     CleanAuditRecord,
     GlossaryTerm,
+    OCRPageRecord,
+    OCRPageStatus,
     ParagraphRecord,
     ParagraphStatus,
     PresetName,
     TranslationRunRecord,
 )
+from typbook.parser.base import ParseDiagnostics, ParseResult
 from typbook.storage.db import connect, init_db
+from typbook.storage.repository import BookRepository
 
 TABLES = {
     "books",
@@ -22,6 +28,7 @@ TABLES = {
     "glossary_terms",
     "translation_runs",
     "clean_audit_logs",
+    "ocr_pages",
 }
 
 
@@ -108,3 +115,98 @@ def test_terms_audit_billing_and_cascade(repo, book):
     for table in TABLES - {"books"}:
         assert repo.db.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 0
     assert [b.id for b in repo.list_books()] == ["other"]
+
+
+def test_ocr_page_progress_upsert_and_cascade(repo):
+    book = repo.get_or_create_ocr_book(BookRecord(title="Scan", source_sha256="scan"))
+    assert repo.get_or_create_ocr_book(BookRecord(title="Other name", source_sha256="scan")) == book
+    done = OCRPageRecord(
+        book_id=book.id, page_num=3, status=OCRPageStatus.DONE, raw_markdown="Page Three",
+        input_tokens=100, output_tokens=12, cost_usd=Decimal("0.001000001"),
+    )
+    repo.upsert_ocr_page(done)
+    page2 = OCRPageRecord(
+        book_id=book.id, page_num=2, status=OCRPageStatus.FAILED, error_message="timed out"
+    )
+    repo.upsert_ocr_page(page2)
+    assert repo.ocr_page_numbers(book.id, OCRPageStatus.FAILED) == {2}
+    assert repo.ocr_page_status(book.id, 1) is None
+    progress = repo.ocr_progress(book.id, total_pages=4)
+    assert (progress.done, progress.failed, progress.pending) == (1, 1, 2)
+    assert progress.total_tokens == 112
+    assert progress.cost_usd == Decimal("0.001000001")
+    recovered = OCRPageRecord(book_id=book.id, page_num=2, status=OCRPageStatus.DONE)
+    repo.upsert_ocr_page(recovered)
+    assert repo.ocr_page_status(book.id, 2) is OCRPageStatus.DONE
+    assert [r.id for r in repo.done_ocr_pages(book.id)] == [page2.id, done.id]
+    assert not repo.upsert_ocr_page(page2, preserve_done=True)
+    assert repo.ocr_page_numbers(book.id, OCRPageStatus.DONE) == {2, 3}
+    with pytest.raises(sqlite3.IntegrityError), repo.atomic():
+        repo.db.execute(
+            "INSERT INTO ocr_pages(id,book_id,page_num,status) VALUES (?,?,0,'pending')",
+            ("invalid-page", book.id),
+        )
+    repo.delete_book(book.id)
+    assert repo.done_ocr_pages(book.id) == []
+    assert repo.ocr_progress(book.id).total_tokens == 0
+
+
+def test_ocr_table_migrates_on_writable_open(db_path):
+    with connect(db_path) as db:
+        book = BookRepository(db).create_book(BookRecord(title="Legacy", source_sha256="old"))
+        db.execute("DROP TABLE ocr_pages")
+        db.execute("ALTER TABLE books DROP COLUMN ocr_ingest_sha256")
+    with connect(db_path, read_only=True) as db:
+        repo = BookRepository(db)
+        assert repo.find_book_by_source_sha256("old") == book
+        assert repo.ocr_progress(book.id, total_pages=3).pending == 3
+        assert repo.ocr_page_numbers(book.id, OCRPageStatus.DONE) == set()
+        assert not db.execute("PRAGMA table_info(ocr_pages)").fetchone()
+    with connect(db_path) as db:
+        repo = BookRepository(db)
+        assert repo.get_book(book.id) == book
+        repo.upsert_ocr_page(OCRPageRecord(book_id=book.id, page_num=1, status=OCRPageStatus.DONE))
+    init_db(db_path)
+    with connect(db_path) as db:
+        repo = BookRepository(db)
+        assert repo.get_book(book.id) == book
+        assert repo.ocr_page_numbers(book.id, OCRPageStatus.DONE) == {1}
+
+
+def test_ocr_ingest_resumes_without_erasing_other_ir(repo, book):
+    def parsed(target, text):
+        chapter = ChapterRecord(id=f"{target.id}:c1", book_id=target.id, position=1, title="OCR")
+        paragraph = ParagraphRecord(
+            id=f"{target.id}:p1", chapter_id=chapter.id, position=1, source_text=text
+        )
+        log = CleanAuditRecord(book_id=target.id, rule="header", before_text=text, after_text="")
+        return ParseResult(target, (chapter,), (paragraph,), ParseDiagnostics(0, (), False), (log,))
+
+    with pytest.raises(StorageError, match="Existing native IR"):
+        repo.save_ocr_parse(parsed(book, "Should not overwrite"))
+    assert repo.paragraphs("c1")[0].id == "p1"
+
+    scan = repo.get_or_create_ocr_book(BookRecord(title="Scan", source_sha256="scan"))
+    manual = CleanAuditRecord(book_id=scan.id, rule="manual", before_text="a", after_text="b")
+    repo.log_cleaning(manual)
+    imported = parsed(scan, "Page One")
+    assert repo.save_ocr_parse(imported)
+    initial_chapters = repo.chapters(scan.id)
+    initial_paragraph = repo.paragraphs(initial_chapters[0].id)[0]
+    assert not repo.save_ocr_parse(parsed(scan, "Page One"))
+    assert repo.chapters(scan.id) == initial_chapters
+
+    resumed = parsed(scan, "Pages One and Two")
+    assert repo.save_ocr_parse(resumed)
+    resumed_chapter = repo.chapters(scan.id)[0]
+    resumed_paragraph = repo.paragraphs(resumed_chapter.id)[0]
+    assert resumed_chapter.id != initial_chapters[0].id
+    assert resumed_paragraph.source_text == "Pages One and Two"
+    with pytest.raises(StorageError, match="Unknown record"):
+        repo.save_draft_result(initial_paragraph.id, "已过时", "已过时")
+    assert [log.before_text for log in repo.cleaning_logs(scan.id)] == ["a", "Pages One and Two"]
+    repo.update_translation(resumed_paragraph.id, "译文", ParagraphStatus.DRAFTED)
+    assert not repo.save_ocr_parse(replace(resumed, diagnostics=ParseDiagnostics(9, (), False)))
+    with pytest.raises(StorageError, match="Existing translation work"):
+        repo.save_ocr_parse(parsed(scan, "Page Three"))
+    assert repo.paragraphs(resumed_chapter.id)[0].translation == "译文"

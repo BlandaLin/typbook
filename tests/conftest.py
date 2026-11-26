@@ -52,7 +52,9 @@ def offline(monkeypatch):
     original = type(os.environ).__getitem__
 
     def guarded(environ, key):
-        if key.upper() in ("DEEPSEEK_API_KEY", "OPENAI_API_KEY"):
+        if key.upper() in (
+            "DEEPSEEK_API_KEY", "OPENAI_API_KEY", "TYPBOOK_OCR_API_KEY", "SILICONFLOW_API_KEY",
+        ):
             raise AssertionError("Tests must supply synthetic credentials")
         return original(environ, key)
 
