@@ -1,0 +1,43 @@
+from dataclasses import dataclass
+from enum import StrEnum
+from pathlib import Path
+from typing import Protocol
+
+from typbook.storage.repository import BookRepository
+
+
+class RenderFormat(StrEnum):
+    PDF = "pdf"
+    TYPST = "typst"
+    MARKDOWN = "markdown"
+
+    @property
+    def suffix(self) -> str:
+        return {self.PDF: ".pdf", self.TYPST: ".typ", self.MARKDOWN: ".md"}[self]
+
+
+class RenderMode(StrEnum):
+    MONOLINGUAL = "monolingual"
+    BILINGUAL = "bilingual"
+
+
+@dataclass(frozen=True)
+class RenderResult:
+    output_path: Path
+    diagnostics: tuple[str, ...]
+    source_path: Path | None = None
+    chapter_count: int = 0
+    translated_count: int = 0
+    fallback_count: int = 0
+    compiler_version: str | None = None
+
+
+class BookRenderer(Protocol):
+    def render(
+        self, repository: BookRepository, book_id: str, output: Path, *,
+        format: RenderFormat | str = RenderFormat.PDF,
+        mode: RenderMode | str = RenderMode.MONOLINGUAL,
+        allow_partial: bool = False,
+    ) -> RenderResult:
+        """Export the selected book in chapter order and report render diagnostics."""
+        ...

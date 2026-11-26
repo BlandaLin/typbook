@@ -1,0 +1,373 @@
+import json
+from dataclasses import replace
+from hashlib import sha256
+from pathlib import Path
+
+import fitz
+import pytest
+from typer.testing import CliRunner
+
+from typbook.cli.main import app
+from typbook.domain.errors import ScanOnlyPdfError, StorageError, TypbookError
+from typbook.parser.pymupdf_parser import PyMuPDFBookParser
+from typbook.storage.db import connect, init_db
+from typbook.storage.repository import BookRepository
+
+FIXTURES = Path(__file__).parent / "fixtures"
+FILES = ("G01-uniform-body.pdf", "G02-many-small-spans.pdf", "G03-full-page-background.pdf",
+         "G04-mixed-page-orientation.pdf", "continuation.pdf")
+PARSER = PyMuPDFBookParser()
+
+
+def pdf(tmp_path, pages, *, toc=(), rotation=0, password=None):
+    path = tmp_path / "synthetic.pdf"
+    with fitz.open() as doc:
+        for rows in pages:
+            page = doc.new_page(width=400, height=600)
+            for x, y, text, size in rows:
+                page.insert_text((x, y), text, fontsize=size)
+            page.set_rotation(rotation)
+        if toc:
+            doc.set_toc(list(toc))
+        options = {}
+        if password:
+            options.update(encryption=fitz.PDF_ENCRYPT_AES_256, owner_pw=password, user_pw=password)
+        doc.save(path, **options)
+    return path
+
+
+def refs(para):
+    return json.loads(para.note_refs_json)
+
+
+@pytest.mark.parametrize("name", FILES)
+def test_fixture_geometry_and_repeatability(name):
+    source = FIXTURES / name
+    parsed = PARSER.parse(source)
+    assert parsed == PARSER.parse(source)
+    assert parsed.book.source_sha256 == sha256(source.read_bytes()).hexdigest()
+    pages = parsed.diagnostics.pages
+    if name == FILES[3]:
+        assert [(p.width, p.height, p.kind) for p in pages] == [(420, 595, "blank"), (595, 420, "blank")]
+        assert parsed.paragraphs == ()
+        return
+    assert all(p.kind == "body" for p in pages)
+    assert any(p.role == "body" for p in parsed.paragraphs)
+    for para in parsed.paragraphs:
+        assert para.chapter_id in {c.id for c in parsed.chapters}
+        for box in json.loads(para.bboxes_json):
+            page = pages[box["page"] - 1]
+            x0, y0, x1, y1 = box["bbox"]
+            assert 0 <= x0 < x1 <= page.width and 0 <= y0 < y1 <= page.height
+    if name == FILES[2]:
+        # The square image is letterboxed on this rectangular fixture.
+        assert pages[0].largest_image_ratio == pytest.approx(2 / 3)
+        assert pages[0].effective_characters > 20
+    if name == FILES[4]:
+        assert any("continuation remains" in p.source_text for p in parsed.paragraphs)
+
+
+def test_superscript_stays_on_its_page_and_in_its_column(tmp_path):
+    text = "A sentence in the left column"
+    edge = 40 + fitz.get_text_length(text, fontsize=12)
+    source = pdf(tmp_path, [[(40, 200, text, 12)],
+                            [(edge, 196, "7", 7), (280, 200, "Right column", 12)]])
+    parsed = PARSER.parse(source)
+    marker, = [p for p in parsed.paragraphs if refs(p)]
+    assert marker.page_start == marker.page_end == 2
+    assert marker.source_text == "7"
+    ref, = refs(marker)
+    assert (ref["page"], ref["label"], ref["resolved"]) == (2, "7", False)
+
+
+def test_detached_marker_attaches_to_unique_touching_host(tmp_path):
+    text = "Here is the host"
+    edge = 40 + fitz.get_text_length(text, fontsize=12)
+    # Write a distant block between the host and marker so MuPDF emits distinct lines.
+    source = pdf(tmp_path, [[(40, 200, text, 12), (40, 430, "Separate paragraph.", 12),
+                             (edge + 1, 196, "9", 7)]])
+    parsed = PARSER.parse(source)
+    host, = [p for p in parsed.paragraphs if refs(p)]
+    ref, = refs(host)
+    assert host.source_text == text
+    assert (ref["page"], ref["offset"], ref["resolved"]) == (1, len(text), True)
+
+
+def test_detached_marker_cannot_cross_observed_column_boundary(tmp_path):
+    text = "A long host from the left extends into the other column"
+    edge = 40 + fitz.get_text_length(text, fontsize=12)
+    rows = [(40, 140, "Left column", 12), (240, 140, "Right column", 12),
+            (40, 250, text, 12), (40, 400, "Other body.", 12), (edge, 246, "8", 7)]
+    parsed = PARSER.parse(pdf(tmp_path, [rows]))
+    marker, = [p for p in parsed.paragraphs if refs(p)]
+    assert marker.source_text == "8" and not refs(marker)[0]["resolved"]
+
+
+def test_marginals_require_distinct_physical_pages(tmp_path):
+    pages = []
+    for n in range(3):
+        rows = [(30, 50, f"Chapter 1  {12+n}", 10), (40, 250, "Main text.", 12),
+                (180, 580, str(n + 1), 9), (30, 578, "Journal", 9)]
+        if n == 0:
+            rows.extend([(40, 20, "Echo", 9), (260, 20, "Echo", 9), (240, 578, "IIV", 9)])
+        pages.append(rows)
+    parsed = PARSER.parse(pdf(tmp_path, pages))
+    text = " ".join(p.source_text for p in parsed.paragraphs)
+    assert text.count("Echo") == 2 and "IIV" in text
+    assert "Chapter" not in text and "Journal" not in text
+    for rule in ("running_header", "running_footer", "page_number"):
+        logs = [log for log in parsed.clean_logs if log.rule == rule]
+        assert [log.page for log in logs] == [1, 2, 3]
+        assert all(json.loads(log.evidence_json)["atom"] for log in logs)
+
+
+@pytest.mark.parametrize(("first", "second", "expected"), [
+    ("inter-", "national", "international"),
+    ("ordinary", "words", "ordinary words"),
+    ("term-", "Name", "term- Name"),
+])
+def test_inline_note_offset_after_join(tmp_path, first, second, expected):
+    x = 40 + fitz.get_text_length(second, fontsize=12)
+    source = pdf(tmp_path, [[(40, 160, first, 12), (40, 175, second, 12), (x, 171, "1", 7)]])
+    para, = PARSER.parse(source).paragraphs
+    assert para.source_text == expected
+    ref, = refs(para)
+    assert (ref["label"], ref["offset"], ref["page"]) == ("1", len(expected), 1)
+
+
+def test_superscript_cannot_split_year(tmp_path):
+    x = 40 + fitz.get_text_length("In 202", fontsize=12)
+    para, = PARSER.parse(pdf(tmp_path, [[(40, 160, "In 202", 12), (x, 156, "4", 7)]])).paragraphs
+    assert para.source_text == "In 2024" and refs(para) == []
+
+
+@pytest.mark.parametrize(("blank", "joined"), [(True, False), (False, True)])
+def test_continuation_requires_adjacent_physical_pages(tmp_path, blank, joined):
+    start = [(40, 490, "These six words lead into an inter-", 12)]
+    end = [(40, 140, "national chapter of this book.", 12)]
+    parsed = PARSER.parse(pdf(tmp_path, [start, [], end] if blank else [start, end]))
+    assert parsed.diagnostics.cross_page_merges == int(joined)
+    if joined:
+        para, = parsed.paragraphs
+        assert para.source_text.endswith("an international chapter of this book.")
+        assert (para.page_start, para.page_end, para.continues_from_prev) == (1, 2, True)
+        assert [b["page"] for b in json.loads(para.bboxes_json)] == [1, 2]
+    else:
+        assert [(p.page_start, p.page_end) for p in parsed.paragraphs] == [(1, 1), (3, 3)]
+
+
+@pytest.mark.parametrize(("tail", "x", "joined"), [
+    ("The sentence has more than six words", 40, True),
+    ("The sentence has more than six words.", 40, False),
+    ("Too short", 40, False),
+    ("The sentence has more than six words", 48, False),
+])
+def test_continuation_requires_length_open_sentence_and_left_edge(tmp_path, tail, x, joined):
+    source = pdf(tmp_path, [[(40, 490, tail, 12)], [(x, 100, "continues here.", 12),
+                                                    (40, 320, "Other paragraph.", 12)]])
+    assert PARSER.parse(source).diagnostics.cross_page_merges == int(joined)
+
+
+def image_pdf(tmp_path, page_number=False, body=""):
+    path = tmp_path / "raster.pdf"
+    with fitz.open() as doc:
+        page = doc.new_page()
+        pix = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 8, 8), False)
+        pix.clear_with(180)
+        page.insert_image(page.rect, pixmap=pix, keep_proportion=False)
+        if page_number:
+            page.insert_text((150, page.rect.height-15), "23")
+        if body:
+            page.insert_text((40, 150), body)
+        doc.save(path)
+    return path
+
+
+def test_full_page_raster_with_native_text_is_accepted(tmp_path):
+    source = image_pdf(tmp_path, body="Visible over the full-page image.")
+    parsed = PARSER.parse(source)
+    page, = parsed.diagnostics.pages
+    assert page.background and page.largest_image_ratio == 1 and page.kind == "body"
+    assert parsed.paragraphs[0].source_text == "Visible over the full-page image."
+
+
+@pytest.mark.parametrize("page_number", [False, True])
+def test_scan_rejected_even_with_override_and_no_db_created(tmp_path, page_number):
+    source = image_pdf(tmp_path, page_number)
+    with pytest.raises(ScanOnlyPdfError) as err:
+        PARSER.parse(source, allow_low_text=True)
+    page, = err.value.diagnostics.pages
+    assert page.effective_characters == 0 and page.background
+    db = tmp_path / "missing" / "scan.db"
+    result = CliRunner().invoke(app, ["parse", str(source), "--db", str(db)])
+    assert result.exit_code and "No usable text" in result.output and "Valid chars" in result.output
+    assert not db.parent.exists()
+
+
+def test_low_text_boundary_and_diagnostics(tmp_path):
+    rows = [[(40, 150, "a", 12)]] * 4 + [[(40, 150, "This page has twenty valid letters.", 12)]]
+    source = pdf(tmp_path, [[], *rows])
+    with pytest.raises(ScanOnlyPdfError) as err:
+        PARSER.parse(source)
+    assert err.value.diagnostics.suspected_scan_pages == (2, 3, 4, 5)
+    assert PARSER.parse(source, allow_low_text=True).diagnostics.rejected is False
+    assert len(PARSER.parse(source, pages=(1, 5)).diagnostics.pages) == 5
+
+
+def test_roles_chapters_and_note_split(tmp_path):
+    body = "This longer body provides the normal text size and column edges."
+    rows = [(40, 80, "First chapter", 12), (40, 140, body, 12), (40, 155, body, 12),
+            (60, 230, "An indented quotation.", 12), (40, 445, "Fig. 1 A sketch", 9),
+            (40, 470, "1. A first footnote", 9), (40, 482, "2. A second footnote", 9)]
+    notes = [(40, 100, "Endnotes", 18), (40, 180, "1. An endnote near the top.", 9)]
+    parsed = PARSER.parse(pdf(tmp_path, [rows, notes], toc=[[1, "First chapter", 1], [1, "Endnotes", 2]]))
+    assert [c.title for c in parsed.chapters] == ["First chapter", "Endnotes"]
+    assert [p.role.value for p in parsed.paragraphs] == [
+        "heading_1", "body", "blockquote", "caption", "footnote", "footnote", "heading_1", "endnote"]
+    assert parsed.paragraphs[-1].chapter_id == parsed.chapters[-1].id
+
+
+def test_rotated_text_uses_unrotated_source_coordinates(tmp_path):
+    source = pdf(tmp_path, [[(40, 200, "Rotated text.", 12)]], rotation=90)
+    parsed = PARSER.parse(source)
+    page, = parsed.diagnostics.pages
+    assert (page.width, page.height, page.rotation) == (400, 600, 90)
+    para, = parsed.paragraphs
+    assert para.role == "body"
+    box, = json.loads(para.bboxes_json)
+    assert box["bbox"][0] == 40 and box["bbox"][1] < 200 < box["bbox"][3]
+    with fitz.open(source) as doc:
+        assert doc[0].rotation == 90
+
+
+@pytest.mark.parametrize("pages", [(0, 1), (2, 1), (1, 3)])
+def test_invalid_page_ranges(pages):
+    with pytest.raises(TypbookError, match="Invalid page range"):
+        PARSER.parse(FIXTURES / FILES[4], pages=pages)
+
+
+def test_encrypted_source(tmp_path):
+    with pytest.raises(TypbookError, match="Encrypted"):
+        PARSER.parse(pdf(tmp_path, [[]], password="local"))
+
+
+def test_cli_parse_status_estimate_and_atomic_replace(tmp_path):
+    db = tmp_path / "nested" / "book.db"
+    path = FIXTURES / FILES[0]
+    args = ["parse", str(path), "--db", str(db), "--pages", "1-1", "--title", "Test book",
+            "--author", "Test author", "--source-lang", "de", "--target-lang", "zh-CN"]
+    runner = CliRunner()
+    result = runner.invoke(app, args)
+    assert result.exit_code == 0, result.output
+    assert "typbook estimate" in result.output and "PUA / U+FFFD" in result.output
+    for command, expected in [("status", "pending"), ("estimate", "Balanced")]:
+        result = runner.invoke(app, [command, str(db)])
+        assert result.exit_code == 0 and expected in result.output
+    duplicate = runner.invoke(app, args)
+    assert duplicate.exit_code != 0 and "already exists" in " ".join(duplicate.output.split())
+    with connect(db) as conn:
+        repo = BookRepository(conn)
+        book, = repo.list_books()
+        assert (book.author, book.source_language, book.target_language) == ("Test author", "de", "zh-CN")
+        parsed = PARSER.parse(path)
+        para, = parsed.paragraphs
+        repo.update_translation(para.id, "draft", "drafted")
+        broken = replace(parsed, paragraphs=(para.model_copy(update={"chapter_id": "missing"}),))
+        with pytest.raises(StorageError):
+            repo.save_parsed_book(broken, replace=True)
+        assert repo.get_book(book.id).title == "Test book"
+        assert repo.paragraphs(para.chapter_id)[0].translation == "draft"
+    assert runner.invoke(app, args + ["--replace"]).exit_code == 0
+    with connect(db) as conn:
+        repo = BookRepository(conn)
+        assert repo.paragraphs(para.chapter_id) == [para]
+        assert repo.cleaning_logs(book.id) == list(parsed.clean_logs)
+
+
+def test_phase_one_database_migration_preserves_rows(tmp_path):
+    db = tmp_path / "legacy.db"
+    with connect(db, create=True) as conn:
+        conn.executescript("""
+            CREATE TABLE books (id TEXT PRIMARY KEY, title, approved_title, source_language,
+                                target_language, profile);
+            CREATE TABLE chapters (id TEXT PRIMARY KEY, book_id REFERENCES books(id) ON DELETE CASCADE,
+                                  position, title, summary);
+            CREATE TABLE paragraphs (id TEXT PRIMARY KEY, chapter_id REFERENCES chapters(id),
+                position, source_text, role CHECK(role IN ('body','caption')), page_start, page_end,
+                batch_id, translation, status, preset);
+            CREATE TABLE clean_audit_logs (id TEXT PRIMARY KEY, book_id, rule, before_text, after_text, page);
+            INSERT INTO books VALUES ('old', 'Legacy book', '', 'en', 'zh-CN', '{}');
+            INSERT INTO chapters VALUES ('c', 'old', 1, 'One', '');
+            INSERT INTO paragraphs VALUES ('p', 'c', 1, 'Source', 'body', 1, 1, NULL, 'Draft', 'drafted', 'eco');
+            INSERT INTO clean_audit_logs VALUES ('log', 'old', 'rule', 'A', 'B', 1);
+        """)
+    init_db(db)
+    init_db(db)
+    with connect(db) as conn:
+        repo = BookRepository(conn)
+        book = repo.get_book("old")
+        assert (book.author, book.source_path, book.source_sha256) == ("", "", "")
+        para, = repo.paragraphs("c")
+        assert (para.translation, para.bboxes_json, para.note_refs_json, para.continues_from_prev) == (
+            "Draft", "[]", "[]", False)
+        log, = repo.cleaning_logs("old")
+        assert log.evidence_json == "{}" and log.before_text == "A"
+        conn.execute("UPDATE paragraphs SET role='inset' WHERE id='p'")
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+
+
+def test_native_unicode_cmap_and_glyph_gap(tmp_path):
+    path = tmp_path / "unicode.pdf"
+    with fitz.open() as doc:
+        page = doc.new_page()
+        page.insert_text((40, 100), "ABCDEFGH", fontsize=12)
+        font = page.get_fonts()[0][0]
+        cmap = doc.get_new_xref()
+        doc.update_object(cmap, "<<>>")
+        doc.update_stream(cmap, b"""
+            /CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapType 2 def
+            1 begincodespacerange <00> <FF> endcodespacerange
+            8 beginbfchar <41> <FB00> <42> <FB01> <43> <FB02> <44> <FB03> <45> <FB04>
+            <46> <00AD> <47> <E001> <48> <FFFD> endbfchar endcmap end end
+        """)
+        doc.xref_set_key(font, "ToUnicode", f"{cmap} 0 R")
+        page.insert_text((40, 200), "one", fontname="cour", fontsize=12)
+        page.insert_text((40 + 3 * 7.2 + 2, 200), "two", fontname="cour", fontsize=12)
+        doc.save(path)
+    parsed = PARSER.parse(path)
+    assert [p.source_text for p in parsed.paragraphs] == ["fffiflffiffl\ue001\ufffd", "one two"]
+    page, = parsed.diagnostics.pages
+    assert (page.pua, page.replacements, page.effective_characters) == (1, 1, 18)
+    assert parsed.diagnostics.pua_codepoints == (("U+E001", 1),)
+
+
+def test_outline_wraps_across_blocks_and_survives_partial_scope(tmp_path):
+    rows = [(40, 120, "A chapter", 12), (40, 370, "Ordinary narrative.", 12),
+            (40, 136, "in two lines", 12)]
+    source = pdf(tmp_path, [rows, [(40, 120, "Later narrative.", 12)]],
+                 toc=[[1, "A chapter in two lines", 1]])
+    parsed = PARSER.parse(source)
+    assert [p.role for p in parsed.paragraphs] == ["heading_1", "body", "body"]
+    assert [c.title for c in parsed.chapters] == ["A chapter in two lines"]
+    assert PARSER.parse(source, pages=(2, 2)).chapters[0].title == "A chapter in two lines"
+
+
+def test_overlap_is_inset_before_heading_or_caption(tmp_path):
+    rows = [(40, 150, "Broad body paragraph sets the width of this original block.", 12),
+            (40, 165, "Second line of the same original body block.", 12),
+            (40, 350, "Distant block.", 12), (70, 157, "Fig. 1", 16)]
+    parsed = PARSER.parse(pdf(tmp_path, [rows]))
+    inset, = [p for p in parsed.paragraphs if p.role == "inset"]
+    assert inset.source_text == "Fig. 1"
+
+
+def test_scope_uses_book_wide_furniture_and_body_size(tmp_path):
+    header = (40, 28, "Journal 11", 9)
+    pages = [[header, (40, 220, "A short chapter", 18)],
+             [header, (40, 220, "This longer ordinary body paragraph sets the book baseline.", 12)]]
+    parsed = PARSER.parse(pdf(tmp_path, pages), pages=(1, 1))
+    para, = parsed.paragraphs
+    assert (para.role, para.page_start, para.source_text) == ("heading_1", 1, "A short chapter")
+    log, = parsed.clean_logs
+    assert log.page == 1 and json.loads(log.evidence_json)["pages"] == [1, 2]
+    assert len(parsed.diagnostics.pages) == 1 and parsed.diagnostics.total_pages == 2

@@ -1,0 +1,110 @@
+"""Glyph normalization and note offsets in Python Unicode code points."""
+
+import re
+from dataclasses import dataclass, replace
+
+LIGATURES = str.maketrans({"ﬀ": "ff", "ﬁ": "fi", "ﬂ": "fl", "ﬃ": "ffi", "ﬄ": "ffl", "\xad": ""})
+MARKER = re.compile(r"(?:[0-9]{1,3}|[*†‡§])")
+
+
+@dataclass(frozen=True)
+class NoteRef:
+    label: str
+    offset: int  # insertion point in the normalized paragraph, including len(text)
+    page: int
+    bbox: tuple[float, ...]
+    resolved: bool = True
+
+
+@dataclass(frozen=True)
+class LineText:
+    raw: str
+    visible: str
+    right_edges: tuple[float, ...]
+    refs: tuple[NoteRef, ...]
+
+
+def read_spans(spans, main, page: int) -> LineText:
+    chars = []
+    edges = []
+    raised = []
+    previous_right = None
+    for span in spans:
+        is_raised = (
+            span["size"] < 0.8 * main["size"]
+            or main["origin"][1] - span["origin"][1] > 0.25 * main["size"]
+        )
+        start = len(chars)
+        for glyph in span["chars"]:
+            value = glyph["c"].translate(LIGATURES)
+            if not value:
+                previous_right = glyph["bbox"][2]
+                continue
+            left, _, right, _ = glyph["bbox"]
+            if (previous_right is not None and left - previous_right > max(1, 0.12 * span["size"])
+                    and chars and chars[-1] != " " and not value[0].isspace()):
+                chars.append(" ")
+                edges.append(previous_right)
+            for char in value:
+                if char.isspace():
+                    if not chars or chars[-1] == " ":
+                        continue
+                    char = " "
+                chars.append(char)
+                edges.append(right)
+            previous_right = right
+        if is_raised:
+            while start < len(chars) and chars[start] == " ":
+                start += 1
+            end = len(chars)
+            while end > start and chars[end - 1] == " ":
+                end -= 1
+            if end > start:
+                bbox = tuple(span["bbox"])
+                if raised and start == raised[-1][1] and chars[start].isdigit() and chars[start-1].isdigit():
+                    start, _, prior = raised.pop()
+                    bbox = (min(prior[0], bbox[0]), min(prior[1], bbox[1]),
+                            max(prior[2], bbox[2]), max(prior[3], bbox[3]))
+                raised.append((start, end, bbox))
+
+    raw = "".join(chars).rstrip()
+    visible, visible_edges, refs = [], [], []
+    cursor = 0
+    for start, end, bbox in raised:
+        label = raw[start:end]
+        if not MARKER.fullmatch(label) or raw[start-1:start].isdigit() or raw[end:end+1].isdigit():
+            continue
+        visible.extend(raw[cursor:start])
+        visible_edges.extend(edges[cursor:start])
+        if visible and visible[-1] == " " and (end == len(raw) or raw[end] == " "):
+            visible.pop()
+            visible_edges.pop()
+        refs.append(NoteRef(label, len(visible), page, bbox))
+        cursor = end
+    visible.extend(raw[cursor:])
+    visible_edges.extend(edges[cursor:len(raw)])
+    # A detached leading marker can leave a word separator at the start.
+    joined = "".join(visible)
+    trim = len(joined) - len(joined.lstrip())
+    text = joined.strip()
+    refs = [replace(ref, offset=min(len(text), max(0, ref.offset - trim))) for ref in refs]
+    return LineText(raw, text, tuple(visible_edges[trim:trim+len(text)]), tuple(refs))
+
+
+def cjk(char: str) -> bool:
+    return ("\u3000" <= char <= "\u30ff" or "\u3400" <= char <= "\u9fff"
+            or "\uac00" <= char <= "\ud7af" or "\uf900" <= char <= "\ufaff"
+            or "\U00020000" <= char <= "\U000323af" or "\uff00" <= char <= "\uffef")
+
+
+def join_text(left, left_refs, right, right_refs):
+    """Choose the actual prefix first, then translate both sets of insertion points."""
+    if re.search(r"[A-Za-z]-$", left) and re.match(r"[a-z]", right):
+        prefix = left[:-1]
+    elif left and right and not (cjk(left[-1]) and cjk(right[0])):
+        prefix = left + " "
+    else:
+        prefix = left
+    refs = [replace(ref, offset=min(ref.offset, len(prefix))) for ref in left_refs]
+    refs.extend(replace(ref, offset=len(prefix) + ref.offset) for ref in right_refs)
+    return prefix + right, refs

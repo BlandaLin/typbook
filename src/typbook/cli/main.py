@@ -1,0 +1,234 @@
+import re
+from collections import Counter
+from contextlib import contextmanager
+from pathlib import Path
+from time import perf_counter
+from typing import Annotated
+
+import typer
+from pydantic import TypeAdapter, ValidationError
+from rich.console import Console
+from rich.panel import Panel
+from rich.table import Table
+from rich.text import Text
+
+from typbook.cli.translation import (
+    BookOption,
+    chapters,
+    glossary,
+    selected_book,
+    skip_chapter,
+    translate,
+)
+from typbook.domain.errors import ScanOnlyPdfError, TypbookError
+from typbook.domain.models import ModelPricing
+from typbook.parser.pymupdf_parser import PyMuPDFBookParser
+from typbook.renderer.base import RenderFormat, RenderMode
+from typbook.renderer.typst_renderer import TypstRenderer
+from typbook.storage.db import connect, init_db
+from typbook.storage.repository import BookRepository
+from typbook.translator.pricing import estimate_book
+
+app = typer.Typer(
+    help="Parse, translate, and typeset books through a local SQLite IR.",
+    no_args_is_help=True,
+    add_completion=False,
+)
+console = Console()
+errors = Console(stderr=True)
+
+
+@contextmanager
+def cli_errors():
+    try:
+        yield
+    except (TypbookError, OSError, ValueError) as exc:
+        errors.print(Text(f"typbook: {exc}", style="red"))
+        raise typer.Exit(1) from exc
+
+
+@app.command()
+def init(db_path: Path) -> None:
+    """Initialize a SQLite IR database."""
+    with cli_errors():
+        init_db(db_path)
+    console.print(Text(f"Initialized {db_path}"))
+
+
+@app.command()
+def status(db_path: Path) -> None:
+    """Show paragraph states and recorded billing by book."""
+    with cli_errors(), connect(db_path) as db:
+        db.execute("BEGIN")
+        repo = BookRepository(db)
+        books = repo.list_books()
+        if not books:
+            console.print("No books in the database.")
+        for book in books:
+            table = Table("Metric", "Recorded", title=Text(book.title), title_justify="left")
+            for state, count in repo.status_counts(book.id).items():
+                table.add_row(state.value, str(count))
+            usage = repo.usage(book.id)
+            table.add_row("Approved terms", str(len(repo.approved_terms(book.id))))
+            table.add_row("Total tokens", str(usage.total_tokens))
+            table.add_row("Input cache hit", f"{usage.cache_hit_rate:.2%}")
+            table.add_row("Cost (USD)", f"{usage.cost_usd:.9f}")
+            console.print(table)
+
+
+@app.command()
+def estimate(
+    db_path: Path,
+    pricing: Annotated[
+        Path | None, typer.Option(help="Local JSON array of ModelPricing overrides.")
+    ] = None,
+) -> None:
+    """Compare three offline whole-book budgets, using historical V3/R1 defaults."""
+    with cli_errors(), connect(db_path) as db:
+        rates = {}
+        if pricing is not None:
+            try:
+                entries = TypeAdapter(list[ModelPricing]).validate_json(pricing.read_bytes())
+            except ValidationError as exc:
+                raise ValueError(f"Invalid pricing file {pricing}: {exc}") from exc
+            rates = {rate.model: rate for rate in entries}
+            if len(rates) != len(entries):
+                raise ValueError("Duplicate model in pricing file")
+        db.execute("BEGIN")
+        repo = BookRepository(db)
+        books = repo.list_books()
+        if not books:
+            console.print("No books in the database.")
+            return
+        for book in books:
+            table = Table(
+                "Preset",
+                "In hit",
+                "In miss",
+                "Out",
+                "Total",
+                "USD",
+                title=Text(f"{book.title} · Offline dry-run"),
+                title_justify="left",
+            )
+            for item in estimate_book(repo, book.id, pricing=rates, retranslate=True):
+                table.add_row(
+                    item.preset.value.title(),
+                    str(item.input_cache_hit_tokens),
+                    str(item.input_cache_miss_tokens),
+                    str(item.output_tokens),
+                    str(item.total_tokens),
+                    f"{item.cost_usd:.8f}",
+                )
+            console.print(table)
+        console.print("Eco uses a fast draft. Balanced adds preparation. Literary also polishes.")
+        console.print("Full book except skipped paragraphs. Cache starts cold per model.")
+        console.print("Token planning margin ±30%. Actual reuse and output length may vary.")
+
+
+@app.command(no_args_is_help=True)
+def parse(
+    pdf_path: Path,
+    db: Annotated[Path, typer.Option(help="Destination SQLite database.")],
+    pages: Annotated[str | None, typer.Option(help="Inclusive physical page range, e.g. 1-30.")] = None,
+    title: str | None = None,
+    author: str | None = None,
+    source_lang: str = "en",
+    target_lang: str = "zh-CN",
+    replace: Annotated[bool, typer.Option("--replace", help="Replace the book with the same source SHA256.")] = False,
+    allow_low_text: Annotated[bool, typer.Option("--allow-low-text", help="Accept sparse readable text.")] = False,
+) -> None:
+    """Parse a native PDF into a new or existing Phase 1 SQLite database."""
+    start = perf_counter()
+    with cli_errors():
+        scope = None
+        if pages is not None:
+            match = re.fullmatch(r"([0-9]+)-([0-9]+)", pages)
+            if not match:
+                raise ValueError("Expected --pages START-END, e.g. 1-30.")
+            scope = (int(match[1]), int(match[2]))
+        try:
+            parsed = PyMuPDFBookParser().parse(
+                pdf_path, pages=scope, title=title, author=author, source_lang=source_lang,
+                target_lang=target_lang, allow_low_text=allow_low_text,
+            )
+        except ScanOnlyPdfError as exc:
+            table = Table("Page", "Kind", "Valid chars", "Images", "PUA", "U+FFFD")
+            for page in exc.diagnostics.pages:
+                table.add_row(str(page.page), page.kind, str(page.effective_characters),
+                              str(page.images), str(page.pua), str(page.replacements))
+            errors.print(Panel(table, title=str(exc), border_style="red"))
+            raise typer.Exit(1) from exc
+        if not parsed.paragraphs:
+            raise TypbookError("No pages to translate in the selected range.")
+        db.parent.mkdir(parents=True, exist_ok=True)
+        init_db(db)
+        with connect(db) as connection:
+            BookRepository(connection).save_parsed_book(parsed, replace=replace)
+
+    stats = parsed.diagnostics
+    table = Table("Metric", "Count", title=Text(parsed.book.title))
+    table.add_row("Pages (selected / total)", f"{len(stats.pages)} / {stats.total_pages}")
+    table.add_row("Chapters", str(len(parsed.chapters)))
+    for role, count in sorted(Counter(p.role for p in parsed.paragraphs).items()):
+        table.add_row(role.value, str(count))
+    removed = Counter(log.rule for log in parsed.clean_logs)
+    for rule in ("running_header", "running_footer", "page_number"):
+        table.add_row(f"Removed {rule}", str(removed[rule]))
+    table.add_row("Cross-page merges", str(stats.cross_page_merges))
+    pua = sum(page.pua for page in stats.pages)
+    replacements = sum(page.replacements for page in stats.pages)
+    table.add_row("PUA / U+FFFD", Text(f"{pua} / {replacements}", style="yellow" if pua or replacements else ""))
+    table.add_row("Elapsed", f"{perf_counter() - start:.3f} s")
+    console.print(table)
+    console.print(Text(f'Next: typbook estimate "{db}"'))
+
+
+app.command()(chapters)
+app.command()(skip_chapter)
+app.command()(glossary)
+app.command()(translate)
+
+
+@app.command(no_args_is_help=True)
+def render(
+    db_path: Path,
+    output: Annotated[
+        Path | None, typer.Option(help="Output file (default: next to the database).")
+    ] = None,
+    format: RenderFormat = RenderFormat.PDF,
+    mode: RenderMode = RenderMode.MONOLINGUAL,
+    font_path: Annotated[
+        list[Path] | None, typer.Option("--font-path", help="PDF font directory. Repeat as needed.")
+    ] = None,
+    typst: Annotated[str | None, typer.Option(help="Typst compiler path or executable name.")] = None,
+    allow_partial: Annotated[
+        bool, typer.Option("--allow-partial", help="Use source text for untranslated paragraphs.")
+    ] = False,
+    allow_fallback_fonts: Annotated[
+        bool, typer.Option("--allow-fallback-fonts", help="Accept unknown font family warnings.")
+    ] = False,
+    book: BookOption = None,
+) -> None:
+    """Export a book to PDF, portable Typst source, or Markdown."""
+    with selected_book(db_path, book, read_only=True) as (repo, record):
+        result = TypstRenderer().render(
+            repo, record.id, output or db_path.with_suffix(format.suffix),
+            format=format, mode=mode, font_paths=font_path or (), typst=typst,
+            allow_partial=allow_partial, strict_fonts=not allow_fallback_fonts,
+        )
+    table = Table(title=Text(record.approved_title or record.title))
+    table.add_column("Metric")
+    table.add_column("Result", overflow="fold")
+    table.add_row("Output", Text(str(result.output_path)))
+    if format == RenderFormat.PDF:
+        table.add_row("Typst source", Text(str(result.source_path)))
+    table.add_row("Format", format.value)
+    table.add_row("Mode", mode.value)
+    table.add_row("Chapters", str(result.chapter_count))
+    table.add_row("Translated paragraphs", str(result.translated_count))
+    table.add_row("Source fallbacks", str(result.fallback_count))
+    if result.compiler_version is not None:
+        table.add_row("Compiler", Text(result.compiler_version))
+        table.add_row("Compiler warnings", Text("\n".join(result.diagnostics) or "None"))
+    console.print(table)

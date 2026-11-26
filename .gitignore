@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.db*
+.pytest_cache/
+.ruff_cache/
+*.pdf
+!tests/fixtures/*.pdf
+fonts/
+_audit/
+*.egg-info/
+build/

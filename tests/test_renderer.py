@@ -1,0 +1,322 @@
+"""Offline export and PDF proofing regressions. All books and tools are temporary."""
+
+import os
+import re
+import subprocess
+from importlib.resources import files
+from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
+from typer.testing import CliRunner
+
+from typbook.cli.main import app
+from typbook.domain.errors import RenderError
+from typbook.domain.models import BookRecord, ChapterRecord, ParagraphRecord
+from typbook.renderer.typst_compiler import compile_pdf, find_compiler, resolve_font_paths
+from typbook.renderer.typst_renderer import TypstRenderer
+
+
+@pytest.fixture
+def manuscript_id(repo):
+    book = repo.create_book(BookRecord(title="The River", approved_title="河流", author="林泉"))
+    first = ChapterRecord(book_id=book.id, position=1, title="Upstream")
+    omitted = ChapterRecord(book_id=book.id, position=2, title="Skipped chapter")
+    repo.add_chapters([omitted, first])
+    rows = [
+        ("heading_1", "Upstream", "江源"),
+        ("heading_2", "The valley", "河谷"),
+        ("heading_3", "Two banks", "两岸"),
+        ("heading_4", "The left bank", "左岸"),
+        ("body", "River water.", "江水流淌。"),
+        ("blockquote", "Witness account.", "目击记述。"),
+        ("caption", "A sketch", "水系示意图"),
+        ("footnote", "1. Author note", "作者补记。"),
+        ("endnote", "17. Historical note", "史料出处。"),
+        ("body", "Awaiting translation", ""),
+        ("body", "Omitted paragraph", ""),
+        ("footnote", "Translator's note", "译者注：河流曾在此改道。"),
+    ]
+    paragraphs = [
+        ParagraphRecord(
+            chapter_id=first.id, id=f"p{i}", position=i, source_text=src, role=role,
+            text_final=tgt, status="polished" if tgt else "pending", page_start=1,
+        )
+        for i, (role, src, tgt) in enumerate(rows, start=1)
+    ]
+    repo.add_paragraphs(reversed(paragraphs))
+    repo.add_paragraphs([ParagraphRecord(
+        chapter_id=omitted.id, position=1, source_text="Omitted chapter body", status="skipped",
+    )])
+    repo.update_translation("p11", "", "skipped")
+    # Legacy translation can persist next to newer polished or draft content.
+    with repo.atomic():
+        repo.db.execute(
+            """UPDATE paragraphs SET text_polished='早期润色', text_draft='早期初稿',
+            note_refs_json='[{"label":"1","page":1,"offset":12,"resolved":true}]' WHERE id='p5'"""
+        )
+        repo.db.execute(
+            """UPDATE paragraphs SET status='pending', translation='过期译文', text_final='',
+            text_polished='目击记述。', text_draft='早期初稿' WHERE id='p6'"""
+        )
+        repo.db.execute(
+            """UPDATE paragraphs SET status='pending', translation='过期译文', text_final='',
+            text_polished='', text_draft='水系示意图' WHERE id='p7'"""
+        )
+    return book.id
+
+
+def test_typst_escapes_untrusted_paragraph_text(repo, book, tmp_path):
+    special = r"#panic $price *bold* _em_ <p> @ref C:\docs [x] `code` /*comment"
+    repo.update_translation("p1", special, "drafted")
+    output = tmp_path / "manuscript.typ"
+    TypstRenderer().render(repo, book.id, output, format="typst", allow_partial=True)
+    text = output.read_text(encoding="utf-8")
+    for escaped in (
+        r"\#panic", r"\$price", r"\*bold\*", r"\_em\_", r"\<p\>", r"\@ref", r"\\docs",
+        r"\[x\]", r"\`code\`", r"\/\*comment",
+    ):
+        assert escaped in text
+    assert special not in text
+
+
+@pytest.mark.parametrize("format, extension", [("typst", ".typ"), ("markdown", ".md")])
+@pytest.mark.parametrize("mode", ["monolingual", "bilingual"])
+def test_whole_book_roles_versions_and_counts(repo, manuscript_id, tmp_path, format, extension, mode):
+    output = tmp_path / "中文 书稿" / f"book{extension}"
+    result = TypstRenderer().render(
+        repo, manuscript_id, output, format=format, mode=mode, allow_partial=True,
+    )
+    assert result.output_path == output
+    assert (result.chapter_count, result.translated_count, result.fallback_count) == (1, 10, 1)
+    text = output.read_text(encoding="utf-8")
+    for expected in ("河流", "林泉", "江源", "江水流淌。", "目击记述。", "水系示意图",
+                     "作者补记。", "河流曾在此改道。", "史料出处。", "Awaiting translation"):
+        assert expected in text
+    for absent in ("Skipped chapter", "Omitted", "早期初稿", "早期润色", "过期译文"):
+        assert absent not in text
+    assert text.index("江水流淌。") < text.index("目击记述。") < text.index("水系示意图")
+    assert text.index("Awaiting translation") < text.index("史料出处。")
+    assert ("River water" in text) == (mode == "bilingual")
+    if format == "typst":
+        assert text.count("#chapter") == 1
+        assert all(re.search(rf"#heading\(level: {level}\)", text) for level in (2, 3, 4))
+        assert all(markup in text for markup in (
+            "#quote(block: true)", "#caption", "#fn", "#trnote", "#endnotes",
+        ))
+        assert text.index("#fn") < text.index("目击记述。")
+        assert "17" in text[text.index("#endnotes"):]
+        assert ("#bilingual-pair" in text) == (mode == "bilingual")
+        relative_import = re.search(r'#import\s+"([^"]+)"', text)
+        assert relative_import and not Path(relative_import[1]).is_absolute()
+        template = (output.parent / relative_import[1]).resolve()
+        assert template.is_relative_to(output.parent) and template.is_file()
+    else:
+        assert re.search(r"^# .*河流", text, re.MULTILINE)
+        for hashes, heading in (("##", "江源"), ("###", "河谷"), ("####", "两岸"), ("#####", "左岸")):
+            assert re.search(rf"^{hashes} .*{heading}", text, re.MULTILINE)
+        assert re.search(r"^> .*目击记述。", text, re.MULTILINE)
+        reference = re.search(r"^\[\^([^\]]+)\]: (.*(?:\n    .*)*)", text, re.MULTILINE)
+        assert reference and "作者补记。" in reference[2]
+        assert f"[^{reference[1]}]" in text[:reference.start()]
+        assert re.search(r"^(?:\*\*)?17\.(?:\*\*)?(?: |\n)", text, re.MULTILINE)
+        assert "**17.** >" not in text
+
+
+def test_incomplete_manuscript_rejected_before_writing(repo, manuscript_id, tmp_path):
+    output = tmp_path / "not-created" / "out.typ"
+    with pytest.raises(RenderError):
+        TypstRenderer().render(repo, manuscript_id, output, format="typst")
+    assert not output.parent.exists()
+
+
+def test_custom_template_survives_portable_export(repo, book, tmp_path):
+    custom = tmp_path / "zh-book-v1.typ"
+    contents = b"// local typesetter's edition\n"
+    custom.write_bytes(contents)
+    output = tmp_path / "book.typ"
+    TypstRenderer().render(repo, book.id, output, format="typst", allow_partial=True)
+    assert custom.read_bytes() == contents
+    imported = re.search(r'^#import\s+"([^"]+)"', output.read_text(encoding="utf-8"), re.MULTILINE)
+    assert imported and not Path(imported[1]).is_absolute()
+    template = (output.parent / imported[1]).resolve()
+    assert template.parent == output.parent and template != custom
+    assert template.read_bytes() == files("typbook.renderer").joinpath("assets", custom.name).read_bytes()
+
+
+def test_cli_rejects_nonexecutable_before_creating_output(book, db_path, tmp_path):
+    invalid = tmp_path / "typst.txt"
+    invalid.write_text("compiler installation notes", encoding="utf-8")
+    output = tmp_path / "uncreated" / "book.pdf"
+    result = CliRunner().invoke(app, [
+        "render", str(db_path), "--allow-partial", "--output", str(output), "--typst", str(invalid),
+    ])
+    assert result.exit_code != 0 and invalid.name in result.output
+    assert not output.parent.exists()
+
+
+def fake_executable(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.touch()
+    path.chmod(0o755)
+    return path
+
+
+def test_compiler_and_font_path_precedence(monkeypatch, tmp_path):
+    name = "typst.exe" if os.name == "nt" else "typst"
+    cli, env, path = (fake_executable(tmp_path / d / name) for d in ("CLI dir", "env", "bin"))
+    monkeypatch.setenv("PATH", str(path.parent))
+    monkeypatch.setenv("TYPBOOK_TYPST", str(env))
+    assert find_compiler(cli) == cli
+    assert find_compiler() == env
+    with pytest.raises(RenderError):
+        find_compiler(tmp_path / "missing-typst")
+    monkeypatch.delenv("TYPBOOK_TYPST")
+    assert find_compiler() == path
+    fonts = (cli.parent, env.parent)
+    monkeypatch.setenv("TYPBOOK_FONT_PATH", os.pathsep.join(map(str, fonts)))
+    assert tuple(resolve_font_paths()) == fonts
+    assert tuple(resolve_font_paths([path.parent])) == (path.parent,)
+    with pytest.raises(RenderError):
+        resolve_font_paths([tmp_path / "missing-font-dir"])
+
+
+FONT_WARNING = "warning: UNKNOWN FONT FAMILY: Source Han Serif SC\n  at zh-book-v1.typ:17"
+
+
+@pytest.mark.parametrize("existing", [False, True], ids=["new-directory", "existing-pdf"])
+def test_compile_pdf_publishes_atomically(monkeypatch, tmp_path, existing):
+    compiler = fake_executable(tmp_path / "tools" / "typst.exe")
+    source = tmp_path / "原 稿.typ"
+    source.write_text("Hello", encoding="utf-8")
+    output = tmp_path / "排版 成品" / "book.pdf"
+    if existing:
+        output.parent.mkdir()
+        output.write_bytes(b"existing print edition")
+    temporary_paths = []
+
+    def run(argv, **kwargs):
+        if argv[1] == "--version":
+            return subprocess.CompletedProcess(argv, 0, "typst test", "")
+        assert argv[1] == "compile"
+        temporary = Path(argv[-1])
+        assert temporary.parent == output.parent and temporary != output
+        assert not temporary.exists()
+        assert output.exists() == existing
+        temporary_paths.append(temporary)
+        temporary.write_bytes(b"%PDF-proof")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    replace = Mock(wraps=os.replace)
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(os, "replace", replace)
+    compile_pdf(source, output, root=tmp_path, compiler=compiler)
+
+    replace.assert_called_once_with(temporary_paths[0], output)
+    assert output.read_bytes() == b"%PDF-proof"
+    assert list(output.parent.iterdir()) == [output]
+
+
+@pytest.mark.parametrize(
+    "exit_code, payload, stderr",
+    [
+        (0, b"%PDF-draft", FONT_WARNING),
+        (1, b"%PDF-partial", "syntax error: unclosed delimiter"),
+        (0, b"", ""),
+        (0, None, ""),
+    ],
+)
+def test_failed_proof_keeps_old_pdf(monkeypatch, tmp_path, exit_code, payload, stderr):
+    compiler = fake_executable(tmp_path / "tools" / "typst.exe")
+    source = tmp_path / "原 稿.typ"
+    source.write_text("Hello", encoding="utf-8")
+    output = source.with_suffix(".pdf")
+    output.write_bytes(b"existing print edition")
+    before = set(tmp_path.iterdir())
+
+    def run(argv, **kwargs):
+        if "--version" in argv:
+            return subprocess.CompletedProcess(argv, 0, "typst test", "")
+        temp = Path(argv[-1])
+        assert temp.parent == output.parent and temp != output
+        assert not temp.exists()
+        if payload is not None:
+            temp.write_bytes(payload)
+        return subprocess.CompletedProcess(argv, exit_code, "", stderr)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(RenderError) as error:
+        compile_pdf(source, output, root=tmp_path, compiler=compiler, strict_fonts=True)
+    if stderr:
+        assert stderr in str(error.value)
+    assert set(tmp_path.iterdir()) == before
+    assert output.read_bytes() == b"existing print edition"
+
+
+def test_pdf_cli_accepts_font_warnings_when_requested(repo, book, db_path, tmp_path, monkeypatch):
+    compiler = fake_executable(tmp_path / "tools" / "typst.exe")
+    fonts = [tmp_path / "字体 A", tmp_path / "Fonts B"]
+    for directory in fonts:
+        directory.mkdir()
+    output = tmp_path / "排版 成品" / "book.pdf"
+    source = output.with_suffix(".typ")
+    calls = []
+
+    def run(argv, **kwargs):
+        argv = list(map(str, argv))
+        calls.append(argv)
+        if "--version" in argv:
+            return subprocess.CompletedProcess(argv, 0, "typst test-version", "")
+        assert argv[:-1] == [
+            str(compiler), "compile", "--root", str(output.parent), "--font-path", str(fonts[0]),
+            "--font-path", str(fonts[1]), str(source),
+        ]
+        assert kwargs["encoding"].lower() == "utf-8" and kwargs["errors"] == "replace"
+        assert source.is_file()
+        Path(argv[-1]).write_bytes(b"%PDF-proof")
+        return subprocess.CompletedProcess(argv, 0, "", FONT_WARNING)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    result = CliRunner().invoke(app, [
+        "render", str(db_path), "--allow-partial", "--allow-fallback-fonts", "--output", str(output),
+        "--typst", str(compiler), "--font-path", str(fonts[0]), "--font-path", str(fonts[1]),
+    ], terminal_width=160)
+    assert result.exit_code == 0, result.output
+    assert "test-version" in result.output and "Source Han Serif SC" in result.output
+    assert len(calls) == 2
+    assert output.read_bytes() == b"%PDF-proof"
+
+
+@pytest.mark.parametrize("format, extension", [("typst", ".typ"), ("markdown", ".md")])
+def test_cli_exports_without_compiler(db_path, manuscript_id, format, extension, monkeypatch):
+    def forbidden(*args, **kwargs):
+        pytest.fail("Source-only exports must work without a Typst binary")
+
+    monkeypatch.setattr(subprocess, "run", forbidden)
+    result = CliRunner().invoke(app, ["render", str(db_path), "--format", format, "--allow-partial"])
+    assert result.exit_code == 0, result.output
+    assert "江水流淌。" in db_path.with_suffix(extension).read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("target", ["ir", "original_pdf"])
+def test_cli_preserves_input_files(repo, book, db_path, tmp_path, monkeypatch, target):
+    original = db_path.with_suffix(".pdf")
+    original.write_bytes(b"Original input PDF")
+    with repo.atomic():
+        repo.db.execute("UPDATE books SET source_path=? WHERE id=?", (str(original), book.id))
+    command = ["render", str(db_path), "--allow-partial"]
+    if target == "ir":
+        command += ["--format", "markdown", "--output", str(db_path)]
+    else:
+        tool = fake_executable(tmp_path / "bin" / "typst.exe")
+        command += ["--typst", str(tool)]
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Input collisions must be caught before the compiler starts")
+
+    monkeypatch.setattr(subprocess, "run", forbidden)
+    before = db_path.read_bytes()
+    result = CliRunner().invoke(app, command)
+    assert result.exit_code != 0
+    assert db_path.read_bytes() == before and original.read_bytes() == b"Original input PDF"
+    assert not db_path.with_suffix(".typ").exists()

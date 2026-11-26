@@ -1,0 +1,247 @@
+"""Chapter selection, glossary review, and translation CLI."""
+
+import csv
+import re
+from contextlib import contextmanager
+from decimal import Decimal
+from pathlib import Path
+from typing import Annotated
+
+import typer
+from pydantic import TypeAdapter
+from rich.console import Console
+from rich.progress import Progress
+from rich.table import Table
+from rich.text import Text
+
+from typbook.domain.errors import TypbookError
+from typbook.domain.models import (
+    GlossaryTerm,
+    ModelPricing,
+    ModelSlotConfig,
+    ParagraphStatus,
+    PresetName,
+)
+from typbook.storage.db import connect
+from typbook.storage.repository import BookRepository
+from typbook.translator.client import DEFAULT_BASE_URL, OpenAICompatibleClient
+from typbook.translator.pricing import estimate_book
+from typbook.translator.scheduler import translate_book
+
+console = Console()
+BookOption = Annotated[
+    str | None, typer.Option("--book", help="Book ID for a multi-book database.")
+]
+TSV_FIELDS = ("id", "term_src", "term_tgt", "local_context", "sort_key", "approved")
+
+
+@contextmanager
+def selected_book(db_path, book, *, read_only=False):
+    try:
+        with connect(db_path, read_only=read_only) as db:
+            repo = BookRepository(db)
+            if book is None:
+                books = repo.list_books()
+                if not books:
+                    raise ValueError("No books in the database.")
+                if len(books) != 1:
+                    raise ValueError("Select --book from: " + ", ".join(b.id for b in books))
+                book = books[0].id
+            yield repo, repo.get_book(book)
+    except (TypbookError, ValueError, OSError, csv.Error) as exc:
+        typer.echo(f"typbook: {exc}", err=True)
+        raise typer.Exit(1) from exc
+
+
+def _select(expression, values, *, literal_ids=False):
+    if expression is None:
+        return None
+    selected = set()
+    for entry in expression.split(","):
+        item = entry.strip()
+        if literal_ids and item in values:
+            selected.add(item)
+            continue
+        match = re.fullmatch(r"([0-9]+)(?:-([0-9]+))?", item)
+        if not match:
+            raise ValueError(f"Unknown selection: {item}")
+        start, end = int(match[1]), int(match[2] or match[1])
+        if not 1 <= start <= end <= len(values):
+            raise ValueError(f"Selection outside 1–{len(values)}: {item}")
+        selected.update(values[start - 1 : end])
+    return selected
+
+
+def chapters(db_path: Path, book: BookOption = None):
+    """List chapter numbers, page spans, sizes and translation states."""
+    with selected_book(db_path, book) as (repo, record):
+        table = Table(
+            "#",
+            "Title",
+            "Pages",
+            "Paras",
+            "Chars",
+            *(s.value for s in ParagraphStatus),
+            title=Text(record.title),
+        )
+        for c in repo.list_chapter_stats(record.id):
+            table.add_row(
+                str(c.seq_index),
+                Text(c.title_src),
+                f"{c.page_start or '–'}–{c.page_end or '–'}",
+                str(c.paragraph_count),
+                str(c.char_count),
+                *(str(getattr(c, s.value)) for s in ParagraphStatus),
+            )
+        console.print(table)
+
+
+def skip_chapter(
+    db_path: Path,
+    chapter: Annotated[list[int], typer.Option("--chapter", min=1)],
+    unskip: bool = False,
+    book: BookOption = None,
+):
+    """Skip selected chapters or restore their saved translation states."""
+    with selected_book(db_path, book) as (repo, record):
+        repo.set_chapter_skipped(record.id, chapter, skipped=not unskip)
+        typer.echo(
+            ("Restored" if unskip else "Skipped") + " chapters " + ", ".join(map(str, chapter))
+        )
+
+
+def glossary(
+    db_path: Path,
+    export: Annotated[Path | None, typer.Option("--export")] = None,
+    import_file: Annotated[Path | None, typer.Option("--import")] = None,
+    approve_all: bool = False,
+    book: BookOption = None,
+):
+    """Review terms, round-trip a UTF-8 TSV, or approve all candidates."""
+    with selected_book(db_path, book) as (repo, record):
+        if import_file:
+            with import_file.open(encoding="utf-8-sig", newline="") as f:
+                reader = csv.DictReader(f, delimiter="\t", strict=True)
+                if not {"term_src", "term_tgt"} <= set(reader.fieldnames or []):
+                    raise ValueError("TSV requires term_src and term_tgt columns")
+                terms = []
+                for row in reader:
+                    fields = {k: v for k, v in row.items() if k in TSV_FIELDS and v != ""}
+                    fields.setdefault("approved", True)
+                    terms.append(GlossaryTerm(book_id=record.id, **fields))
+            repo.upsert_glossary_terms(record.id, terms)
+        if approve_all:
+            repo.approve_glossary_terms(record.id, approve_all=True)
+        terms = repo.list_glossary_terms(record.id)
+        if export:
+            if export.resolve() == db_path.resolve():
+                raise ValueError("TSV destination must differ from the database")
+            with export.open("w", encoding="utf-8", newline="") as f:
+                writer = csv.DictWriter(
+                    f, fieldnames=TSV_FIELDS, delimiter="\t", extrasaction="ignore"
+                )
+                writer.writeheader()
+                writer.writerows(t.model_dump() for t in terms)
+            typer.echo(f"Exported {len(terms)} terms")
+        else:
+            table = Table("Source", "Translation", "Context", "Approved")
+            for t in terms:
+                table.add_row(
+                    Text(t.term_src), Text(t.term_tgt), Text(t.local_context), str(t.approved)
+                )
+            console.print(table)
+
+
+def translate(
+    db_path: Path,
+    preset: PresetName = PresetName.BALANCED,
+    chapters: Annotated[
+        str | None, typer.Option(help="1-based chapter numbers, e.g. 1,3-5.")
+    ] = None,
+    paragraphs: Annotated[
+        str | None, typer.Option(help="Paragraph IDs or 1-based book positions.")
+    ] = None,
+    fast_model: str = "deepseek-chat",
+    smart_model: str = "deepseek-reasoner",
+    base_url: str = DEFAULT_BASE_URL,
+    api_key: str | None = None,
+    max_cost_usd: Annotated[float | None, typer.Option(min=0)] = None,
+    auto_approve_glossary: bool = False,
+    retry_failed: bool = False,
+    retranslate: bool = False,
+    dry_run: bool = False,
+    book: BookOption = None,
+    pricing: Annotated[
+        Path | None, typer.Option(help="Local JSON rates for custom model names.")
+    ] = None,
+):
+    """Translate the selected work, resume a draft, or estimate offline."""
+    with selected_book(db_path, book) as (repo, record):
+        all_chapters = repo.chapters(record.id)
+        seq = _select(chapters, list(range(1, len(all_chapters) + 1)))
+        ids = None
+        if paragraphs is not None:
+            ids = _select(paragraphs, repo.ordered_paragraph_ids(record.id), literal_ids=True)
+        rates = None
+        if pricing:
+            rates = {
+                r.model: r
+                for r in TypeAdapter(list[ModelPricing]).validate_json(pricing.read_bytes())
+            }
+        options = {
+            "preset": preset,
+            "chapter_seq_indices": seq,
+            "paragraph_ids": ids,
+            "retry_failed": retry_failed,
+            "retranslate": retranslate,
+            "slots": ModelSlotConfig(fast_model=fast_model, smart_model=smart_model),
+            "pricing": rates,
+        }
+        (estimate,) = estimate_book(repo, record.id, **options)
+        if dry_run:
+            typer.echo(
+                f"{preset.value} | prep {estimate.prep_requests} | draft batches {estimate.draft_batches}"
+                f" | polish batches {estimate.polish_batches} | requests {estimate.requests}"
+                f" | input hit/miss {estimate.input_cache_hit_tokens}/{estimate.input_cache_miss_tokens}"
+                f" | output {estimate.output_tokens} | estimated USD {estimate.cost_usd:.9f}"
+            )
+            if max_cost_usd is not None:
+                typer.echo(f"Run budget USD {Decimal(str(max_cost_usd))}")
+            return
+        if max_cost_usd == 0:
+            typer.echo("Budget reached. No requests sent.")
+            return
+        if not estimate.requests:
+            if retry_failed:
+                repo.queue_for_polish(record.id, seq, ids, retry_failed=True)
+            typer.echo("No pending work in this scope.")
+            return
+        with (
+            OpenAICompatibleClient(base_url=base_url, api_key=api_key) as client,
+            Progress() as progress,
+        ):
+            task = progress.add_task("Preparing translation", total=estimate.requests)
+
+            def update(stage, result):
+                progress.update(
+                    task,
+                    completed=result.requests,
+                    total=max(estimate.requests, result.requests),
+                    description=f"{stage.value} | hit {result.cache_hit_rate:.1%} | USD {result.cost_usd:.9f}",
+                )
+
+            result = translate_book(
+                repo,
+                record.id,
+                client,
+                **options,
+                max_cost_usd=max_cost_usd,
+                auto_approve_glossary=auto_approve_glossary,
+                progress=update,
+            )
+        typer.echo(
+            f"Drafted {result.drafted}, polished {result.polished}, failed {result.failed}, "
+            f"cache hit {result.cache_hit_rate:.1%}, USD {result.cost_usd:.9f}"
+        )
+        if result.budget_reached:
+            typer.echo("Budget reached. Completed work is saved.")

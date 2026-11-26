@@ -1,0 +1,182 @@
+"""Offline request budget using the same scope, prompts and packing as execution."""
+
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from decimal import Decimal
+from types import MappingProxyType
+
+from typbook.domain.models import (
+    DryRunEstimate,
+    ModelPricing,
+    ModelSlotConfig,
+    PresetName,
+    RunStage,
+)
+from typbook.storage.repository import BookRepository
+from typbook.translator.batcher import batch_prompt, batches
+from typbook.translator.planning import plan_work
+from typbook.translator.prefix import build_chapter_prefix, translation_prefix
+from typbook.translator.prep import prep_tasks
+
+# Historical V3/R1 USD per million, configurable via estimate_book(pricing=...) or CLI --pricing.
+# https://api-docs.deepseek.com/news/news1226/ and https://api-docs.deepseek.com/news/news250120/
+DEFAULT_PRICING = MappingProxyType(
+    {
+        "deepseek-chat": ModelPricing(
+            model="deepseek-chat",
+            input_cache_hit_per_1m="0.07",
+            input_cache_miss_per_1m="0.27",
+            output_per_1m="1.10",
+        ),
+        "deepseek-reasoner": ModelPricing(
+            model="deepseek-reasoner",
+            input_cache_hit_per_1m="0.14",
+            input_cache_miss_per_1m="0.55",
+            output_per_1m="2.19",
+        ),
+    }
+)
+
+_TOKEN_PART = re.compile(r"[A-Za-z0-9]+|\s+|.", re.DOTALL)
+DEFAULT_SLOTS = ModelSlotConfig()
+
+
+def estimate_tokens(text: str) -> int:
+    """ASCII alphanumeric runs: ceil(length/4), minimum one per word; spaces: zero.
+    Each remaining code point (including Han characters and punctuation): one.
+    Allow ±30% for budgeting; this uncalibrated margin is not a bound, especially
+    for OCR noise, code and rare scripts. Output length and cache reuse vary separately.
+    """
+    count = 0
+    for match in _TOKEN_PART.finditer(text):
+        part = match.group()
+        if not part.isspace():
+            count += (len(part) + 3) // 4
+    return count
+
+
+def charge(rate, hit, miss, output):
+    return (
+        hit * rate.input_cache_hit_per_1m
+        + miss * rate.input_cache_miss_per_1m
+        + output * rate.output_per_1m
+    ) / 1_000_000
+
+
+def model_rates(pricing=None):
+    rates = {**DEFAULT_PRICING, **(pricing or {})}
+    if any(name != rate.model for name, rate in rates.items()):
+        raise ValueError("Pricing keys must agree with the configured model names")
+    return rates
+
+
+def price_for(rates, model):
+    if model not in rates:
+        raise ValueError(f"Missing USD rate for {model}. Supply a local --pricing file.")
+    return rates[model]
+
+
+@dataclass
+class _Budget:
+    warm: dict[str, set[bytes]] = field(default_factory=dict)
+    hit: int = 0
+    miss: int = 0
+    output: int = 0
+    cost: Decimal = Decimal(0)
+    draft_batches: int = 0
+    polish_batches: int = 0
+    prep_requests: int = 0
+
+    def add(self, rate, hit, miss, output):
+        self.hit += hit
+        self.miss += miss
+        self.output += output
+        self.cost += charge(rate, hit, miss, output)
+
+    def batch(self, rate, prefix, group, terms, polish):
+        warm = self.warm.setdefault(rate.model, set())
+        book = estimate_tokens(prefix.book_prefix.decode())
+        chapter = estimate_tokens(prefix.chapter_prefix[len(prefix.book_prefix) :].decode())
+        hit = (book if warm else 0) + (chapter if prefix.chapter_prefix in warm else 0)
+        warm.add(prefix.chapter_prefix)
+        dynamic = estimate_tokens(batch_prompt(group, polish=polish, terms=terms))
+        output = sum(draft_length(p) + estimate_tokens(f'<p id="{p.id}"></p>') for p in group)
+        if polish:
+            self.polish_batches += 1
+            output += (output + 1) // 2
+        else:
+            self.draft_batches += 1
+        self.add(rate, hit, book + chapter - hit + dynamic, output)
+
+
+def draft_length(p):
+    return max(1, (6 * estimate_tokens(p.source_text) + 4) // 5)
+
+
+def estimate_book(
+    repository: BookRepository,
+    book_id: str,
+    *,
+    pricing: Mapping[str, ModelPricing] | None = None,
+    slots=DEFAULT_SLOTS,
+    chapter_seq_indices=None,
+    paragraph_ids=None,
+    preset=None,
+    retry_failed=False,
+    retranslate=False,
+    max_batch_chars=2400,
+    max_batch_items=8,
+) -> list[DryRunEstimate]:
+    rates = model_rates(pricing)
+    book = repository.get_book(book_id)
+    terms = repository.approved_terms(book_id)
+    estimates = []
+    for mode in [PresetName(preset)] if preset else PresetName:
+        budget = _Budget()
+        work = plan_work(
+            repository,
+            book_id,
+            mode,
+            chapter_seq_indices,
+            paragraph_ids,
+            retry_failed=retry_failed,
+            retranslate=retranslate,
+        )
+        prefix = translation_prefix(book, terms, mode)
+        if mode != PresetName.ECO:
+            for task in prep_tasks(repository, book_id, work):
+                miss = sum(estimate_tokens(m.content) for m in task.messages())
+                output = 200 if task.stage == RunStage.SUMMARY else 350
+                budget.prep_requests += 1
+                budget.add(price_for(rates, slots.fast_model), 0, miss, output)
+        for target in work:
+            summary = "" if mode == PresetName.ECO else target.chapter.summary
+            if mode != PresetName.ECO and not summary.strip():
+                # Distinct stand-ins reserve a chapter summary before its text exists.
+                summary = target.chapter.id + "摘" * 120
+            frozen = build_chapter_prefix(prefix, summary)
+            for group in batches(target.for_stage(), max_batch_chars, max_batch_items):
+                budget.batch(price_for(rates, slots.fast_model), frozen, group, terms, False)
+            if mode == PresetName.LITERARY:
+                drafts = [
+                    p
+                    if p.text_draft
+                    else p.model_copy(update={"text_draft": "译" * draft_length(p)})
+                    for p in target.paragraphs
+                ]
+                for group in batches(drafts, max_batch_chars, max_batch_items, polish=True):
+                    budget.batch(price_for(rates, slots.smart_model), frozen, group, terms, True)
+        estimates.append(
+            DryRunEstimate(
+                preset=mode,
+                cost_usd=budget.cost,
+                input_cache_hit_tokens=budget.hit,
+                input_cache_miss_tokens=budget.miss,
+                output_tokens=budget.output,
+                draft_batches=budget.draft_batches,
+                polish_batches=budget.polish_batches,
+                prep_requests=budget.prep_requests,
+            )
+        )
+    return estimates

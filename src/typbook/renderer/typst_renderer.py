@@ -1,0 +1,107 @@
+"""Publish an IR book and its portable Typst sources into the requested directory."""
+
+import os
+from collections.abc import Sequence
+from hashlib import sha256
+from importlib.resources import files
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+
+from typbook.domain.errors import RenderError
+from typbook.renderer.base import BookRenderer, RenderFormat, RenderMode, RenderResult
+from typbook.renderer.manuscript import read_manuscript
+from typbook.renderer.markdown_renderer import build_markdown
+from typbook.renderer.typst_builder import TEMPLATE_NAME, build_typst
+from typbook.renderer.typst_compiler import compile_pdf, find_compiler, resolve_font_paths
+from typbook.storage.repository import BookRepository
+
+
+def _write(path: Path, data: bytes) -> None:
+    # Close before replace so the same operation works on Windows.
+    temporary = None
+    try:
+        with NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(data)
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def _validate_paths(paths: list[Path], database: Path | None, original: str) -> None:
+    protected = set()
+    if original:
+        protected.add(Path(original).resolve())
+    if database:
+        protected.update(Path(str(database) + suffix).resolve()
+                         for suffix in ("", "-wal", "-shm", "-journal"))
+    resolved = [path.resolve() for path in paths]
+    if len(set(resolved)) != len(paths):
+        raise RenderError("The PDF, Typst manuscript and template need distinct output paths.")
+    for path in resolved:
+        if path in protected:
+            raise RenderError(f"Output would overwrite a book input: {path}. Choose another --output.")
+        if path.is_dir():
+            raise RenderError(f"Expected an output file, found a directory: {path}")
+
+
+def _template_path(source: Path, output: Path, bundled: bytes) -> Path:
+    """Keep a customized sibling template when exporting into an existing project."""
+    primary = source.parent / TEMPLATE_NAME
+    alternate = primary.with_stem(f"{primary.stem}-{sha256(bundled).hexdigest()[:12]}")
+    reserved = {source.resolve(), output.resolve()}
+    for path in (primary, alternate):
+        if path.resolve() in reserved:
+            continue
+        if not path.exists() or (path.is_file() and path.read_bytes() == bundled):
+            return path
+    raise RenderError(f"Both template paths in {source.parent} are occupied.")
+
+
+class TypstRenderer(BookRenderer):
+    def render(
+        self, repository: BookRepository, book_id: str, output: Path, *,
+        format: RenderFormat | str = RenderFormat.PDF,
+        mode: RenderMode | str = RenderMode.MONOLINGUAL,
+        allow_partial: bool = False, typst: str | Path | None = None,
+        font_paths: Sequence[str | Path] = (), strict_fonts: bool = True,
+    ) -> RenderResult:
+        format, mode = RenderFormat(format), RenderMode(mode)
+        output = Path(output).absolute()
+        manuscript = read_manuscript(repository, book_id, allow_partial=allow_partial)
+        if not manuscript.chapters:
+            raise RenderError("The book has no unskipped paragraphs to export.")
+        pdf = format == RenderFormat.PDF
+        compiler = find_compiler(typst) if pdf else None
+        fonts = resolve_font_paths(font_paths) if pdf else ()
+        source = None
+        version = None
+        warnings: tuple[str, ...] = ()
+        database = repository.database_path
+        original = manuscript.book.source_path
+
+        if format == RenderFormat.MARKDOWN:
+            _validate_paths([output], database, original)
+            content = build_markdown(manuscript, mode=mode)
+            output.parent.mkdir(parents=True, exist_ok=True)
+            _write(output, content.encode("utf-8"))
+        else:
+            source = output.with_suffix(".typ") if pdf else output
+            bundled = files("typbook.renderer").joinpath("assets", TEMPLATE_NAME).read_bytes()
+            template = _template_path(source, output, bundled)
+            _validate_paths([source, template] + ([output] if pdf else []), database, original)
+            content = build_typst(manuscript, mode=mode, template_name=template.name)
+            output.parent.mkdir(parents=True, exist_ok=True)
+            if not template.exists():
+                _write(template, bundled)
+            _write(source, content.encode("utf-8"))
+            if compiler is not None:
+                result = compile_pdf(source, output, root=source.parent, compiler=compiler,
+                                     font_paths=fonts, strict_fonts=strict_fonts)
+                version, warnings = result.version, result.warnings
+        return RenderResult(
+            output_path=output, source_path=source, chapter_count=len(manuscript.chapters),
+            translated_count=manuscript.translated_count, fallback_count=manuscript.fallback_count,
+            compiler_version=version, diagnostics=warnings,
+        )

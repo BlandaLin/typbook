@@ -1,0 +1,202 @@
+"""Shared IR values. Record IDs are allocated before insertion for bulk imports."""
+
+from decimal import Decimal
+from enum import StrEnum
+from typing import Annotated
+from uuid import uuid4
+
+from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, PositiveInt, model_validator
+
+Money = Annotated[Decimal, Field(ge=0, decimal_places=9, max_digits=18)]
+Name = Annotated[str, Field(min_length=1)]
+
+
+class ParagraphRole(StrEnum):
+    HEADING_1 = "heading_1"
+    HEADING_2 = "heading_2"
+    HEADING_3 = "heading_3"
+    HEADING_4 = "heading_4"
+    BODY = "body"
+    BLOCKQUOTE = "blockquote"
+    CAPTION = "caption"
+    FOOTNOTE = "footnote"
+    ENDNOTE = "endnote"
+    INSET = "inset"
+
+
+class ParagraphStatus(StrEnum):
+    PENDING = "pending"
+    DRAFTED = "drafted"
+    POLISHED = "polished"
+    FAILED = "failed"
+    SKIPPED = "skipped"
+
+
+class PresetName(StrEnum):
+    ECO = "eco"
+    BALANCED = "balanced"
+    LITERARY = "literary"
+
+
+class RunStage(StrEnum):
+    GLOSSARY = "glossary"
+    SUMMARY = "summary"
+    DRAFT = "draft"
+    POLISH = "polish"
+
+
+class Value(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+
+class BookProfile(Value):
+    genre: str = ""
+    era: str = ""
+    syntax: str = ""
+    extra_notes: str = ""
+
+
+class ModelSlotConfig(Value):
+    fast_model: Name = "deepseek-chat"
+    smart_model: Name = "deepseek-reasoner"
+
+
+class ModelPricing(Value):
+    model: Name
+    input_cache_hit_per_1m: Money
+    input_cache_miss_per_1m: Money
+    output_per_1m: Money
+
+
+class Record(Value):
+    id: Name = Field(default_factory=lambda: uuid4().hex)
+
+
+class BookRecord(Record):
+    title: Name
+    author: str = ""
+    source_path: str = ""
+    source_sha256: str = ""
+    approved_title: str = ""
+    source_language: Name = "en"
+    target_language: Name = "zh-CN"
+    brief_prepared: bool = False
+    profile: BookProfile = Field(default_factory=BookProfile)
+
+
+class ChapterRecord(Record):
+    book_id: Name
+    position: NonNegativeInt
+    title: str = ""
+    summary: str = ""
+
+
+class ParagraphRecord(Record):
+    chapter_id: Name
+    position: NonNegativeInt
+    source_text: Name
+    role: ParagraphRole = ParagraphRole.BODY
+    page_start: PositiveInt | None = None
+    page_end: PositiveInt | None = None
+    bboxes_json: str = "[]"
+    note_refs_json: str = "[]"
+    continues_from_prev: bool = False
+    batch_id: str | None = None
+    translation: str = ""
+    text_draft: str = ""
+    text_polished: str = ""
+    text_final: str = ""
+    error_message: str = ""
+    status: ParagraphStatus = ParagraphStatus.PENDING
+    preset: PresetName = PresetName.ECO
+
+
+    @model_validator(mode="before")
+    @classmethod
+    def translation_fields(cls, values):
+        values = dict(values)
+        versions = ("text_final", "text_polished", "text_draft", "translation")
+        candidates = (values.get(field) for field in versions)
+        final = next((value for value in candidates if isinstance(value, str) and value.strip()), "")
+        if final:
+            values.update(translation=final, text_final=final)
+            if values.get("status") == ParagraphStatus.DRAFTED:
+                values.setdefault("text_draft", final)
+            elif values.get("status") == ParagraphStatus.POLISHED:
+                values.setdefault("text_polished", final)
+        return values
+
+
+class ChapterStats(Value):
+    seq_index: PositiveInt
+    chapter_id: Name
+    title_src: str
+    page_start: PositiveInt | None
+    page_end: PositiveInt | None
+    paragraph_count: NonNegativeInt
+    char_count: NonNegativeInt
+    pending: NonNegativeInt
+    drafted: NonNegativeInt
+    polished: NonNegativeInt
+    failed: NonNegativeInt
+    skipped: NonNegativeInt
+
+
+class GlossaryTerm(Record):
+    book_id: Name
+    term_src: Name
+    term_tgt: Name
+    sort_key: str = ""
+    approved: bool = False
+    local_context: str = ""
+
+
+class TokenUsage(Value):
+    input_cache_hit_tokens: NonNegativeInt = 0
+    input_cache_miss_tokens: NonNegativeInt = 0
+    output_tokens: NonNegativeInt = 0
+
+    @property
+    def total_tokens(self) -> int:
+        return self.input_cache_hit_tokens + self.input_cache_miss_tokens + self.output_tokens
+
+    @property
+    def cache_hit_rate(self) -> float:
+        inputs = self.input_cache_hit_tokens + self.input_cache_miss_tokens
+        return self.input_cache_hit_tokens / inputs if inputs else 0.0
+
+
+class BookUsage(TokenUsage):
+    cost_usd: Money = Decimal(0)
+
+
+class TranslationRunRecord(Record, BookUsage):
+    reasoning_tokens: NonNegativeInt = 0
+    book_id: Name
+    stage: RunStage
+    model: Name
+    preset: PresetName
+    book_prefix_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    chapter_prefix_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+
+
+class CleanAuditRecord(Record):
+    book_id: Name
+    rule: Name
+    before_text: str
+    after_text: str
+    page: PositiveInt | None = None
+    evidence_json: str = "{}"
+
+
+class DryRunEstimate(TokenUsage):
+    draft_batches: int = 0
+    polish_batches: int = 0
+    prep_requests: int = 0
+
+    @property
+    def requests(self) -> int:
+        return self.draft_batches + self.polish_batches + self.prep_requests
+
+    preset: PresetName
+    cost_usd: Decimal = Field(ge=0)
