@@ -274,5 +274,5 @@ def test_markdown_cli_parse_replace_estimate_and_typst_render(tmp_path):
     assert rendered.exit_code == 0, rendered.output
     typst = output.read_text(encoding="utf-8")
     assert "A useful paragraph." in typst
-    assert "#fn[Note text]" in typst
+    assert r"#note-block[\* Note text]" in typst
     assert r"\\\*" not in typst

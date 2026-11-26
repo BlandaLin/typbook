@@ -9,7 +9,13 @@ from typer.testing import CliRunner
 
 from typbook.cli.main import app
 from typbook.domain.errors import BatchAlignmentError, TypbookError
-from typbook.domain.models import BookProfile, ChapterRecord, GlossaryTerm, ParagraphRecord
+from typbook.domain.models import (
+    BookProfile,
+    ChapterRecord,
+    GlossaryTerm,
+    ModelSlotConfig,
+    ParagraphRecord,
+)
 from typbook.storage.db import connect
 from typbook.storage.repository import BookRepository
 from typbook.translator.batcher import batches, encode_batch, parse_batch
@@ -17,7 +23,13 @@ from typbook.translator.client import ChatMessage, LLMResponse, OpenAICompatible
 from typbook.translator.prefix import build_book_prefix
 from typbook.translator.prep import book_samples
 from typbook.translator.pricing import estimate_book
-from typbook.translator.prompts import CHAPTER_SUMMARY_PROMPT, PREP_BOOK_BRIEF_PROMPT
+from typbook.translator.prompts import (
+    CHAPTER_SUMMARY_PROMPT,
+    CHAPTER_TITLE_PROMPT,
+    PREP_BOOK_BRIEF_PROMPT,
+    SINGLE_DRAFT_INSTRUCTIONS,
+    SINGLE_POLISH_INSTRUCTIONS,
+)
 from typbook.translator.scheduler import translate_book
 
 
@@ -48,6 +60,21 @@ class Fake:
         elif system == CHAPTER_SUMMARY_PROMPT:
             stage = "summary"
             content = "摘要" * 110
+        elif system == CHAPTER_TITLE_PROMPT:
+            stage = "title"
+            content = "```text\n河流与城市\n```"
+        elif user.startswith((SINGLE_DRAFT_INSTRUCTIONS, SINGLE_POLISH_INSTRUCTIONS)):
+            assert '<p id=' not in user
+            sources = {
+                "A river ran east.": "p1",
+                "The rain stopped.": "p2",
+                "They left the city.": "p3",
+            }
+            source = user.split("\n原文\n", 1)[1].split("\n初译\n", 1)[0]
+            ids = [sources[source]]
+            stage = "polish" if user.startswith(SINGLE_POLISH_INSTRUCTIONS) else "draft"
+            text = "润 译..." if stage == "polish" else "初 译..."
+            content = "```\n```" if ids[0] == self.bad else f" ~~~text/plain\r\n {text}\r\n~~~ "
         else:
             xml = ET.fromstring("<batch>" + user[user.index("<p id=") :] + "</batch>")
             ids = [p.attrib["id"] for p in xml]
@@ -128,14 +155,13 @@ def test_alignment_isolation_charges_every_response(repo, book):
     result = translate_book(repo, book.id, fake, preset="eco")
     assert [c[3] for c in fake.calls] == [
         ["p1", "p2"],
-        ["p1", "p2"],
         ["p1"],
         ["p2"],
         ["p2"],
         ["p3"],
     ]
-    assert (result.requests, result.drafted, result.failed) == (6, 2, 1)
-    assert repo.usage(book.id).total_tokens == 600
+    assert (result.requests, result.drafted, result.failed) == (5, 2, 1)
+    assert repo.usage(book.id).total_tokens == 500
     good, bad = repo.paragraphs("c1")
     assert good.status == "drafted" and bad.status == "failed" and bad.error_message
     retry = Fake()
@@ -156,7 +182,7 @@ def test_resume_after_interrupt_and_in_place_upgrade(repo, book):
     assert estimate.requests == estimate.polish_batches == 2
     result = translate_book(repo, book.id, literary, preset="literary")
     assert result.drafted == 0 and result.polished == 3
-    assert {(c[0], c[1]) for c in literary.calls} == {("polish", "deepseek-reasoner")}
+    assert {(c[0], c[1]) for c in literary.calls} == {("polish", "deepseek-chat")}
     for c in repo.chapters(book.id):
         for p in repo.paragraphs(c.id):
             assert p.text_draft == old[p.id] and p.text_polished == "润 译..."
@@ -217,7 +243,9 @@ def test_strict_alignment(content):
 
 def test_batch_caps_and_escaping(repo, book):
     a, b = repo.paragraphs("c1")
-    odd = a.model_copy(update={"source_text": "A < B & C", "id": 'a"b', "text_draft": "译&"})
+    odd = a.model_copy(
+        update={"source_text": "A < B & C > D", "id": 'a"b', "text_draft": "甲 < 乙 & 丙 > 丁"}
+    )
     node = ET.fromstring(encode_batch([odd], polish=True))
     assert (node.get("id"), node.findtext("src"), node.findtext("draft")) == (
         odd.id,
@@ -226,6 +254,44 @@ def test_batch_caps_and_escaping(repo, book):
     )
     assert list(batches([a, b], max_batch_chars=1)) == [[a], [b]]
     assert next(iter(batches([a, b.model_copy(update={"position": 3})]))) == [a]
+
+
+def test_batch_translation_round_trip_and_single_plain_text(repo, book):
+    source = "A < B & C > D"
+    draft = "甲 < 乙 & 丙 > 丁"
+    with repo.db:
+        repo.db.execute("UPDATE paragraphs SET source_text=? WHERE id='p1'", (source,))
+
+    class Echo:
+        def chat(self, messages, *, model):
+            user = messages[-1].content
+            if user.startswith(SINGLE_DRAFT_INSTRUCTIONS):
+                assert user.endswith("They left the city.") and '<p id=' not in user
+                content = "  原样 < 保留 > &  "
+            elif user.startswith(SINGLE_POLISH_INSTRUCTIONS):
+                assert user.endswith("初译\n原样 < 保留 > &") and '<p id=' not in user
+                content = "  原样 < 定稿 > &  "
+            else:
+                xml = ET.fromstring("<batch>" + user[user.index("<p id=") :] + "</batch>")
+                first, second = xml
+                if first.find("draft") is None:
+                    assert first.text == source
+                else:
+                    assert first.findtext("src") == source and first.findtext("draft") == draft
+                assert [first.get("id"), second.get("id")] == ["p1", "p2"]
+                content = (
+                    "```xml\r\n  <p\r\n id = 'p2'> 另译 </p>\r\n"
+                    '  <p id="p1" >\n甲 &lt; 乙 &amp; 丙 &gt; 丁\n</p> \r\n```'
+                )
+            return LLMResponse(content, model, 80, 30, 50, 20)
+
+    result = translate_book(repo, book.id, Echo(), preset="literary")
+    assert (result.requests, result.drafted, result.polished, result.failed) == (4, 3, 3, 0)
+    first = repo.paragraphs("c1")[0]
+    assert first.text_draft == first.text_polished == draft
+    (single,) = repo.paragraphs("c2")
+    assert single.text_draft == "原样 < 保留 > &"
+    assert single.text_polished == "原样 < 定稿 > &"
 
 
 def test_cli_workflow(db_path, repo, book, tmp_path, monkeypatch):
@@ -380,6 +446,55 @@ def test_automatic_phase_two_migration_on_open(db_path, repo, book):
             assert not polished.text_draft and not old.error_message
 
 
+def test_v020_chapter_title_migration_and_scoped_backfill(db_path, repo, book):
+    with repo.db:
+        repo.db.execute("UPDATE chapters SET title='River and City'")
+        repo.db.execute("ALTER TABLE chapters DROP COLUMN title_tgt")
+    repo.save_draft_result("p1", "旧译", "旧译")
+    repo.save_draft_result("p2", "另一段", "另一段")
+    repo.set_chapter_skipped(book.id, [2])
+
+    with connect(db_path, read_only=True) as db:
+        old = BookRepository(db).chapters(book.id)[0]
+        assert old.title == old.title_src == "River and City" and old.title_tgt == ""
+        assert "title_tgt" not in {r["name"] for r in db.execute("PRAGMA table_info(chapters)")}
+
+    fake = Fake()
+    with connect(db_path) as db:
+        migrated = BookRepository(db)
+        opts = {"preset": "eco", "chapter_seq_indices": [1]}
+        (estimate,) = estimate_book(migrated, book.id, **opts)
+        assert estimate.prep_requests == estimate.requests == 1
+        assert translate_book(migrated, book.id, fake, max_cost_usd=0, **opts).requests == 0
+        result = translate_book(migrated, book.id, fake, max_cost_usd=1e-9, **opts)
+        assert result.budget_reached and result.requests == 1 and result.drafted == 0
+        assert result.cost_usd == migrated.usage(book.id).cost_usd > 0
+        assert [r[0] for r in db.execute("SELECT stage FROM translation_runs")] == ["summary"]
+
+    with connect(db_path) as db:
+        reopened = BookRepository(db)
+        first, skipped = reopened.chapters(book.id)
+        assert first.title_src == "River and City" and first.title_tgt == "河流与城市"
+        assert skipped.title_tgt == "" and reopened.paragraphs("c1")[0].text_final == "旧译"
+        assert translate_book(reopened, book.id, fake).requests == 0
+    assert [call[0] for call in fake.calls] == ["title"]
+
+
+def test_title_request_checkpoints_before_draft(repo, book):
+    with repo.db:
+        repo.db.execute("UPDATE chapters SET title='River and City' WHERE id='c1'")
+    fake = Fake()
+    opts = {"chapter_seq_indices": [1]}
+    (estimate,) = estimate_book(repo, book.id, preset="balanced", **opts)
+    assert estimate.prep_requests == estimate.draft_batches == 1
+    first = translate_book(repo, book.id, fake, max_cost_usd=1e-9, **opts)
+    assert first.budget_reached and first.requests == 1 and first.drafted == 0
+    assert repo.chapters(book.id)[0].title_tgt == "河流与城市"
+    second = translate_book(repo, book.id, fake, **opts)
+    assert second.requests == 1 and second.drafted == 2
+    assert [call[0] for call in fake.calls] == ["title", "draft"]
+
+
 def test_invalid_prep_is_billed_and_can_resume(repo, book):
     repo.update_book_profile(book.id, BookProfile())
 
@@ -461,7 +576,11 @@ def test_approved_selection_and_stats(repo, book):
 def test_http_credential_precedence_without_process_environment(monkeypatch):
     from types import SimpleNamespace
 
-    synthetic = {"DEEPSEEK_API_KEY": "test-deepseek", "OPENAI_API_KEY": "test-openai"}
+    synthetic = {
+        "TYPBOOK_API_KEY": "test-typbook",
+        "DEEPSEEK_API_KEY": "test-deepseek",
+        "OPENAI_API_KEY": "test-openai",
+    }
     monkeypatch.setattr("typbook.translator.client.os", SimpleNamespace(getenv=synthetic.get))
     seen = []
 
@@ -476,9 +595,76 @@ def test_http_credential_precedence_without_process_environment(monkeypatch):
         )
 
     transport = httpx.MockTransport(handler)
-    for key in ("test-explicit", None, None):
+    for key in ("test-explicit", None, None, None):
         with OpenAICompatibleClient(api_key=key, transport=transport) as client:
             client.chat([], model="deepseek-chat")
         if len(seen) == 2:
+            del synthetic["TYPBOOK_API_KEY"]
+        if len(seen) == 3:
             del synthetic["DEEPSEEK_API_KEY"]
-    assert seen == ["Bearer test-explicit", "Bearer test-deepseek", "Bearer test-openai"]
+    assert seen == [
+        "Bearer test-explicit", "Bearer test-typbook", "Bearer test-deepseek", "Bearer test-openai",
+    ]
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_cli_model_and_transport_env_precedence(db_path, repo, book, monkeypatch, explicit):
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("TYPBOOK_FAST_MODEL", "deepseek-chat")
+    monkeypatch.setenv("TYPBOOK_SMART_MODEL", "deepseek-reasoner")
+    monkeypatch.setattr("typbook.translator.client.os", SimpleNamespace(getenv={
+        "TYPBOOK_BASE_URL": "https://env.invalid/v1",
+        "TYPBOOK_API_KEY": "test-env",
+    }.get))
+    seen = []
+
+    def handler(request):
+        body = json.loads(request.content)
+        seen.append((str(request.url), request.headers["Authorization"], body["model"]))
+        return httpx.Response(200, json={
+            "choices": [{"message": {"content": "```text\n汉语译文\n```"}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 4},
+        })
+
+    transport = httpx.MockTransport(handler)
+    monkeypatch.setattr(
+        "typbook.cli.translation.OpenAICompatibleClient",
+        lambda **kwargs: OpenAICompatibleClient(**kwargs, transport=transport),
+    )
+    model_flags = ["--fast-model", "deepseek-reasoner", "--smart-model", "deepseek-chat"]
+    connection_flags = ["--base-url", "https://cli.invalid/v1", "--api-key", "test-explicit"]
+    runner = CliRunner()
+    live = ["translate", str(db_path), "--preset", "literary", "--paragraphs", "p1"]
+    dry = runner.invoke(app, [*live, "--dry-run", *(model_flags if explicit else [])])
+    assert dry.exit_code == 0 and "requests 2" in dry.output and not seen
+    expected_dry = estimate_book(
+        repo, book.id, preset="literary", paragraph_ids=["p1"], slots=ModelSlotConfig(
+            fast_model="deepseek-reasoner" if explicit else "deepseek-chat",
+            smart_model="deepseek-chat" if explicit else "deepseek-reasoner",
+        ),
+    )[0]
+    assert f"estimated USD {expected_dry.cost_usd:.9f}" in dry.output
+    result = runner.invoke(app, [*live, *(model_flags + connection_flags if explicit else [])])
+    assert result.exit_code == 0, (result.output, result.exception)
+    url, key = ("cli", "explicit") if explicit else ("env", "env")
+    models = ["deepseek-reasoner", "deepseek-chat"] if explicit else [
+        "deepseek-chat", "deepseek-reasoner",
+    ]
+    assert seen == [(f"https://{url}.invalid/v1/chat/completions", f"Bearer test-{key}", m) for m in models]
+
+
+def test_estimate_cli_model_defaults_and_env_precedence(db_path, book, monkeypatch):
+    def estimate(*flags):
+        result = CliRunner().invoke(app, ["estimate", str(db_path), *flags])
+        assert result.exit_code == 0, (result.output, result.exception)
+        return result.output
+
+    monkeypatch.delenv("TYPBOOK_FAST_MODEL", raising=False)
+    monkeypatch.delenv("TYPBOOK_SMART_MODEL", raising=False)
+    defaults = estimate()
+    monkeypatch.setenv("TYPBOOK_FAST_MODEL", "deepseek-reasoner")
+    monkeypatch.setenv("TYPBOOK_SMART_MODEL", "deepseek-reasoner")
+    from_env = estimate()
+    assert defaults != from_env
+    assert defaults == estimate("--fast-model", "deepseek-chat", "--smart-model", "deepseek-chat")

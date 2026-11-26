@@ -28,8 +28,8 @@ if TYPE_CHECKING:
 INSERT_BOOK = """INSERT INTO books
     (id,title,author,source_path,source_sha256,approved_title,source_language,target_language,profile,brief_prepared)
     VALUES (:id,:title,:author,:source_path,:source_sha256,:approved_title,:source_language,:target_language,:profile,:brief_prepared)"""
-INSERT_CHAPTER = """INSERT INTO chapters (id,book_id,position,title,summary)
-    VALUES (:id,:book_id,:position,:title,:summary)"""
+INSERT_CHAPTER = """INSERT INTO chapters (id,book_id,position,title,title_tgt,summary)
+    VALUES (:id,:book_id,:position,:title,:title_tgt,:summary)"""
 INSERT_PARAGRAPH = """INSERT INTO paragraphs
     (id,chapter_id,position,source_text,role,page_start,page_end,batch_id,translation,status,preset,
      bboxes_json,note_refs_json,continues_from_prev,text_draft,text_polished,text_final,error_message)

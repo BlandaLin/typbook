@@ -3,8 +3,8 @@
 import json
 import re
 from collections import defaultdict
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Collection
+from dataclasses import dataclass, replace
 
 from typbook.domain.errors import RenderError
 from typbook.domain.models import BookRecord, ParagraphRecord, ParagraphRole, ParagraphStatus
@@ -23,6 +23,14 @@ class Note:
     label: str
     ordinal: int
     translator: bool
+    printed_prefix: str = ""
+
+    @property
+    def labeled_text(self) -> TextPair:
+        prefix = self.printed_prefix or self.label
+        if not prefix:
+            return self.text
+        return TextPair(f"{prefix} {self.text.source}", f"{prefix} {self.text.target}")
 
 
 @dataclass(frozen=True)
@@ -78,17 +86,20 @@ _TRANSLATOR_NOTE = re.compile(
 )
 
 
-def _split_note(text: str) -> tuple[str, str]:
+def _split_note(text: str) -> tuple[str, str, str]:
     if match := _NOTE_PREFIX.match(text):
-        return match[1] or match[2], text[match.end():]
-    return "", text
+        return match[1] or match[2], text[match.end():], match[0].strip()
+    return "", text, ""
 
 
 def _note(text: TextPair, ordinal: int) -> Note:
-    source_label, source = _split_note(text.source)
-    target_label, target = _split_note(text.target)
+    source_label, source, source_prefix = _split_note(text.source)
+    target_label, target, target_prefix = _split_note(text.target)
     translator = bool(_TRANSLATOR_NOTE.match(source) or _TRANSLATOR_NOTE.match(target))
-    return Note(TextPair(source, target), source_label or target_label, ordinal, translator)
+    return Note(
+        TextPair(source, target), source_label or target_label, ordinal, translator,
+        source_prefix or target_prefix,
+    )
 
 
 def _reference_keys(row: ParagraphRecord):
@@ -106,7 +117,9 @@ def _reference_keys(row: ParagraphRecord):
             yield (page, label), offset
 
 
-def _assemble_chapter(name: str, index: int, rows: list[tuple[ParagraphRecord, TextPair]]) -> Chapter:
+def _assemble_chapter(
+    title_src: str, title_tgt: str, index: int, rows: list[tuple[ParagraphRecord, TextPair]],
+) -> Chapter:
     # Match a page note only to an unambiguous source anchor on its original page.
     # Otherwise keep the note at its IR position and retain any original markers.
     notes_by_key = defaultdict(list)
@@ -143,24 +156,33 @@ def _assemble_chapter(name: str, index: int, rows: list[tuple[ParagraphRecord, T
         paragraphs.append(Passage(row.role, text, refs, footnotes.get(row.id)))
 
     # Native PDF outlines commonly repeat the first printed heading as chapter metadata.
-    display_name = name or f"第 {index} 章"
-    title = Passage(ParagraphRole.HEADING_1, TextPair(display_name, display_name))
+    display_name = title_src or f"第 {index} 章"
+    title = Passage(ParagraphRole.HEADING_1, TextPair(display_name, title_tgt or display_name))
     if paragraphs and paragraphs[0].role == ParagraphRole.HEADING_1:
         first = paragraphs[0].text.source
-        if not name or first.casefold().split() == name.casefold().split():
-            title = paragraphs.pop(0)
+        if not title_src or first.casefold().split() == title_src.casefold().split():
+            heading = paragraphs.pop(0)
+            title = replace(heading, text=TextPair(first, title_tgt or title_src or first))
     return Chapter(title, tuple(paragraphs), tuple(endnotes))
 
 
-def read_manuscript(repository: BookRepository, book_id: str, *, allow_partial=False) -> Manuscript:
+def read_manuscript(
+    repository: BookRepository, book_id: str, *, allow_partial: bool = False,
+    chapter_seq_indices: Collection[int] | None = None, source_only: bool = False,
+) -> Manuscript:
     book = repository.get_book(book_id)
     chapters = []
     translated = fallback = 0
     first_missing = None
     for index, chapter in enumerate(repository.chapters(book_id), 1):
+        if chapter_seq_indices is not None and index not in chapter_seq_indices:
+            continue
         rows = []
         for row in repository.paragraphs(chapter.id):
             if row.status == ParagraphStatus.SKIPPED:
+                continue
+            if source_only:
+                rows.append((row, TextPair(row.source_text, row.source_text)))
                 continue
             versions = (row.text_final, row.text_polished, row.text_draft)
             target = next((v for v in versions if v.strip()), "")
@@ -171,7 +193,8 @@ def read_manuscript(repository: BookRepository, book_id: str, *, allow_partial=F
                 first_missing = first_missing or row.id
             rows.append((row, TextPair(row.source_text, target or row.source_text)))
         if rows:
-            chapters.append(_assemble_chapter(chapter.title.strip(), index, rows))
+            title_tgt = "" if source_only else chapter.title_tgt.strip()
+            chapters.append(_assemble_chapter(chapter.title.strip(), title_tgt, index, rows))
     if fallback and not allow_partial:
         raise RenderError(
             f"{fallback} untranslated paragraph(s) (first: {first_missing}). "

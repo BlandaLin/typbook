@@ -218,7 +218,7 @@ def test_low_text_boundary_and_diagnostics(tmp_path):
 def test_roles_chapters_and_note_split(tmp_path):
     body = "This longer body provides the normal text size and column edges."
     rows = [(40, 80, "First chapter", 12), (40, 140, body, 12), (40, 155, body, 12),
-            (60, 230, "An indented quotation.", 12), (40, 445, "Fig. 1 A sketch", 9),
+            (60, 230, "An indented quotation with a full sentence.", 12), (40, 445, "Fig. 1 A sketch", 9),
             (40, 470, "1. A first footnote", 9), (40, 482, "2. A second footnote", 9)]
     notes = [(40, 100, "Endnotes", 18), (40, 180, "1. An endnote near the top.", 9)]
     parsed = PARSER.parse(pdf(tmp_path, [rows, notes], toc=[[1, "First chapter", 1], [1, "Endnotes", 2]]))
@@ -226,6 +226,107 @@ def test_roles_chapters_and_note_split(tmp_path):
     assert [p.role.value for p in parsed.paragraphs] == [
         "heading_1", "body", "blockquote", "caption", "footnote", "footnote", "heading_1", "endnote"]
     assert parsed.paragraphs[-1].chapter_id == parsed.chapters[-1].id
+
+
+def test_decorative_glyph_cannot_start_a_chapter_or_demote_a_heading(tmp_path):
+    path = tmp_path / "format-controls.pdf"
+    with fitz.open() as doc:
+        page = doc.new_page()
+        page.insert_text((40, 100), "D", fontsize=32)
+        page.insert_text((40, 160), "ABCOrdinary title", fontsize=20)
+        page.insert_text((40, 220), "This synthetic paragraph sets the main text size.", fontsize=12)
+        font = page.get_fonts()[0][0]
+        cmap = doc.get_new_xref()
+        doc.update_object(cmap, "<<>>")
+        doc.update_stream(cmap, b"""
+            /CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapType 2 def
+            1 begincodespacerange <00> <FF> endcodespacerange
+            4 beginbfchar <41> <200E> <42> <200F> <43> <FEFF>
+            <44> <2235> endbfchar endcmap end end
+        """)
+        doc.xref_set_key(font, "ToUnicode", f"{cmap} 0 R")
+        doc.set_toc([[1, "∵", 1]])
+        doc.save(path)
+
+    parsed = PARSER.parse(path)
+    assert [(p.source_text, p.role) for p in parsed.paragraphs] == [
+        ("∵", "body"), ("Ordinary title", "heading_1"),
+        ("This synthetic paragraph sets the main text size.", "body"),
+    ]
+    assert [c.title for c in parsed.chapters] == ["Body", "Ordinary title"]
+
+
+def test_short_indented_fragments_are_body(tmp_path):
+    body = "This wide synthetic sentence sets both edges of the main body column."
+    fragments = [(64, 210, "A. Example", 12), (64, 255, "Short section title", 12),
+                 (64, 300, "63", 12), (64, 345, "Long Section Heading About Example Plants", 12)]
+    quote = [(64, 390, "Along the silent river", 12), (64, 404, "we walked", 12)]
+    rows = [(40, 105, body, 12), (40, 120, body, 12), *fragments, *quote]
+    parsed = PARSER.parse(pdf(tmp_path, [rows]))
+    roles = {p.source_text: p.role for p in parsed.paragraphs}
+    assert all(roles[text] == "body" for _, _, text, _ in fragments)
+    assert roles["Along the silent river we walked"] == "blockquote"
+
+
+@pytest.mark.parametrize("note_y", [470, 560])
+def test_detached_footnote_baseline_does_not_join_body_across_pages(tmp_path, note_y):
+    rows = [(40, note_y - 36, "This deliberately unfinished body sentence carries", 12),
+            (40, note_y - 2, "4", 7), (40, 140, "An opening sentence of normal size.", 12),
+            (61, note_y, "Synthetic reference contains more than six words", 9)]
+    next_page = [(40, 120, "over to the next page.", 12)]
+    parsed = PARSER.parse(pdf(tmp_path, [rows, next_page]))
+    note, = [p for p in parsed.paragraphs if p.role == "footnote"]
+    assert note.source_text == "4 Synthetic reference contains more than six words"
+    assert (note.page_start, note.page_end, refs(note)) == (1, 1, [])
+    first, second = json.loads(note.bboxes_json)
+    assert first["atom"].split(".")[1] != second["atom"].split(".")[1]
+    assert all(p.source_text != "4" for p in parsed.paragraphs)
+    joined, = [p for p in parsed.paragraphs if p.continues_from_prev]
+    assert joined.source_text == "This deliberately unfinished body sentence carries over to the next page."
+    assert parsed.diagnostics.cross_page_merges == 1
+
+
+def test_page_number_near_body_sized_text_stays_a_marginal(tmp_path):
+    rows = [(40, 130, "The regular body sets the type size for this page.", 12),
+            (30, 570, "6", 7), (40, 210, "An intervening block.", 12),
+            (49, 572, "Body-sized text by the margin.", 12)]
+    parsed = PARSER.parse(pdf(tmp_path, [rows]))
+    assert "6" not in [p.source_text for p in parsed.paragraphs]
+    log, = parsed.clean_logs
+    assert (log.rule, log.before_text) == ("page_number", "6")
+
+
+def test_endnote_does_not_join_next_page_body(tmp_path):
+    rows = [(40, 90, "Endnotes", 18),
+            (40, 145, "This ordinary sentence sets the size of the main body.", 12),
+            (40, 485, "1. A synthetic endnote with no closing punctuation", 9)]
+    following = [(40, 145, "ordinary body starts on the next page.", 12)]
+    parsed = PARSER.parse(pdf(tmp_path, [rows, following]))
+    note, = [p for p in parsed.paragraphs if p.role == "endnote"]
+    assert note.source_text == "1. A synthetic endnote with no closing punctuation"
+    assert (note.page_start, note.page_end) == (1, 1)
+    assert parsed.paragraphs[-1].source_text == following[0][2]
+    assert parsed.diagnostics.cross_page_merges == 0
+
+
+@pytest.mark.parametrize("footer", [
+    "© Author, 2026 | doi:10.1163/example",
+    "© Author, 2026",
+    "https://doi.org/10.1163/example",
+])
+def test_single_publisher_footer_is_audited_only_at_the_page_edge(tmp_path, footer):
+    row = [(40, 130, "This ordinary body has enough normal-sized text.", 12)]
+    parsed = PARSER.parse(pdf(tmp_path, [
+        [*row, (42, 300, footer, 10), (40, 440, "An ordinary closing sentence.", 12),
+         (42, 548, footer, 10)],
+        row,
+    ]))
+    assert [p.page_start for p in parsed.paragraphs if p.source_text == footer] == [1]
+    log, = parsed.clean_logs
+    assert (log.rule, log.page, log.before_text, log.after_text) == (
+        "publisher_copyright", 1, footer, "",
+    )
+    assert json.loads(log.evidence_json)["bbox"][1] > 0.88 * 600
 
 
 def test_rotated_text_uses_unrotated_source_coordinates(tmp_path):

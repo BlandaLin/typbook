@@ -8,14 +8,14 @@ from dataclasses import asdict, dataclass, replace
 from typbook.domain.errors import ScanOnlyPdfError
 from typbook.domain.models import ChapterRecord, ParagraphRecord, ParagraphRole
 from typbook.parser.base import ParseDiagnostics
-from typbook.parser.geometry import Line
-from typbook.parser.text import NoteRef, cjk, join_text
+from typbook.parser.geometry import NOTE_SIZE_RATIO, NOTE_ZONE_START, Line, bottom_note_labels
+from typbook.parser.text import NOTE, NOTE_LABEL, NoteRef, cjk, join_text
 
 CAPTION = re.compile(r"^(?:fig(?:ure)?\.?|table|图|表)\s*\d", re.IGNORECASE)
-NOTE = re.compile(r"^(?:\[(\d+)\]|(\d+)[.)]?|([*†‡§]))\s+(?=\S)")
 STOP = re.compile(r"""[.!?。！？…]["'”’»）)\]]*$""")
 NOTES = {"notes", "endnotes", "end notes"}
 END_NOTES = {"bibliography", "references", "index", "acknowledgments", "appendix"}
+NOTE_ROLES = {ParagraphRole.FOOTNOTE, ParagraphRole.ENDNOTE}
 
 
 def check_text(pages, total, allow_low_text, pua):
@@ -34,14 +34,14 @@ def check_text(pages, total, allow_low_text, pua):
     return diagnostics
 
 
-def anchor_detached(page):
+def anchor_detached(lines):
     """A marker must touch a unique host's horizontal text interval in its own column."""
-    markers = [line for line in page.lines if line.zone == "body" and line.size < 8.5
+    markers = [line for line in lines if line.zone == "body" and line.size < 8.5
                and re.fullmatch(r"[0-9]{1,3}", line.text.raw)]
     if not markers:
-        return page.lines
+        return lines
     attached = set()
-    hosts = [line for line in page.lines if line.zone == "body" and line.size >= 10]
+    hosts = [line for line in lines if line.zone == "body" and line.size >= 10]
     # Side-by-side text on one baseline supplies a physical column boundary.
     # It also constrains a wider line elsewhere on the page that overlaps both columns.
     boundaries = set()
@@ -66,7 +66,7 @@ def anchor_detached(page):
                     and not any(host.box.x0 < edge <= x for edge in boundaries)):
                 matches.append(host)
         label = marker.text.raw
-        ref = NoteRef(label, 0, page.number, tuple(marker.box), resolved=False)
+        ref = NoteRef(label, 0, marker.page, tuple(marker.box), resolved=False)
         if len(matches) == 1:
             host = matches[0]
             offset = sum(edge <= x + 0.1 for edge in host.text.right_edges)
@@ -78,7 +78,7 @@ def anchor_detached(page):
                 attached.add(marker.atom)
                 continue
         marker.text = replace(marker.text, refs=(ref,))
-    return [line for line in page.lines if line.atom not in attached]
+    return [line for line in lines if line.atom not in attached]
 
 
 def breaks(prev, line, left, profile):
@@ -93,7 +93,7 @@ def breaks(prev, line, left, profile):
             or line.box.x0 - left > 0.8 * prev.size and abs(prev.box.x0 - left) <= 2)
 
 
-def groups(lines, profile):
+def groups(lines, profile, note_labels):
     blocks = defaultdict(list)
     for line in lines:
         blocks[line.block].append(line)
@@ -101,9 +101,12 @@ def groups(lines, profile):
     for block in blocks.values():
         group = []
         for line in block:
-            if group and breaks(group[-1], line, min(x.box.x0 for x in group), profile):
+            label = note_labels.get(line.atom)
+            if group and (label or breaks(group[-1], line, min(x.box.x0 for x in group), profile)):
                 result.append(group)
                 group = []
+            if label:
+                group.append(label)
             group.append(line)
         if group:
             result.append(group)
@@ -152,7 +155,7 @@ def outline_groups(groups, toc):
 
 
 def note_number(text):
-    match = NOTE.match(text)
+    match = NOTE.match(text) or NOTE_LABEL.fullmatch(text)
     if match and (match[1] or match[2]):
         return int(match[1] or match[2])
     return None
@@ -174,25 +177,27 @@ def role_of(lines, page, profile, toc, notes, previous):
     text = " ".join(line.text.raw for line in lines)
     if first.inset:
         return ParagraphRole.INSET
+    has_words = any(char.isalnum() for char in text)
     level = toc.get(key(" ".join(line.text.visible for line in lines)))
-    if level and len(lines) <= 6 and len(text) <= 160:
+    if has_words and level and len(lines) <= 6 and len(text) <= 160:
         return ParagraphRole(f"heading_{min(level, 4)}")
     if len(text) <= 120 and len(lines) <= 2 and CAPTION.match(text):
         return ParagraphRole.CAPTION
-    if (len(text) <= 160 and len(lines) <= 3 and first.size >= 1.18 * profile.size
+    if (has_words and len(text) <= 160 and len(lines) <= 3 and first.size >= 1.18 * profile.size
             and not (STOP.search(text) and (len(text) >= 50 or len(text.split()) >= 8))):
         rank = 1 + sum(size > first.size for size in profile.heading_sizes)
         return ParagraphRole(f"heading_{min(4, rank)}")
     note_role = ParagraphRole.ENDNOTE if notes else ParagraphRole.FOOTNOTE
     continues_note = (previous and previous.role == note_role and not STOP.search(previous.text)
                       and not breaks(previous.lines[-1], first, first.box.x0, profile))
-    if ((notes or first.box.y0 >= 0.72 * page.height) and first.size <= 0.94 * profile.size
+    if ((notes or first.box.y0 >= NOTE_ZONE_START * page.height)
+            and first.size <= NOTE_SIZE_RATIO * profile.size
             and len(text) >= 8 and any(c.isalpha() for c in text) and (NOTE.match(text) or continues_note)):
         return note_role
     inset_left = min(line.box.x0 for line in lines) - profile.left
-    if ((inset_left > profile.size and max(x.box.x1 for x in lines) <= profile.right - 2)
-            or (len(lines) >= 2 and first.font != profile.font
-                and any(style in first.font.lower() for style in ("italic", "oblique")))):
+    if (inset_left > profile.size and max(line.box.x1 for line in lines) <= profile.right - 2
+            and any(char.isalpha() for char in text)
+            and (len(lines) >= 2 or len(text) >= 40 and STOP.search(text))):
         return ParagraphRole.BLOCKQUOTE
     return ParagraphRole.BODY
 
@@ -213,14 +218,19 @@ class Passage:
 def passage(role, lines):
     result = Passage(role, [], "", [])
     for line in lines:
-        result.append(Passage(role, [line], line.text.visible, list(line.text.refs)))
+        text, refs = line.text.visible, list(line.text.refs)
+        if not result.lines and role in NOTE_ROLES and refs and refs[0].offset == 0:
+            label = NOTE.match(line.text.raw)
+            if label and refs[0].label == label[0].strip():
+                text, refs = join_text(refs[0].label, (), text, refs[1:])
+        result.append(Passage(role, [line], text, refs))
     return result
 
 
 def same_paragraph(previous, current, profile):
     if previous.role != current.role:
         return False
-    if current.role in {ParagraphRole.FOOTNOTE, ParagraphRole.ENDNOTE}:
+    if current.role in NOTE_ROLES:
         # A continuation can have a hanging indent and originate in a new PDF block.
         return (not NOTE.match(current.lines[0].text.raw) and not STOP.search(previous.text)
                 and not breaks(previous.lines[-1], current.lines[0], current.lines[0].box.x0, profile))
@@ -236,7 +246,10 @@ def page_passages(page, profile, entries, notes):
     toc = {key(title): level for level, title in entries}
     result = []
     seen = 0
-    for lines in outline_groups(groups(anchor_detached(page), profile), toc):
+    note_labels = bottom_note_labels(page, page.lines, profile.size)
+    label_atoms = {label.atom for label in note_labels.values()}
+    unpaired = [line for line in page.lines if line.atom not in label_atoms]
+    for lines in outline_groups(groups(anchor_detached(unpaired), profile, note_labels), toc):
         name = key(" ".join(line.text.raw for line in lines))
         if name in END_NOTES:
             notes = False
@@ -245,10 +258,10 @@ def page_passages(page, profile, entries, notes):
         seen += len(lines)
         previous = result[-1] if result else None
         role = role_of(lines, page, profile, toc, notes, previous)
-        chunks = split_notes(lines) if role in {ParagraphRole.FOOTNOTE, ParagraphRole.ENDNOTE} else [lines]
+        chunks = split_notes(lines) if role in NOTE_ROLES else [lines]
         for chunk in chunks:
             current = passage(role, chunk)
-            if role in {ParagraphRole.FOOTNOTE, ParagraphRole.ENDNOTE} and (
+            if role in NOTE_ROLES and (
                 len(current.text) < 8 or not any(c.isalpha() for c in current.text)
             ):
                 current.role = ParagraphRole.BODY
@@ -287,6 +300,7 @@ def assemble(pages, profile, outline, book_id, excluded):
     notes = False
     merges = 0
     pending = ""
+    previous = None
     for number in sorted(n for n in entries if n < pages[0].number):
         for level, title in entries[number]:
             if level == 1:
@@ -316,10 +330,11 @@ def assemble(pages, profile, outline, book_id, excluded):
                 item.chapter = item.text
         left = min((line.box.x0 for p in batch if p.role == ParagraphRole.BODY for line in p.lines),
                    default=0)
-        if all_passages and continues(all_passages[-1], batch[0], left):
-            all_passages[-1].append(batch.pop(0))
+        if previous and continues(previous, batch[0], left):
+            previous.append(batch.pop(0))
             merges += 1
         all_passages.extend(batch)
+        previous = next((item for item in reversed(batch) if item.role not in NOTE_ROLES), previous)
     position = 0
     for item in all_passages:
         if not chapters or item.chapter:

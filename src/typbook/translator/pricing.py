@@ -4,6 +4,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from decimal import Decimal
+from math import ceil
 from types import MappingProxyType
 
 from typbook.domain.models import (
@@ -11,7 +12,6 @@ from typbook.domain.models import (
     ModelPricing,
     ModelSlotConfig,
     PresetName,
-    RunStage,
 )
 from typbook.storage.repository import BookRepository
 from typbook.translator.batcher import batch_prompt, batches
@@ -34,6 +34,7 @@ DEFAULT_PRICING = MappingProxyType(
             input_cache_hit_per_1m="0.14",
             input_cache_miss_per_1m="0.55",
             output_per_1m="2.19",
+            reasoning_output_multiplier="5.0",
         ),
     }
 )
@@ -65,9 +66,15 @@ def charge(rate, hit, miss, output):
 
 
 def model_rates(pricing=None):
-    rates = {**DEFAULT_PRICING, **(pricing or {})}
-    if any(name != rate.model for name, rate in rates.items()):
-        raise ValueError("Pricing keys must agree with the configured model names")
+    rates = dict(DEFAULT_PRICING)
+    for name, rate in (pricing or {}).items():
+        if name != rate.model:
+            raise ValueError("Pricing keys must agree with the configured model names")
+        if name in rates and "reasoning_output_multiplier" not in rate.model_fields_set:
+            rate = rate.model_copy(update={
+                "reasoning_output_multiplier": rates[name].reasoning_output_multiplier,
+            })
+        rates[name] = rate
     return rates
 
 
@@ -89,6 +96,7 @@ class _Budget:
     prep_requests: int = 0
 
     def add(self, rate, hit, miss, output):
+        output = ceil(output * rate.reasoning_output_multiplier)
         self.hit += hit
         self.miss += miss
         self.output += output
@@ -101,10 +109,11 @@ class _Budget:
         hit = (book if warm else 0) + (chapter if prefix.chapter_prefix in warm else 0)
         warm.add(prefix.chapter_prefix)
         dynamic = estimate_tokens(batch_prompt(group, polish=polish, terms=terms))
-        output = sum(draft_length(p) + estimate_tokens(f'<p id="{p.id}"></p>') for p in group)
+        output = sum(draft_length(p) for p in group)
+        if len(group) > 1:
+            output += sum(estimate_tokens(f'<p id="{p.id}"></p>') for p in group)
         if polish:
             self.polish_batches += 1
-            output += (output + 1) // 2
         else:
             self.draft_batches += 1
         self.add(rate, hit, book + chapter - hit + dynamic, output)
@@ -144,12 +153,10 @@ def estimate_book(
             retranslate=retranslate,
         )
         prefix = translation_prefix(book, terms, mode)
-        if mode != PresetName.ECO:
-            for task in prep_tasks(repository, book_id, work):
-                miss = sum(estimate_tokens(m.content) for m in task.messages())
-                output = 200 if task.stage == RunStage.SUMMARY else 350
-                budget.prep_requests += 1
-                budget.add(price_for(rates, slots.fast_model), 0, miss, output)
+        for task in prep_tasks(repository, book_id, work, preset=mode):
+            miss = sum(estimate_tokens(m.content) for m in task.messages())
+            budget.prep_requests += 1
+            budget.add(price_for(rates, slots.fast_model), 0, miss, task.estimated_output_tokens)
         for target in work:
             summary = "" if mode == PresetName.ECO else target.chapter.summary
             if mode != PresetName.ECO and not summary.strip():

@@ -18,6 +18,7 @@ CREATE TABLE IF NOT EXISTS chapters (
     book_id TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
     position INTEGER NOT NULL CHECK (position >= 0),
     title TEXT NOT NULL,
+    title_tgt TEXT NOT NULL DEFAULT '',
     summary TEXT NOT NULL,
     UNIQUE (book_id, position)
 );

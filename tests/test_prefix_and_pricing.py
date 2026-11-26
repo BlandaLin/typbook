@@ -3,8 +3,10 @@ import socket
 from dataclasses import FrozenInstanceError
 from decimal import Decimal
 from hashlib import sha256
+from math import ceil
 
 import pytest
+from pydantic import ValidationError
 from typer.testing import CliRunner
 
 from typbook.cli.main import app
@@ -13,6 +15,7 @@ from typbook.domain.models import (
     BookRecord,
     GlossaryTerm,
     ModelPricing,
+    ModelSlotConfig,
     ParagraphStatus,
     PresetName,
     TranslationRunRecord,
@@ -90,34 +93,69 @@ def test_cost_formula_and_model_routing(repo, book):
     assert 0 < eco.cost_usd < balanced.cost_usd < literary.cost_usd
     assert eco.input_cache_hit_tokens > 0 and eco.input_cache_miss_tokens > 0
     assert balanced.output_tokens == eco.output_tokens < literary.output_tokens
-    fast, smart = DEFAULT_PRICING["deepseek-chat"], DEFAULT_PRICING["deepseek-reasoner"]
-
-    def charge(hit, miss, output, rate):
-        return (
-            hit * rate.input_cache_hit_per_1m
-            + miss * rate.input_cache_miss_per_1m
-            + output * rate.output_per_1m
+    rate = DEFAULT_PRICING["deepseek-chat"]
+    assert ModelSlotConfig().fast_model == ModelSlotConfig().smart_model == rate.model
+    assert rate.reasoning_output_multiplier == 1
+    for item in (eco, balanced, literary):
+        assert item.cost_usd == (
+            item.input_cache_hit_tokens * rate.input_cache_hit_per_1m
+            + item.input_cache_miss_tokens * rate.input_cache_miss_per_1m
+            + item.output_tokens * rate.output_per_1m
         ) / 1_000_000
-
-    for item in (eco, balanced):
-        assert item.cost_usd == charge(
-            item.input_cache_hit_tokens, item.input_cache_miss_tokens, item.output_tokens, fast
-        )
     assert eco.draft_batches == balanced.draft_batches == literary.draft_batches == 2
     assert literary.polish_batches == 2 and balanced.polish_batches == 0
-    assert literary.cost_usd == balanced.cost_usd + charge(
-        literary.input_cache_hit_tokens - balanced.input_cache_hit_tokens,
-        literary.input_cache_miss_tokens - balanced.input_cache_miss_tokens,
-        literary.output_tokens - balanced.output_tokens,
-        smart,
-    )
     separate = estimate_book(repo, "b", max_batch_items=1)
-    assert all(merged.cost_usd < single.cost_usd for merged, single in
-               zip((eco, balanced, literary), separate, strict=True))
-    free = ModelPricing(
-        model=smart.model, input_cache_hit_per_1m=0, input_cache_miss_per_1m=0, output_per_1m=0
+    assert all(item.draft_batches == 3 for item in separate)
+
+
+def test_reasoning_multiplier_scales_output_and_cost(repo, book, db_path, tmp_path):
+    repo.save_draft_result("p3", "样本", "样本")
+    scope = {"preset": "literary", "chapter_seq_indices": [2]}
+    (chat,) = estimate_book(repo, book.id, **scope)
+    rate = DEFAULT_PRICING["deepseek-reasoner"]
+    slots = ModelSlotConfig(smart_model=rate.model)
+    (reasoner,) = estimate_book(repo, book.id, slots=slots, **scope)
+    assert chat.requests == reasoner.requests == 1
+    assert reasoner.output_tokens == 5 * chat.output_tokens
+    assert reasoner.input_cache_miss_tokens == chat.input_cache_miss_tokens
+    assert reasoner.cost_usd == (
+        reasoner.input_cache_miss_tokens * rate.input_cache_miss_per_1m
+        + reasoner.output_tokens * rate.output_per_1m
+    ) / 1_000_000
+    assert reasoner.cost_usd > chat.cost_usd
+
+    legacy = rate.model_dump(exclude={"reasoning_output_multiplier"})
+    legacy["output_per_1m"] = Decimal(3)
+    (legacy_rates,) = estimate_book(
+        repo, book.id, slots=slots, pricing={rate.model: ModelPricing(**legacy)}, **scope,
     )
-    assert estimate_book(repo, "b", pricing={free.model: free})[-1].cost_usd == balanced.cost_usd
+    assert legacy_rates.output_tokens == reasoner.output_tokens
+    assert legacy_rates.cost_usd > reasoner.cost_usd
+
+    override = rate.model_copy(update={"reasoning_output_multiplier": Decimal("2.5")})
+    (custom,) = estimate_book(repo, book.id, slots=slots, pricing={rate.model: override}, **scope)
+    assert custom.output_tokens == ceil(Decimal("2.5") * chat.output_tokens)
+    assert chat.cost_usd < custom.cost_usd < reasoner.cost_usd
+
+    pricing_path = tmp_path / "pricing.json"
+    pricing_path.write_text(json.dumps([override.model_dump(mode="json")]), encoding="utf-8")
+    dry = CliRunner().invoke(
+        app,
+        [
+            "translate", str(db_path), "--dry-run", "--preset", "literary", "--chapters", "2",
+            "--smart-model", rate.model, "--pricing", str(pricing_path),
+        ],
+    )
+    assert dry.exit_code == 0, dry.output
+    assert f"output {custom.output_tokens} | estimated USD {custom.cost_usd:.9f}" in dry.output
+
+
+@pytest.mark.parametrize("multiplier", ["0.99", "NaN", "Infinity"])
+def test_reasoning_multiplier_must_be_at_least_one_and_finite(multiplier):
+    fields = DEFAULT_PRICING["deepseek-chat"].model_dump()
+    fields["reasoning_output_multiplier"] = multiplier
+    with pytest.raises(ValidationError):
+        ModelPricing.model_validate(fields)
 
 
 def test_cold_single_request_and_empty_books(repo, book):

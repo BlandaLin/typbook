@@ -4,10 +4,14 @@ import json
 from dataclasses import dataclass
 
 from typbook.domain.errors import TypbookError
-from typbook.domain.models import BookProfile, GlossaryTerm, ParagraphStatus, RunStage
+from typbook.domain.models import BookProfile, GlossaryTerm, ParagraphStatus, PresetName, RunStage
 from typbook.translator.batcher import unfence
 from typbook.translator.client import ChatMessage
-from typbook.translator.prompts import CHAPTER_SUMMARY_PROMPT, PREP_BOOK_BRIEF_PROMPT
+from typbook.translator.prompts import (
+    CHAPTER_SUMMARY_PROMPT,
+    CHAPTER_TITLE_PROMPT,
+    PREP_BOOK_BRIEF_PROMPT,
+)
 
 
 def chapter_samples(repo, chapter_id):
@@ -39,6 +43,10 @@ class PrepTask:
     target_id: str
     title: str
     samples: list
+
+    @property
+    def estimated_output_tokens(self):
+        return 200 if self.stage == RunStage.SUMMARY else 350
 
     def messages(self):
         prompt = (
@@ -92,16 +100,40 @@ class PrepTask:
             repo.upsert_glossary_terms(book_id, terms)
 
 
-def prep_tasks(repo, book_id, work):
-    if not work:
-        return
-    book = repo.get_book(book_id)
-    legacy_brief = book.profile != BookProfile() and bool(repo.list_glossary_terms(book_id))
-    if not book.brief_prepared and not legacy_brief:
-        yield PrepTask(RunStage.GLOSSARY, book_id, book.title, book_samples(repo, book_id))
+@dataclass(frozen=True)
+class ChapterTitleTask:
+    chapter_id: str
+    title: str
+    previous_title: str
+    stage = RunStage.SUMMARY
+
+    @property
+    def estimated_output_tokens(self):
+        return max(12, len(self.title))
+
+    def messages(self):
+        return [ChatMessage("system", CHAPTER_TITLE_PROMPT), ChatMessage("user", self.title)]
+
+    def save(self, repo, book_id, content, auto_approve=False):
+        title = unfence(content).strip()
+        if not title:
+            raise ValueError("Empty translated chapter title")
+        repo.save_chapter_title(self.chapter_id, title, previous_title=self.previous_title)
+
+
+def prep_tasks(repo, book_id, work, *, preset):
+    prepare_context = preset != PresetName.ECO
+    if prepare_context and any(target.paragraphs for target in work):
+        book = repo.get_book(book_id)
+        if not book.brief_prepared and not (
+            book.profile != BookProfile() and repo.list_glossary_terms(book_id)
+        ):
+            yield PrepTask(RunStage.GLOSSARY, book_id, book.title, book_samples(repo, book_id))
     for target in work:
         chapter = target.chapter
-        if not chapter.summary.strip():
+        if chapter.needs_title_translation:
+            yield ChapterTitleTask(chapter.id, chapter.title_src, chapter.title_tgt)
+        if prepare_context and target.paragraphs and not chapter.summary.strip():
             yield PrepTask(
                 RunStage.SUMMARY, chapter.id, chapter.title, chapter_samples(repo, chapter.id)
             )

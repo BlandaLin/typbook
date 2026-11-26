@@ -24,13 +24,22 @@ from typbook.domain.models import (
 )
 from typbook.storage.db import connect
 from typbook.storage.repository import BookRepository
-from typbook.translator.client import DEFAULT_BASE_URL, OpenAICompatibleClient
+from typbook.translator.client import OpenAICompatibleClient
 from typbook.translator.pricing import estimate_book
 from typbook.translator.scheduler import translate_book
 
 console = Console()
 BookOption = Annotated[
     str | None, typer.Option("--book", help="Book ID for a multi-book database.")
+]
+ChapterSelection = Annotated[
+    str | None, typer.Option("--chapters", help="1-based chapter numbers, e.g. 1,3-5.")
+]
+FastModelOption = Annotated[
+    str | None, typer.Option(help="Fast model. Defaults to TYPBOOK_FAST_MODEL or deepseek-chat.")
+]
+SmartModelOption = Annotated[
+    str | None, typer.Option(help="Polish model. Defaults to TYPBOOK_SMART_MODEL or deepseek-chat.")
 ]
 TSV_FIELDS = ("id", "term_src", "term_tgt", "local_context", "sort_key", "approved")
 
@@ -72,6 +81,15 @@ def _select(expression, values, *, literal_ids=False):
     return selected
 
 
+def selected_chapter_indices(
+    repo: BookRepository, book_id: str, expression: str | None
+) -> set[int] | None:
+    if expression is None:
+        return None
+    numbers = list(range(1, len(repo.chapters(book_id)) + 1))
+    return _select(expression, numbers)
+
+
 def chapters(db_path: Path, book: BookOption = None):
     """List chapter numbers, page spans, sizes and translation states."""
     with selected_book(db_path, book) as (repo, record):
@@ -98,15 +116,22 @@ def chapters(db_path: Path, book: BookOption = None):
 
 def skip_chapter(
     db_path: Path,
-    chapter: Annotated[list[int], typer.Option("--chapter", min=1)],
+    chapter: Annotated[
+        list[int] | None, typer.Option("--chapter", min=1, help="One chapter. Repeat as needed.")
+    ] = None,
+    chapters: ChapterSelection = None,
     unskip: bool = False,
     book: BookOption = None,
 ):
     """Skip selected chapters or restore their saved translation states."""
     with selected_book(db_path, book) as (repo, record):
-        repo.set_chapter_skipped(record.id, chapter, skipped=not unskip)
+        selected = selected_chapter_indices(repo, record.id, chapters)
+        indices = sorted(set(chapter or ()) | (selected or set()))
+        if not indices:
+            raise ValueError("Choose chapters with --chapters or --chapter.")
+        repo.set_chapter_skipped(record.id, indices, skipped=not unskip)
         typer.echo(
-            ("Restored" if unskip else "Skipped") + " chapters " + ", ".join(map(str, chapter))
+            ("Restored" if unskip else "Skipped") + " chapters " + ", ".join(map(str, indices))
         )
 
 
@@ -116,6 +141,7 @@ def glossary(
     import_file: Annotated[Path | None, typer.Option("--import")] = None,
     approve_all: bool = False,
     book: BookOption = None,
+    limit: Annotated[int | None, typer.Option(min=0, help="Maximum terms to display.")] = None,
 ):
     """Review terms, round-trip a UTF-8 TSV, or approve all candidates."""
     with selected_book(db_path, book) as (repo, record):
@@ -145,7 +171,7 @@ def glossary(
             typer.echo(f"Exported {len(terms)} terms")
         else:
             table = Table("Source", "Translation", "Context", "Approved")
-            for t in terms:
+            for t in terms[:limit]:
                 table.add_row(
                     Text(t.term_src), Text(t.term_tgt), Text(t.local_context), str(t.approved)
                 )
@@ -155,16 +181,16 @@ def glossary(
 def translate(
     db_path: Path,
     preset: PresetName = PresetName.BALANCED,
-    chapters: Annotated[
-        str | None, typer.Option(help="1-based chapter numbers, e.g. 1,3-5.")
-    ] = None,
+    chapters: ChapterSelection = None,
     paragraphs: Annotated[
         str | None, typer.Option(help="Paragraph IDs or 1-based book positions.")
     ] = None,
-    fast_model: str = "deepseek-chat",
-    smart_model: str = "deepseek-reasoner",
-    base_url: str = DEFAULT_BASE_URL,
-    api_key: str | None = None,
+    fast_model: FastModelOption = None,
+    smart_model: SmartModelOption = None,
+    base_url: Annotated[
+        str | None, typer.Option(help="Chat API URL. Defaults to TYPBOOK_BASE_URL or DeepSeek.")
+    ] = None,
+    api_key: Annotated[str | None, typer.Option(help="API key override. Prefer TYPBOOK_API_KEY.")] = None,
     max_cost_usd: Annotated[float | None, typer.Option(min=0)] = None,
     auto_approve_glossary: bool = False,
     retry_failed: bool = False,
@@ -177,8 +203,7 @@ def translate(
 ):
     """Translate the selected work, resume a draft, or estimate offline."""
     with selected_book(db_path, book) as (repo, record):
-        all_chapters = repo.chapters(record.id)
-        seq = _select(chapters, list(range(1, len(all_chapters) + 1)))
+        seq = selected_chapter_indices(repo, record.id, chapters)
         ids = None
         if paragraphs is not None:
             ids = _select(paragraphs, repo.ordered_paragraph_ids(record.id), literal_ids=True)
@@ -194,7 +219,7 @@ def translate(
             "paragraph_ids": ids,
             "retry_failed": retry_failed,
             "retranslate": retranslate,
-            "slots": ModelSlotConfig(fast_model=fast_model, smart_model=smart_model),
+            "slots": ModelSlotConfig.from_env(fast_model=fast_model, smart_model=smart_model),
             "pricing": rates,
         }
         (estimate,) = estimate_book(repo, record.id, **options)

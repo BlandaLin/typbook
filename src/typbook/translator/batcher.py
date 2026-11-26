@@ -1,4 +1,4 @@
-"""Chapter-local packing and the XML wire contract."""
+"""Chapter-local packing and translation response protocols."""
 
 import json
 import re
@@ -7,7 +7,17 @@ from xml.etree import ElementTree as ET
 
 from typbook.domain.errors import BatchAlignmentError
 from typbook.domain.models import ParagraphRecord
-from typbook.translator.prompts import BATCH_DRAFT_INSTRUCTIONS, BATCH_POLISH_INSTRUCTIONS
+from typbook.translator.prompts import (
+    BATCH_DRAFT_INSTRUCTIONS,
+    BATCH_POLISH_INSTRUCTIONS,
+    SINGLE_DRAFT_INSTRUCTIONS,
+    SINGLE_POLISH_INSTRUCTIONS,
+)
+
+_FENCE = re.compile(
+    r"(?P<fence>`{3,}|~{3,})[^\r\n]*\r?\n(?P<body>.*?)^[ \t]*(?P=fence)[ \t]*$",
+    re.DOTALL | re.MULTILINE,
+)
 
 
 def batches(
@@ -34,6 +44,7 @@ def batches(
 
 
 def encode_batch(batch, *, polish=False):
+    """Serialize source and draft text through XML escaping, including IDs and roles."""
     nodes = []
     for p in batch:
         node = ET.Element("p", id=p.id, role=p.role.value)
@@ -47,7 +58,11 @@ def encode_batch(batch, *, polish=False):
 
 
 def batch_prompt(batch, *, polish=False, terms=(), anchor=None):
-    parts = [BATCH_POLISH_INSTRUCTIONS if polish else BATCH_DRAFT_INSTRUCTIONS]
+    single = len(batch) == 1
+    if single:
+        parts = [SINGLE_POLISH_INSTRUCTIONS if polish else SINGLE_DRAFT_INSTRUCTIONS]
+    else:
+        parts = [BATCH_POLISH_INSTRUCTIONS if polish else BATCH_DRAFT_INSTRUCTIONS]
     local = [
         (t.term_src, t.term_tgt, t.local_context)
         for t in terms
@@ -59,13 +74,27 @@ def batch_prompt(batch, *, polish=False, terms=(), anchor=None):
         parts.append("语境限定词表 " + json.dumps(local, ensure_ascii=False))
     if anchor:
         parts.append("上一批末句（只读参考） " + anchor)
-    return "\n".join([*parts, encode_batch(batch, polish=polish)])
+    if single:
+        paragraph = batch[0]
+        parts.append("原文\n" + paragraph.source_text)
+        if polish:
+            parts.append("初译\n" + paragraph.text_draft)
+    else:
+        parts.append(encode_batch(batch, polish=polish))
+    return "\n".join(parts)
 
 
 def unfence(content):
     content = content.strip()
-    match = re.fullmatch(r"```[\w-]*[ \t]*\r?\n(.*?)\r?\n[ \t]*```", content, re.DOTALL)
-    return match[1].strip() if match else content
+    match = _FENCE.match(content)
+    return match["body"].strip() if match and match.end() == len(content) else content
+
+
+def parse_single(content):
+    value = unfence(content)
+    if not value:
+        raise BatchAlignmentError("Empty single-paragraph translation")
+    return value
 
 
 def parse_batch(content, requested_ids):

@@ -16,6 +16,7 @@ from typbook.parser.geometry import (
     strip_marginals,
 )
 from typbook.parser.structure import assemble, check_text
+from typbook.parser.text import FORMAT_CONTROLS
 
 
 class PyMuPDFBookParser(BookParser):
@@ -32,7 +33,8 @@ class PyMuPDFBookParser(BookParser):
                 numbers = page_numbers(doc, pages)
                 total = len(doc)
                 meta = doc.metadata
-                outline = doc.get_toc()
+                outline = [(level, name.translate(FORMAT_CONTROLS), number)
+                           for level, name, number in doc.get_toc() if any(c.isalnum() for c in name)]
                 # Running furniture and modal typography need evidence from the entire book,
                 # including when the requested output is a single physical page.
                 geometry = [extract_page(page) for page in doc]

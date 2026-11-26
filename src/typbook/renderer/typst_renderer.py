@@ -1,7 +1,7 @@
 """Publish an IR book and its portable Typst sources into the requested directory."""
 
 import os
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from hashlib import sha256
 from importlib.resources import files
 from pathlib import Path
@@ -66,12 +66,18 @@ class TypstRenderer(BookRenderer):
         mode: RenderMode | str = RenderMode.MONOLINGUAL,
         allow_partial: bool = False, typst: str | Path | None = None,
         font_paths: Sequence[str | Path] = (), strict_fonts: bool = True,
+        chapter_seq_indices: Collection[int] | None = None,
     ) -> RenderResult:
         format, mode = RenderFormat(format), RenderMode(mode)
+        if mode == RenderMode.SOURCE and format != RenderFormat.MARKDOWN:
+            raise RenderError("--mode source requires --format markdown.")
         output = Path(output).absolute()
-        manuscript = read_manuscript(repository, book_id, allow_partial=allow_partial)
+        manuscript = read_manuscript(
+            repository, book_id, allow_partial=allow_partial,
+            chapter_seq_indices=chapter_seq_indices, source_only=mode == RenderMode.SOURCE,
+        )
         if not manuscript.chapters:
-            raise RenderError("The book has no unskipped paragraphs to export.")
+            raise RenderError("The selected chapters have no unskipped paragraphs to export.")
         pdf = format == RenderFormat.PDF
         compiler = find_compiler(typst) if pdf else None
         fonts = resolve_font_paths(font_paths) if pdf else ()

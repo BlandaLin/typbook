@@ -42,6 +42,9 @@ def _body(passage: Passage, mode: str) -> str:
 
 
 def _role(passage: Passage, mode: str) -> str:
+    if passage.role == ParagraphRole.FOOTNOTE:
+        text = passage.detached_note.labeled_text if passage.detached_note else passage.text
+        return f"#note-block[{_pair(text, mode)}]"
     body = _body(passage, mode)
     if passage.role.startswith("heading_"):
         return f"#heading(level: {passage.role[-1]})[{body}]"
@@ -71,10 +74,7 @@ def build_typst(
         else:
             blocks.append(f"#chapter([{heading}], short-title: [{short}])")
         for passage in chapter.paragraphs:
-            if passage.detached_note:
-                blocks.append(_footnote(passage.detached_note, mode))
-            else:
-                blocks.append(_role(passage, mode))
+            blocks.append(_role(passage, mode))
         if chapter.endnotes:
             items = "\n".join(
                 f"  (n: [{escape_typst(note.label)}], body: [{_pair(note.text, mode)}]),"

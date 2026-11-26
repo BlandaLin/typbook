@@ -14,14 +14,18 @@ from typbook.cli.common import cli_errors, errors, page_range
 from typbook.cli.ocr import ocr
 from typbook.cli.translation import (
     BookOption,
+    ChapterSelection,
+    FastModelOption,
+    SmartModelOption,
     chapters,
     glossary,
     selected_book,
+    selected_chapter_indices,
     skip_chapter,
     translate,
 )
 from typbook.domain.errors import ScanOnlyPdfError, TypbookError
-from typbook.domain.models import ModelPricing
+from typbook.domain.models import ModelPricing, ModelSlotConfig
 from typbook.parser.markdown_parser import MarkdownBookParser
 from typbook.parser.pymupdf_parser import PyMuPDFBookParser
 from typbook.renderer.base import RenderFormat, RenderMode
@@ -78,9 +82,12 @@ def estimate(
     pricing: Annotated[
         Path | None, typer.Option(help="Local JSON array of ModelPricing overrides.")
     ] = None,
+    fast_model: FastModelOption = None,
+    smart_model: SmartModelOption = None,
 ) -> None:
-    """Compare three offline whole-book budgets, using historical V3/R1 defaults."""
+    """Compare three offline whole-book budgets using the configured model slots."""
     with cli_errors(), connect(db_path) as db:
+        slots = ModelSlotConfig.from_env(fast_model=fast_model, smart_model=smart_model)
         rates = {}
         if pricing is not None:
             try:
@@ -107,7 +114,7 @@ def estimate(
                 title=Text(f"{book.title} · Offline dry-run"),
                 title_justify="left",
             )
-            for item in estimate_book(repo, book.id, pricing=rates, retranslate=True):
+            for item in estimate_book(repo, book.id, pricing=rates, slots=slots, retranslate=True):
                 table.add_row(
                     item.preset.value.title(),
                     str(item.input_cache_hit_tokens),
@@ -201,7 +208,10 @@ def render(
         Path | None, typer.Option(help="Output file (default: next to the database).")
     ] = None,
     format: RenderFormat = RenderFormat.PDF,
-    mode: RenderMode = RenderMode.MONOLINGUAL,
+    mode: Annotated[
+        RenderMode, typer.Option(help="Use source mode for an editable Markdown re-import.")
+    ] = RenderMode.MONOLINGUAL,
+    chapters: ChapterSelection = None,
     font_path: Annotated[
         list[Path] | None, typer.Option("--font-path", help="PDF font directory. Repeat as needed.")
     ] = None,
@@ -216,10 +226,12 @@ def render(
 ) -> None:
     """Export a book to PDF, portable Typst source, or Markdown."""
     with selected_book(db_path, book, read_only=True) as (repo, record):
+        seq = selected_chapter_indices(repo, record.id, chapters)
         result = TypstRenderer().render(
             repo, record.id, output or db_path.with_suffix(format.suffix),
             format=format, mode=mode, font_paths=font_path or (), typst=typst,
             allow_partial=allow_partial, strict_fonts=not allow_fallback_fonts,
+            chapter_seq_indices=seq,
         )
     table = Table(title=Text(record.approved_title or record.title))
     table.add_column("Metric")

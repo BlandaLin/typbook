@@ -34,11 +34,13 @@ def plan_work(
     result = []
     for chapter in repo.selected_chapters(book_id, chapter_seq_indices):
         rows = []
+        has_selected_content = False
         for p in repo.paragraphs(chapter.id):
             if (
                 selected is not None and p.id not in selected
             ) or p.status == ParagraphStatus.SKIPPED:
                 continue
+            has_selected_content = True
             if retranslate:
                 p = p.model_copy(update={"status": ParagraphStatus.PENDING, "text_draft": ""})
             elif p.status == ParagraphStatus.FAILED and retry_failed:
@@ -54,6 +56,6 @@ def plan_work(
                 p.status == ParagraphStatus.DRAFTED and preset == PresetName.LITERARY
             ):
                 rows.append(p)
-        if rows:
+        if rows or (has_selected_content and chapter.needs_title_translation):
             result.append(ChapterWork(chapter, rows))
     return result

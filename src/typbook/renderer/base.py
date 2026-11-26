@@ -1,3 +1,4 @@
+from collections.abc import Collection
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -19,6 +20,7 @@ class RenderFormat(StrEnum):
 class RenderMode(StrEnum):
     MONOLINGUAL = "monolingual"
     BILINGUAL = "bilingual"
+    SOURCE = "source"
 
 
 @dataclass(frozen=True)
@@ -38,6 +40,7 @@ class BookRenderer(Protocol):
         format: RenderFormat | str = RenderFormat.PDF,
         mode: RenderMode | str = RenderMode.MONOLINGUAL,
         allow_partial: bool = False,
+        chapter_seq_indices: Collection[int] | None = None,
     ) -> RenderResult:
         """Export the selected book in chapter order and report render diagnostics."""
         ...

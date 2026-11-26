@@ -6,7 +6,7 @@ from functools import partial
 
 from typbook.domain.errors import BatchAlignmentError
 from typbook.domain.models import ParagraphStatus, PresetName, RunStage, TranslationRunRecord
-from typbook.translator.batcher import batch_prompt, batches, parse_batch
+from typbook.translator.batcher import batch_prompt, batches, parse_batch, parse_single
 from typbook.translator.client import ChatMessage, LLMClient
 from typbook.translator.planning import plan_work
 from typbook.translator.postclean import postclean
@@ -96,6 +96,7 @@ class _Session:
     def translate_batch(self, prefix, group, polish):
         stage = RunStage.POLISH if polish else RunStage.DRAFT
         save_result = self.repo.save_polish_result if polish else self.repo.save_draft_result
+        single = len(group) == 1
         messages = [
             ChatMessage("system", prefix.chapter_prefix.decode()),
             ChatMessage("user", batch_prompt(group, polish=polish, terms=self.terms)),
@@ -103,7 +104,10 @@ class _Session:
 
         def save(content, *, isolate):
             try:
-                values = parse_batch(content, [p.id for p in group])
+                values = (
+                    {group[0].id: parse_single(content)} if single
+                    else parse_batch(content, [p.id for p in group])
+                )
             except BatchAlignmentError as exc:
                 if not isolate:
                     raise
@@ -122,10 +126,10 @@ class _Session:
                     self.repo.log_cleaning(event)
             return True
 
-        for attempt in range(2):
+        for attempt in range(2 if single else 1):
             try:
                 accepted = self.request(
-                    stage, messages, partial(save, isolate=attempt == 1 and len(group) == 1), prefix
+                    stage, messages, partial(save, isolate=attempt == 1), prefix
                 )
             except BatchAlignmentError:
                 continue
@@ -178,10 +182,10 @@ def translate_book(
     try:
         session.check_budget()
         # Validate all rates before any reset or paid call.
-        preparation = [] if preset == PresetName.ECO else list(prep_tasks(repo, book_id, work))
+        preparation = list(prep_tasks(repo, book_id, work, preset=preset))
         if preparation or any(target.for_stage() for target in work):
             price_for(session.rates, slots.fast_model)
-        if work and preset == PresetName.LITERARY:
+        if preset == PresetName.LITERARY and any(target.paragraphs for target in work):
             price_for(session.rates, slots.smart_model)
         if retranslate:
             repo.reset_paragraphs(
@@ -201,6 +205,8 @@ def translate_book(
         book_prefix = translation_prefix(repo.get_book(book_id), session.terms, preset)
         summaries = {c.id: c.summary for c in repo.chapters(book_id)}
         for target in work:
+            if not target.paragraphs:
+                continue
             chapter_id = target.chapter.id
             prefix = build_chapter_prefix(
                 book_prefix, "" if preset == PresetName.ECO else summaries[chapter_id]

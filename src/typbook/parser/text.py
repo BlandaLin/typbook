@@ -3,8 +3,14 @@
 import re
 from dataclasses import dataclass, replace
 
-LIGATURES = str.maketrans({"ﬀ": "ff", "ﬁ": "fi", "ﬂ": "fl", "ﬃ": "ffi", "ﬄ": "ffl", "\xad": ""})
+FORMAT_CONTROLS = str.maketrans("", "", "\u200e\u200f\ufeff")
+GLYPH_NORMALIZATION = str.maketrans(
+    {"ﬀ": "ff", "ﬁ": "fi", "ﬂ": "fl", "ﬃ": "ffi", "ﬄ": "ffl", "\xad": ""}
+) | FORMAT_CONTROLS
 MARKER = re.compile(r"(?:[0-9]{1,3}|[*†‡§])")
+NOTE_LABEL_PATTERN = r"(?:\[(\d+)\]|(\d+)[.)]?|[*†‡§])"
+NOTE_LABEL = re.compile(NOTE_LABEL_PATTERN)
+NOTE = re.compile(rf"^{NOTE_LABEL_PATTERN}\s+(?=\S)")
 
 
 @dataclass(frozen=True)
@@ -36,7 +42,7 @@ def read_spans(spans, main, page: int) -> LineText:
         )
         start = len(chars)
         for glyph in span["chars"]:
-            value = glyph["c"].translate(LIGATURES)
+            value = glyph["c"].translate(GLYPH_NORMALIZATION)
             if not value:
                 previous_right = glyph["bbox"][2]
                 continue

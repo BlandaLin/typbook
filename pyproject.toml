@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "typbook"
-version = "0.2.0"
+version = "0.2.1"
 description = "Translate books through a local SQLite IR and typeset Chinese reading editions"
 readme = "README.md"
 license = "MIT"

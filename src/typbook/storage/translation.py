@@ -116,6 +116,13 @@ class TranslationRepositoryMixin:
     def update_chapter_summary(self, chapter_id, summary_tgt):
         self._update_one("UPDATE chapters SET summary=? WHERE id=?", (summary_tgt, chapter_id))
 
+    def save_chapter_title(self, chapter_id, title_tgt, *, previous_title=""):
+        with self.atomic():
+            self.db.execute(
+                "UPDATE chapters SET title_tgt=? WHERE id=? AND title_tgt=?",
+                (title_tgt, chapter_id, previous_title),
+            )
+
     def save_draft_result(self, paragraph_id, text_draft, text_final, *, preset=None):
         self._update_one(
             """UPDATE paragraphs SET text_draft=?,translation=?,text_final=?,text_polished='',

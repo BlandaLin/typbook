@@ -38,18 +38,24 @@ class OpenAICompatibleClient:
     def __init__(
         self,
         *,
-        base_url=DEFAULT_BASE_URL,
+        base_url=None,
         api_key=None,
         transport=None,
         temperature=0.2,
         timeout=90.0,
         sleep=time.sleep,
     ):
-        key = api_key or os.getenv("DEEPSEEK_API_KEY") or os.getenv("OPENAI_API_KEY")
+        key = (
+            api_key
+            or os.getenv("TYPBOOK_API_KEY")
+            or os.getenv("DEEPSEEK_API_KEY")
+            or os.getenv("OPENAI_API_KEY")
+        )
         if not key:
-            raise TypbookError("Specify --api-key or configure DEEPSEEK_API_KEY / OPENAI_API_KEY")
+            raise TypbookError("Specify --api-key or configure TYPBOOK_API_KEY")
+        url = base_url or os.getenv("TYPBOOK_BASE_URL") or DEFAULT_BASE_URL
         self.http = httpx.Client(
-            base_url=base_url.rstrip("/") + "/",
+            base_url=url.rstrip("/") + "/",
             transport=transport,
             headers={"Authorization": f"Bearer {key}"},
             timeout=timeout,

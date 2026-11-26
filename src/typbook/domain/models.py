@@ -1,5 +1,6 @@
 """Shared IR values. Record IDs are allocated before insertion for bulk imports."""
 
+import os
 from datetime import UTC, datetime
 from decimal import Decimal
 from enum import StrEnum
@@ -65,7 +66,17 @@ class BookProfile(Value):
 
 class ModelSlotConfig(Value):
     fast_model: Name = "deepseek-chat"
-    smart_model: Name = "deepseek-reasoner"
+    smart_model: Name = "deepseek-chat"
+
+    @classmethod
+    def from_env(
+        cls, *, fast_model: str | None = None, smart_model: str | None = None,
+    ) -> "ModelSlotConfig":
+        values = {
+            "fast_model": os.getenv("TYPBOOK_FAST_MODEL") if fast_model is None else fast_model,
+            "smart_model": os.getenv("TYPBOOK_SMART_MODEL") if smart_model is None else smart_model,
+        }
+        return cls(**{field: value for field, value in values.items() if value is not None})
 
 
 class ModelPricing(Value):
@@ -73,6 +84,7 @@ class ModelPricing(Value):
     input_cache_hit_per_1m: Money
     input_cache_miss_per_1m: Money
     output_per_1m: Money
+    reasoning_output_multiplier: Decimal = Field(default=Decimal("1.0"), ge=1, allow_inf_nan=False)
 
 
 class Record(Value):
@@ -95,7 +107,16 @@ class ChapterRecord(Record):
     book_id: Name
     position: NonNegativeInt
     title: str = ""
+    title_tgt: str = ""
     summary: str = ""
+
+    @property
+    def title_src(self) -> str:
+        return self.title
+
+    @property
+    def needs_title_translation(self) -> bool:
+        return bool(self.title_src.strip()) and not self.title_tgt.strip()
 
 
 class OCRPageRecord(Record):

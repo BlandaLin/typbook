@@ -13,19 +13,21 @@ from typer.testing import CliRunner
 
 from typbook.cli.main import app
 from typbook.domain.errors import RenderError
-from typbook.domain.models import BookRecord, ChapterRecord, ParagraphRecord
+from typbook.domain.models import BookRecord, ChapterRecord, GlossaryTerm, ParagraphRecord
 from typbook.renderer.typst_compiler import compile_pdf, find_compiler, resolve_font_paths
 from typbook.renderer.typst_renderer import TypstRenderer
+from typbook.storage.db import connect
+from typbook.storage.repository import BookRepository
 
 
 @pytest.fixture
 def manuscript_id(repo):
     book = repo.create_book(BookRecord(title="The River", approved_title="河流", author="林泉"))
-    first = ChapterRecord(book_id=book.id, position=1, title="Upstream")
+    first = ChapterRecord(book_id=book.id, position=1, title="Upstream", title_tgt="江源")
     omitted = ChapterRecord(book_id=book.id, position=2, title="Skipped chapter")
     repo.add_chapters([omitted, first])
     rows = [
-        ("heading_1", "Upstream", "江源"),
+        ("heading_1", "Upstream", "过期章名"),
         ("heading_2", "The valley", "河谷"),
         ("heading_3", "Two banks", "两岸"),
         ("heading_4", "The left bank", "左岸"),
@@ -94,7 +96,7 @@ def test_whole_book_roles_versions_and_counts(repo, manuscript_id, tmp_path, for
     for expected in ("河流", "林泉", "江源", "江水流淌。", "目击记述。", "水系示意图",
                      "作者补记。", "河流曾在此改道。", "史料出处。", "Awaiting translation"):
         assert expected in text
-    for absent in ("Skipped chapter", "Omitted", "早期初稿", "早期润色", "过期译文"):
+    for absent in ("Skipped chapter", "Omitted", "早期初稿", "早期润色", "过期译文", "过期章名"):
         assert absent not in text
     assert text.index("江水流淌。") < text.index("目击记述。") < text.index("水系示意图")
     assert text.index("Awaiting translation") < text.index("史料出处。")
@@ -103,11 +105,15 @@ def test_whole_book_roles_versions_and_counts(repo, manuscript_id, tmp_path, for
         assert text.count("#chapter") == 1
         assert all(re.search(rf"#heading\(level: {level}\)", text) for level in (2, 3, 4))
         assert all(markup in text for markup in (
-            "#quote(block: true)", "#caption", "#fn", "#trnote", "#endnotes",
+            "#quote(block: true)", "#caption", "#fn", "#note-block", "#endnotes",
         ))
         assert text.index("#fn") < text.index("目击记述。")
         assert "17" in text[text.index("#endnotes"):]
         assert ("#bilingual-pair" in text) == (mode == "bilingual")
+        if mode == "bilingual":
+            assert "#chapter([#bilingual-pair[Upstream][江源]], short-title: [江源])" in text
+        else:
+            assert "#chapter[江源]" in text
         relative_import = re.search(r'#import\s+"([^"]+)"', text)
         assert relative_import and not Path(relative_import[1]).is_absolute()
         template = (output.parent / relative_import[1]).resolve()
@@ -122,6 +128,19 @@ def test_whole_book_roles_versions_and_counts(repo, manuscript_id, tmp_path, for
         assert f"[^{reference[1]}]" in text[:reference.start()]
         assert re.search(r"^(?:\*\*)?17\.(?:\*\*)?(?: |\n)", text, re.MULTILINE)
         assert "**17.** >" not in text
+
+
+def test_detached_typst_footnote_preserves_label_without_automatic_anchor(repo, book, tmp_path):
+    repo.add_paragraphs([ParagraphRecord(
+        chapter_id="c1", position=3, source_text="7. A printed note.", role="footnote",
+        text_final="印刷附注。", status="drafted",
+    )])
+    output = tmp_path / "detached.typ"
+    TypstRenderer().render(repo, book.id, output, format="typst", allow_partial=True)
+    source = output.read_text(encoding="utf-8")
+    assert r"#note-block[7\. 印刷附注。]" in source
+    assert "#fn[" not in source
+    assert "#let note-block(body)" in output.with_name("zh-book-v1.typ").read_text(encoding="utf-8")
 
 
 def test_incomplete_manuscript_rejected_before_writing(repo, manuscript_id, tmp_path):
@@ -372,6 +391,109 @@ def test_cli_exports_without_compiler(db_path, manuscript_id, format, extension,
     result = CliRunner().invoke(app, ["render", str(db_path), "--format", format, "--allow-partial"])
     assert result.exit_code == 0, result.output
     assert "江水流淌。" in db_path.with_suffix(extension).read_text(encoding="utf-8")
+
+
+def test_cli_render_selected_chapter_checks_only_its_translations(repo, book, db_path, tmp_path):
+    repo.update_translation("p3", "他们离开了城市。", "drafted")
+    output = tmp_path / "selected.md"
+    result = CliRunner().invoke(app, [
+        "render", str(db_path), "--format", "markdown", "--chapters", "2", "--output", str(output),
+    ])
+    assert result.exit_code == 0, result.output
+    markdown = output.read_text(encoding="utf-8")
+    assert "## 第 2 章" in markdown and "他们离开了城市。" in markdown
+    assert "## 第 1 章" not in markdown and "A river ran east." not in markdown
+
+
+@pytest.fixture
+def chapter_range(repo):
+    book = repo.create_book(BookRecord(title="Original book", approved_title="译书名"))
+    chapters = [
+        ChapterRecord(book_id=book.id, position=10 * i, title=f"Section {i}", title_tgt=f"译章 {i}")
+        for i in range(1, 5)
+    ]
+    repo.add_chapters(reversed(chapters))
+    repo.add_paragraphs([
+        ParagraphRecord(
+            chapter_id=chapter.id, position=1, source_text=f"Source {i}: x < y & y > 0.",
+            text_final="这行已译。" if i == 3 else "", status="drafted" if i == 3 else "pending",
+        )
+        for i, chapter in enumerate(chapters, 1)
+    ])
+    return chapters
+
+
+def test_cli_source_markdown_exports_chapter_range_and_reimports(
+    repo, db_path, chapter_range, tmp_path,
+):
+    repo.add_paragraphs([
+        ParagraphRecord(chapter_id=chapter_range[2].id, position=i, role=role, source_text=source)
+        for i, (role, source) in enumerate((
+            ("heading_2", "More details"),
+            ("caption", "Figure 1: Your book"),
+            ("footnote", "7. Publisher note."),
+            ("endnote", "17. Archived note."),
+        ), 2)
+    ])
+    output = tmp_path / "source.md"
+    runner = CliRunner()
+    result = runner.invoke(app, [
+        "render", str(db_path), "--format", "markdown", "--mode", "source",
+        "--chapters", "1,3-4", "--output", str(output),
+    ])
+    assert result.exit_code == 0, result.output
+    markdown = output.read_text(encoding="utf-8")
+    assert re.findall(r"^# (.*)$", markdown, re.MULTILINE) == ["Section 1", "Section 3", "Section 4"]
+    assert "Source 2:" not in markdown
+    assert all(target not in markdown for target in ("译书名", "译章", "这行已译。"))
+    assert r"Source 3: x \< y \& y \> 0." in markdown
+
+    new_db = tmp_path / "reimported.db"
+    result = runner.invoke(app, ["parse", str(output), "--db", str(new_db)])
+    assert result.exit_code == 0, result.output
+    with connect(new_db, read_only=True) as db:
+        imported = BookRepository(db)
+        (book,) = imported.list_books()
+        chapters = imported.chapters(book.id)
+        assert [chapter.title for chapter in chapters] == ["Section 1", "Section 3", "Section 4"]
+        paragraphs = imported.paragraphs(chapters[1].id)
+        assert paragraphs[1].source_text == "Source 3: x < y & y > 0."
+        assert [p.role for p in paragraphs] == [
+            "heading_1", "body", "heading_2", "caption", "footnote", "footnote",
+        ]
+        assert paragraphs[-2].source_text.endswith("7. Publisher note.")
+        assert paragraphs[-1].source_text.endswith("17. Archived note.")
+
+
+def test_cli_skip_chapter_range_and_repeated_chapter_options(repo, db_path, chapter_range):
+    runner = CliRunner()
+    command = ["skip-chapter", str(db_path)]
+    result = runner.invoke(app, [*command, "--chapters", "1,3-4"])
+    assert result.exit_code == 0, result.output
+    assert [repo.paragraphs(c.id)[0].status for c in chapter_range] == [
+        "skipped", "pending", "skipped", "skipped",
+    ]
+
+    result = runner.invoke(app, [*command, "--chapter", "1", "--chapter", "3", "--unskip"])
+    assert result.exit_code == 0, result.output
+    assert [repo.paragraphs(c.id)[0].status for c in chapter_range] == [
+        "pending", "pending", "drafted", "skipped",
+    ]
+
+
+def test_cli_glossary_limit_only_affects_table(repo, book, db_path, tmp_path):
+    for source in ("Beta", "Alpha"):
+        repo.save_term(GlossaryTerm(book_id=book.id, term_src=source, term_tgt=f"译 {source}"))
+    runner = CliRunner()
+    command = ["glossary", str(db_path), "--limit", "1"]
+    result = runner.invoke(app, command)
+    assert result.exit_code == 0, result.output
+    assert "Alpha" in result.output and "Beta" not in result.output
+
+    export = tmp_path / "terms.tsv"
+    result = runner.invoke(app, [*command, "--export", str(export)])
+    assert result.exit_code == 0, result.output
+    assert "Beta" in export.read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize("target", ["ir", "original_pdf"])

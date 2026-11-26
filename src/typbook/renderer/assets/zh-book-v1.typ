@@ -99,6 +99,12 @@
 #let fn(body) = page-note(body, author-notes, "a")
 #let trnote(body) = page-note(body, translator-notes, "*")
 
+#let note-block(body) = block(above: 0.35em, below: 0.35em, {
+  set text(size: 9pt)
+  set par(first-line-indent: 0pt, justify: false, leading: 0.55em)
+  body
+})
+
 // Items carry their original printed label, including gaps and nonnumeric labels.
 #let endnotes(items) = {
   set text(size: 10pt)
