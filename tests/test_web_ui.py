@@ -1,5 +1,6 @@
 import builtins
 import json
+import re
 import sys
 from contextlib import nullcontext
 from hashlib import sha256
@@ -14,9 +15,12 @@ from fastapi.testclient import TestClient
 from typer.testing import CliRunner
 
 from typbook.cli.main import app as cli
+from typbook.domain.models import BookRecord
 from typbook.ocr.client import OCRPageResult
+from typbook.storage.db import connect, init_db
+from typbook.storage.repository import BookRepository
 from typbook.translator.client import FatalLLMError, LLMResponse
-from typbook.web import job_workers
+from typbook.web import book_catalog, job_workers
 from typbook.web.app import create_app
 
 TOKEN = "local-test-session"
@@ -52,6 +56,7 @@ def test_web_authorization_and_session_only_keys(workbench):
 
     initial = client.get("/api/config", headers=AUTH).json()
     assert initial["key_sources"]["DEEPSEEK_API_KEY"] == "env"
+    assert initial["translation_requires_key"]
     response = client.patch("/api/config", headers=AUTH, json={
         "provider": "deepseek", "concurrency": 2, "typst_path": "typst",
         "api_key": SESSION_KEY, "ocr_api_key": OCR_KEY,
@@ -71,6 +76,10 @@ def test_web_authorization_and_session_only_keys(workbench):
         stored = fresh.get("/api/config", headers=AUTH).json()
         assert stored["concurrency"] == 2
         assert stored["api_key_source"] == stored["ocr_api_key_source"] == "unset"
+        local = fresh.patch("/api/config", headers=AUTH, json={
+            "provider": "ollama", "base_url": "http://localhost:1234/v1",
+        }).json()
+        assert local["api_key_source"] == "unset" and not local["translation_requires_key"]
 
 
 def test_web_static_resources_and_cookie_bootstrap(workbench):
@@ -97,6 +106,155 @@ def test_web_static_resources_and_cookie_bootstrap(workbench):
     css = client.get("/static/styles.css").text
     for token in ("tabular-nums", ".leak-highlight", "color-mix(", "prefers-reduced-motion"):
         assert token in css
+    nav = re.search(r"#desktopNav, \.step-tab[^{}]*\{([^}]+)\}", css)[1]
+    assert "white-space: nowrap" in nav and "flex-shrink: 0" in nav
+    for token in ("[data-theme=\"dark\"] .preset-active", "--primary-foreground", "panelSettle", "pressSweep"):
+        assert token in css
+    script = client.get("/static/app.js").text
+    assert "const AUDIT_PAGE_SIZE = 30" in script
+    assert ".slice(start, start + AUDIT_PAGE_SIZE)" in script and "加载更多（剩余" in script
+    assert "default_book_id" in script and "typbook-theme" in script
+    assert "生成书前目录页" in html
+    static = f"{html}\n{css}\n{script}"
+    assert not re.search(r"[(（]\s*--toc\s*[)）]", static)
+    assert not re.search(r"(?<![A-Za-z])[A-Za-z]:[\\/]|s[k]-[A-Za-z0-9]", static)
+    assert not re.search(r"\b(?:mockBooks|mockAudits|demoBooks|demoData|Test Book|Sample Cartographer)\b", static)
+
+
+def _catalog_db(path, book_id, title):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    init_db(path)
+    with connect(path) as db:
+        BookRepository(db).create_book(BookRecord(id=book_id, title=title))
+    return path.resolve()
+
+
+def test_web_catalog_whitelist_default_index_and_single_db_invalidation(tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    managed = _catalog_db(workspace / ".typbook/books/real.db", "shared", "Managed")
+    external = _catalog_db(tmp_path / "outside.db", "shared", "Explicit")
+    top = _catalog_db(workspace / "root.db", "root", "Workspace")
+    for directory in (".pytest_cache", ".venv", "nested", ".typbook/books/archive"):
+        _catalog_db(workspace / directory / "fake.db", directory, "Outside discovery scope")
+
+    discovered, opened = [], []
+    databases = book_catalog._databases
+    open_catalog_db = book_catalog.connect
+
+    def track_discovery(root):
+        discovered.append(root)
+        return databases(root)
+
+    def track_connections(path, **kwargs):
+        opened.append(path)
+        return open_catalog_db(path, **kwargs)
+
+    monkeypatch.setattr(book_catalog, "_databases", track_discovery)
+    monkeypatch.setattr(book_catalog, "connect", track_connections)
+    app = create_app(workspace, external, config_path=tmp_path / "prefs.json",
+                     session_token=TOKEN, environ={})
+    state = app.state.workbench
+    with TestClient(app) as client:
+        library = client.get("/api/books", headers=AUTH).json()
+        assert library["default_book_id"] == library["books"][0]["id"] == "shared"
+        assert [item["title"] for item in library["books"]] == ["Explicit", "Managed", "Workspace"]
+        managed_id = library["books"][1]["id"]
+        assert managed_id != "shared"
+        assert discovered == [workspace] and opened == [external, managed, top]
+        opened.clear()
+        assert client.get("/api/books", headers=AUTH).json() == library
+        assert not opened and discovered == [workspace]
+
+        def no_file_access(path):
+            pytest.fail(f"Indexed lookup unexpectedly checked {path}")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(book_catalog, "_fingerprint", no_file_access)
+            assert book_catalog.find_book(state, "shared")[0] == external
+            assert book_catalog.find_book(state, managed_id)[0] == managed
+            assert client.get(f"/api/books/{managed_id}/chapters", headers=AUTH).is_success
+            assert client.get(f"/api/books/{managed_id}/status", headers=AUTH).is_success
+        assert not opened
+
+        path = f"/api/books/{managed_id}"
+        response = client.patch(path, headers=AUTH, json={"title": "Revised"})
+        assert response.is_success
+        assert book_catalog.find_book(state, managed_id)[1].title == "Revised"
+        books = client.get("/api/books", headers=AUTH).json()["books"]
+        assert books[1]["id"] == managed_id and books[1]["title"] == "Revised"
+        assert opened == [managed] and discovered == [workspace]
+
+        added = _catalog_db(workspace / "new.db", "added", "Added later")
+        opened.clear()
+        assert len(client.get("/api/books", headers=AUTH).json()["books"]) == 3
+        refreshed = client.get("/api/books?refresh=true", headers=AUTH).json()
+        assert any(book["id"] == "added" for book in refreshed["books"])
+        assert opened == [added] and discovered == [workspace, workspace]
+
+        opened.clear()
+        with connect(top) as db:
+            BookRepository(db).update_book_metadata("root", title="Changed outside the UI")
+            refreshed = client.get("/api/books", headers=AUTH).json()["books"]
+            assert any(book["title"] == "Changed outside the UI" for book in refreshed)
+            assert opened == [top]
+
+
+@pytest.mark.parametrize("source_type", ["markdown", "native_pdf"])
+def test_web_ingest_auto_skips_matter_and_persists_edited_metadata(workbench, source_type):
+    client, workspace, _ = workbench
+    matter = (
+        ("Copyright Page", "All rights reserved. Reproduction requires written permission."),
+        ("Contents", "The first chapter documents survey work along the eastern coast."),
+        ("Half Title", "The Field Journal presents a record of regional expeditions."),
+        ("Chapter 1", "Surveyors mapped the coastline with reference to tidal landmarks."),
+        ("References", "M. River, Coastal Survey. Inland Archive Press, 1968."),
+        ("Notes", "The field chart remained incomplete at the end of the campaign."),
+        ("Index", "Coast, eastern bays and outer peninsula, pages 1 through 42."),
+    )
+    if source_type == "native_pdf":
+        with pymupdf.open() as document:
+            for title, paragraph in matter:
+                page = document.new_page()
+                page.insert_text((48, 100), title, fontname="hebo", fontsize=18)
+                page.insert_text((48, 150), paragraph, fontsize=11)
+            document.set_toc([[1, title, n] for n, (title, _) in enumerate(matter, 1)])
+            upload_file = ("journal.pdf", document.tobytes(), "application/pdf")
+    else:
+        source = "\n".join(f"# {title}\n\n{paragraph}\n" for title, paragraph in matter)
+        upload_file = ("journal.md", source.encode(), "text/markdown")
+
+    def upload():
+        response = client.post("/api/books/ingest", headers=AUTH, files={"file": upload_file})
+        assert response.is_success, response.text
+        return response.json()
+
+    assert client.get("/api/books", headers=AUTH).json()["books"] == []
+    imported = upload()
+    assert imported["source_type"] == source_type
+    assert imported["auto_skipped_count"] == 4
+    book_id = imported["book_id"]
+    assert client.get("/api/books", headers=AUTH).json()["books"] == [imported["book"]]
+    url = f"/api/books/{book_id}"
+    chapters = client.get(url + "/chapters", headers=AUTH).json()["chapters"]
+    assert {ch["title_src"] for ch in chapters if ch["skipped"]} == {
+        "Copyright Page", "Contents", "Half Title", "Index",
+    }
+    chapter, = [ch for ch in chapters if ch["title_src"] == "Chapter 1"]
+    assert chapter["translatable_count"] > 0
+    references, = [ch for ch in chapters if ch["title_src"] == "References"]
+    assert references["reference_chapter"] and not references["skipped"]
+    response = client.post(url + "/chapters/skip", headers=AUTH, json={"chapters": [1], "skipped": False})
+    assert response.is_success and not response.json()["chapters"][0]["skipped"]
+    assert upload()["auto_skipped_count"] == 0
+    assert not client.get(url + "/chapters", headers=AUTH).json()["chapters"][0]["skipped"]
+
+    response = client.patch(url, headers=AUTH, json={"title": "  Field Journal  ", "author": "M. River"})
+    assert response.is_success, response.text
+    assert response.json()["book"]["title"] == "Field Journal"
+    assert client.patch(url, headers=AUTH, json={"title": " "}).status_code == 422
+    with connect(workspace / ".typbook/books" / f"{book_id}.db", read_only=True) as db:
+        saved = BookRepository(db).get_book(book_id)
+        assert (saved.title, saved.author) == ("Field Journal", "M. River")
 
 
 @pytest.fixture
@@ -398,6 +556,9 @@ def test_web_scanned_pdf_promotes_to_ocr_book(workbench, monkeypatch):
     assert response.is_success, response.text
     scan = response.json()
     assert scan["source_type"] == "scanned_pdf" and scan["ocr_suggestion"]["pages"] == [1, 1]
+    # Job completion must invalidate the summary even if the file signature is unchanged.
+    monkeypatch.setattr(book_catalog, "_fingerprint", lambda path: path)
+    assert client.get("/api/books", headers=AUTH).json()["books"][0]["source_type"] == "scanned_pdf"
     url = f"/api/books/{scan['book_id']}"
     started = client.post(url + "/ocr", headers=AUTH, json={"pages": [1, 1]})
     assert started.status_code == 202, started.text
@@ -406,6 +567,7 @@ def test_web_scanned_pdf_promotes_to_ocr_book(workbench, monkeypatch):
     assert state["state"] == "succeeded", state
     chapters = client.get(url + "/chapters", headers=AUTH).json()
     assert chapters["book"]["source_type"] == "ocr" and chapters["chapters"][0]["paragraph_count"] > 0
+    assert client.get("/api/books", headers=AUTH).json()["books"][0]["source_type"] == "ocr"
 
 
 def test_web_workspace_paths_existing_database_and_protected_markdown(workbench, tmp_path, db_path, book):

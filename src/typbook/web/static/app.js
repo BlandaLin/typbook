@@ -30,8 +30,10 @@ let tweenFrame = 0;
 const state = {
   bookId: "", epoch: 0, step: 1, preset: "balanced", fmt: "pdf-mono", auditFilter: "all",
   lastUsd: 0, books: [], chapters: [], terms: [], issues: [], selected: new Set(),
-  job: null, stream: null, config: null, provider: "", proof: null,
+  book: null, bookLoading: false, job: null, stream: null, config: null, provider: "", proof: null,
+  auditItems: [], auditRendered: 0, auditLoading: false, exportRunning: false,
 };
+const AUDIT_PAGE_SIZE = 30;
 const $ = id => document.getElementById(id);
 const all = selector => [...document.querySelectorAll(selector)];
 const reducedMotion = () => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -81,6 +83,8 @@ async function api(path, {method = "GET", body} = {}) {
 const bookPath = (suffix = "") => `/books/${encodeURIComponent(state.bookId)}${suffix}`;
 const checkedChapters = () => state.chapters.filter(ch => !ch.skipped).map(ch => ch.seq_index);
 const jobActive = () => ["queued", "running", "cancelling"].includes(state.job?.state);
+const missingTranslationKey = () => state.config?.translation_requires_key &&
+  state.config.api_key_source === "unset";
 
 function notice(message = "", target = "workbenchStatus") {
   const node = $(target);
@@ -125,18 +129,26 @@ function renderNavigation(animatePanel = false) {
   });
 }
 
-async function refreshBooks(preferred = state.bookId) {
-  const {books} = await api("/books");
+async function refreshBooks(preferred = state.bookId, refresh = false) {
+  const {books, default_book_id} = await api(refresh ? "/books?refresh=true" : "/books");
   state.books = books;
-  const book = books.find(item => item.id === preferred) || books[0];
+  const book = [preferred, default_book_id].map(id => books.find(item => item.id === id)).find(Boolean) || books[0];
   $("bookSwitcher").replaceChildren(new Option(books.length ? "选择书目" : "暂无书目", ""),
     ...books.map(item => new Option(item.title, item.id)));
   await selectBook(book?.id || "");
 }
 
+function setBookBusy(busy) {
+  state.bookLoading = busy;
+  $("bookLoadStatus").classList.toggle("hidden", !busy);
+  $("chapterPanel").setAttribute("aria-busy", busy);
+}
+
 async function selectBook(id) {
   const epoch = ++state.epoch;
   state.bookId = id;
+  state.book = state.books.find(book => book.id === id);
+  setBookBusy(Boolean(id));
   $("bookSwitcher").value = id;
   state.stream?.close();
   state.stream = null;
@@ -144,6 +156,7 @@ async function selectBook(id) {
   state.chapters = [];
   state.terms = [];
   state.issues = [];
+  setAuditBusy(false);
   state.selected.clear();
   state.auditFilter = "all";
   state.proof = null;
@@ -151,8 +164,12 @@ async function selectBook(id) {
   $("proofChapter").value = "";
   cancelAnimationFrame(tweenFrame);
   state.lastUsd = 0;
-  for (const field of ["estUsd", "estParas", "estTokens"]) $(field).textContent = "—";
+  $("estUsd").textContent = id ? "计算中…" : "—";
+  for (const field of ["estParas", "estTokens"]) $(field).textContent = "—";
+  setEstimateBusy(Boolean(id));
   $("estimateNote").textContent = "";
+  $("autoSkipNotice").classList.add("hidden");
+  toggleMetadataForm(false);
   $("proofEditor").classList.add("hidden");
   $("styleCard").classList.add("hidden");
   $("styleCard").open = false;
@@ -160,18 +177,66 @@ async function selectBook(id) {
   renderTelemetry();
   renderGlossary();
   renderAudits();
-  renderBook(state.books.find(book => book.id === id));
+  renderBook(state.book);
   if (!id) return;
-  const [catalog, status] = await Promise.all([api(bookPath("/chapters")), api(bookPath("/status"))]);
-  if (epoch !== state.epoch) return;
-  applyCatalog(catalog);
-  if (status.job) watchJob(status.job);
-  await Promise.all([updateEstimate(), refreshStep()]);
+  try {
+    const [catalog, status] = await Promise.all([api(bookPath("/chapters")), api(bookPath("/status"))]);
+    if (epoch !== state.epoch) return;
+    setBookBusy(false);
+    applyCatalog(catalog);
+    if (status.job) watchJob(status.job);
+    await Promise.all([updateEstimate(), refreshStep(status)]).catch(error => {
+      if (epoch === state.epoch) notice(error.message);
+    });
+  } finally {
+    if (epoch === state.epoch && state.bookLoading) {
+      setBookBusy(false);
+      setEstimateBusy(false);
+      $("estUsd").textContent = "未计算";
+      updateButtons();
+    }
+  }
 }
 
-function applyCatalog({book, assets, chapters}) {
+function applyCatalog({book, chapters}) {
+  state.book = book;
   state.chapters = chapters;
-  renderBook({...book, ...assets});
+  renderBook(book);
+}
+
+async function reloadChapters() {
+  const epoch = state.epoch;
+  const catalog = await api(bookPath("/chapters"));
+  if (epoch === state.epoch) applyCatalog(catalog);
+}
+
+function toggleMetadataForm(open) {
+  $("bookMetadataForm").classList.toggle("hidden", !open);
+  $("editBookBtn").setAttribute("aria-expanded", open);
+  if (open) {
+    $("bookTitleInput").value = state.book.title;
+    $("bookAuthorInput").value = state.book.author;
+    $("bookTitleInput").focus();
+  }
+}
+
+async function saveBookMetadata(event) {
+  event.preventDefault();
+  const epoch = state.epoch;
+  const body = {title: $("bookTitleInput").value.trim(), author: $("bookAuthorInput").value.trim()};
+  if (!body.title) {
+    notice("请输入书名。");
+    return;
+  }
+  const {book} = await api(bookPath(), {method: "PATCH", body});
+  if (epoch !== state.epoch) return;
+  state.book = book;
+  state.books = state.books.map(item => item.id === book.id ? book : item);
+  $("bookSwitcher").selectedOptions[0].textContent = book.title;
+  renderBook(book);
+  toggleMetadataForm(false);
+  $("editBookBtn").focus();
+  notice("已保存书名与作者。");
 }
 
 function renderBook(book) {
@@ -180,14 +245,17 @@ function renderBook(book) {
   $("s1BookTitle").textContent = book?.title || "打开底本";
   $("s1BookMeta").textContent = book ? [book.author, book.page_count && `${book.page_count} 页`].filter(Boolean).join(" · ")
     : "上传 PDF 或 Markdown，或在上方选择已有书目。";
+  $("editBookBtn").classList.toggle("hidden", !book);
   const scanned = source === "scanned_pdf" || source === "ocr";
   $("s1OcrNotice").classList.toggle("hidden", !scanned);
   $("s1OcrDetails").textContent = scanned ? `${state.config?.ocr_api_style || "OCR"} · ${book.paragraph_count ? "可恢复 OCR" : "等待识别"}` : "";
   $("s1StatChapters").textContent = book ? book.chapter_count : "—";
   $("s1StatRefs").textContent = book ? state.chapters.reduce((sum, ch) => sum + (ch.reference || 0), 0) : "—";
   $("s1StatMerges").textContent = book ? state.chapters.reduce((sum, ch) => sum + (ch.cross_page_merges || 0), 0) : "—";
-  $("assetBadges").innerHTML = book ? assetKinds.map(([key, label]) =>
-    `<span class="asset-badge">${label} <b>${html(book[key] ?? 0)}</b></span>`).join("") : "";
+  const badges = assetKinds.filter(([key]) => (book?.[key] ?? 0) > 0);
+  $("assetBadges").innerHTML = badges.map(([key, label]) =>
+    `<span class="asset-badge">${label} <b>${html(book[key])}</b></span>`).join("") ||
+    (book ? '<span class="text-xs text-[var(--muted-foreground)]">纯文本结构</span>' : "");
   $("chapterTableBody").innerHTML = state.chapters.length ? state.chapters.map(ch => {
     const page = ch.page_start == null ? "—" : ch.page_start === ch.page_end || ch.page_end == null ? ch.page_start : `${ch.page_start}–${ch.page_end}`;
     const tags = ["reference", "figure", "table", "verse", "verbatim", "callout"]
@@ -214,24 +282,45 @@ function renderBook(book) {
 
 function updateButtons() {
   const selected = Boolean(state.bookId);
-  const available = selected && state.chapters.length > 0;
+  const available = selected && !state.bookLoading && state.chapters.length > 0;
   const running = jobActive();
-  for (const id of ["prepBtn", "runTranslateBtn", "approveAllGlossaryBtn", "exportBookBtn"]) {
-    $(id).disabled = !available || running;
-  }
+  const references = $("translateReferences").checked;
+  const scope = state.chapters.filter(ch => !ch.skipped);
+  const translatable = scope.some(ch => ch.translatable_count > 0 || references && ch.translatable_references > 0);
+  const sourceType = state.book?.source_type;
+  const needsOcr = sourceType === "scanned_pdf" || (sourceType === "ocr" && !state.book.paragraph_count);
+  const canTranslate = available && !needsOcr && translatable && !state.changingChapters;
+  $("prepBtn").disabled = $("runTranslateBtn").disabled = !canTranslate || running;
+  $("approveAllGlossaryBtn").disabled = !available || running || !state.terms.some(term => !term.approved);
+  const review = $("pauseForGlossary").checked;
+  const ready = state.terms.length > 0 &&
+    (!review || (state.book?.brief_prepared && state.terms.every(term => term.approved)));
+  $("prepBtn").classList.toggle("primary-action", !ready);
+  $("runTranslateBtn").classList.toggle("primary-action", Boolean(ready));
   all(".ch-check, #autoSkipMatterBtn, #selectAllChBtn, #selectCoreChBtn").forEach(node => {
     node.disabled = !available || running || state.changingChapters;
   });
-  $("startOcrBtn").disabled = !selected || running;
-  $("goStep2Btn").disabled = !available;
+  $("startOcrBtn").disabled = !selected || state.bookLoading || running;
+  $("editBookBtn").disabled = !selected || state.bookLoading || running;
+  $("goStep2Btn").disabled = !canTranslate || running;
+  let scopeAction = "确认范围并进入翻译台 →";
+  if (!state.bookLoading && needsOcr) scopeAction = "请先在上方启动 OCR 识别";
+  else if (available && !translatable) scopeAction = "请先选择包含可译段落的章节";
+  $("goStep2Btn").textContent = scopeAction;
   $("cancelJobBtn").classList.toggle("hidden", !running);
   $("concurrencyRange").disabled = running;
   all("#addTermForm button, .g-approve, .g-edit").forEach(node => { node.disabled = !available || running; });
   $("requeueSelectedBtn").disabled = !state.selected.size || running;
   $("requeueRuleBtn").disabled = state.auditFilter === "all" || running;
+  updateExportControls();
 }
 
 let estimateRevision = 0;
+function setEstimateBusy(busy) {
+  $("estimatePanel").setAttribute("aria-busy", busy);
+  $("estimateLoading").classList.toggle("hidden", !busy);
+}
+
 async function updateEstimate() {
   const revision = ++estimateRevision;
   const epoch = state.epoch;
@@ -241,16 +330,26 @@ async function updateEstimate() {
     btn.setAttribute("role", "radio");
     btn.setAttribute("aria-checked", active);
   });
-  if (!state.bookId) return;
-  const result = await api(bookPath("/estimate"), {
-    method: "POST", body: {
-      preset: state.preset, chapters: checkedChapters(), retranslate: false, retry_failed: true,
-      translate_references: $("translateReferences").checked,
-    },
-  });
+  if (!state.bookId || state.bookLoading) return;
+  cancelAnimationFrame(tweenFrame);
+  setEstimateBusy(true);
+  let result;
+  try {
+    result = await api(bookPath("/estimate"), {
+      method: "POST", body: {
+        preset: state.preset, chapters: checkedChapters(), retranslate: false, retry_failed: true,
+        translate_references: $("translateReferences").checked,
+      },
+    });
+  } catch (error) {
+    if (epoch !== state.epoch || revision !== estimateRevision) return;
+    $("estUsd").textContent = "未计算";
+    throw error;
+  } finally {
+    if (epoch === state.epoch && revision === estimateRevision) setEstimateBusy(false);
+  }
   if (epoch !== state.epoch || revision !== estimateRevision) return;
-  const estimate = result.estimates[0];
-  if (!estimate) return;
+  const [estimate] = result.estimates;
   $("estParas").textContent = `${estimate.paragraphs} 段`;
   const formatTokens = count => count == null ? "—" : `${(count / 1000).toFixed(1)}k`;
   $("estTokens").textContent = `${formatTokens(estimate.input_cache_hit_tokens)} / ${formatTokens(estimate.input_cache_miss_tokens)}`;
@@ -281,6 +380,10 @@ async function ingest(body) {
   notice("正在解析底本…");
   const result = await api("/books/ingest", {method: "POST", body});
   await refreshBooks(result.book_id || result.book.id);
+  if (state.bookId === result.book_id && result.auto_skipped_count > 0) {
+    $("autoSkipMessage").textContent = `已自动跳过 ${result.auto_skipped_count} 个前后辅文，以节省预算并减少校样噪声。可在下方重新勾选恢复。`;
+    $("autoSkipNotice").classList.remove("hidden");
+  }
   if (result.ocr_suggestion) {
     const suggested = result.ocr_suggestion;
     state.ocrSuggestion = {...suggested, bookId: state.bookId};
@@ -290,15 +393,15 @@ async function ingest(body) {
   notice(result.source_type === "scanned_pdf" ? "检测到扫描件，可启动 OCR。" : "已打开底本。");
 }
 
-async function refreshStep() {
-  if (!state.bookId) return;
-  if (state.step === 2) await Promise.all([loadGlossary(), loadStyleCard()]);
+async function refreshStep(status) {
+  if (!state.bookId || state.bookLoading) return;
+  if (state.step === 2) await Promise.all([loadGlossary(), loadStyleCard(status)]);
   if (state.step === 3) await loadAudit();
 }
 
-async function loadStyleCard() {
+async function loadStyleCard(status) {
   const epoch = state.epoch;
-  const {profile, prepared} = await api(bookPath("/status"));
+  const {profile, prepared} = status || await api(bookPath("/status"));
   if (epoch !== state.epoch) return;
   const labels = {genre: "体裁", era: "时代", syntax: "句法", extra_notes: "编辑注记"};
   const values = Object.entries(labels).filter(([key]) => profile?.[key]);
@@ -331,8 +434,15 @@ function renderGlossary() {
       <td class="py-2 px-3 font-mono font-medium">${html(g.term_src)}</td>
       <td class="py-2 px-3"><input type="text" aria-label="${html(g.term_src)} 的定译" value="${html(g.term_tgt)}" class="g-edit w-full px-2 py-1 border border-[var(--border)] bg-[var(--background)] text-xs focus:outline-none focus:border-[var(--primary)] transition-colors" /></td>
       <td class="py-2 px-4 text-[var(--muted-foreground)] truncate max-w-[170px]" title="${html(g.local_context)}">${html(g.local_context || "—")}</td>
-    </tr>`).join("") : '<tr><td class="empty-cell" colspan="4">暂无匹配术语</td></tr>';
+    </tr>`).join("") : `<tr><td class="empty-cell" colspan="4">${glossaryEmptyMessage()}</td></tr>`;
   updateButtons();
+}
+
+function glossaryEmptyMessage() {
+  if (state.terms.length) return "暂无匹配术语";
+  if (!state.bookId) return "选择书目后可抽取术语";
+  if (state.book?.brief_prepared) return "本次未抽取到术语。可手动新增定译，也可继续批翻。";
+  return "术语表为空。先抽取术语与风格并核准定译，批翻时可保持人名和专名一致。";
 }
 
 async function updateTerm(control) {
@@ -348,6 +458,7 @@ async function updateTerm(control) {
     if (epoch !== state.epoch) return;
     state.terms = state.terms.map(item => item.id === id ? term : item);
     if (isApproval && term.approved) stamp(row);
+    updateButtons();
   } catch (error) {
     if (isApproval) control.checked = original.approved;
     else control.value = original.term_tgt;
@@ -441,9 +552,8 @@ function watchJob(job) {
     if (jobActive()) return;
     stream.close();
     state.stream = null;
-    const catalog = await api(bookPath("/chapters"));
+    await reloadChapters();
     if (epoch !== state.epoch) return;
-    applyCatalog(catalog);
     await Promise.all([updateEstimate(), refreshStep()]);
   }
   stream.addEventListener("snapshot", event => {
@@ -462,6 +572,16 @@ function watchJob(job) {
 
 async function startJob(kind) {
   if (!state.bookId || jobActive()) return;
+  if (kind !== "ocr" && missingTranslationKey()) {
+    await openSettings("请填写当前服务商的 API 密钥并保存，再继续抽取术语或批翻。", "cfgApiKey");
+    return;
+  }
+  if (kind === "translate" && $("pauseForGlossary").checked) {
+    if (!state.book.brief_prepared || state.terms.some(term => !term.approved)) {
+      notice("请先抽取术语与风格，并核准术语表中的定译。");
+      return;
+    }
+  }
   if (!$("maxCostInput").reportValidity()) return;
   const epoch = state.epoch;
   const concurrency = Number($("concurrencyRange").value);
@@ -487,13 +607,36 @@ function proofPath(id) {
   return bookPath(`/paragraphs/${encodeURIComponent(id)}`);
 }
 
-async function loadAudit() {
+let auditRevision = 0;
+function setAuditBusy(busy) {
+  state.auditLoading = busy;
+  $("auditCardsList").setAttribute("aria-busy", busy);
+  $("auditLoading").classList.toggle("hidden", !busy);
+}
+
+async function loadAudit(resolvedParagraph) {
   const epoch = state.epoch;
-  const {issues} = await api(bookPath("/audit"));
-  if (epoch !== state.epoch) return;
-  state.issues = issues;
-  if (state.auditFilter !== "all" && !issues.some(issue => issue.code === state.auditFilter)) {
-    state.auditFilter = "all";
+  const revision = ++auditRevision;
+  const current = () => epoch === state.epoch && revision === auditRevision;
+  setAuditBusy(true);
+  try {
+    const {issues} = await api(bookPath("/audit"));
+    if (!current()) return;
+    if (resolvedParagraph) {
+      const remaining = new Set(issues.filter(issue => issue.paragraph_id === resolvedParagraph).map(issue => issue.code));
+      await collapseAudits(row => row.acard === resolvedParagraph && !remaining.has(row.rule));
+      if (!current()) return;
+      if (!remaining.size) state.selected.delete(resolvedParagraph);
+    }
+    state.issues = issues;
+    if (state.auditFilter !== "all" && !issues.some(issue => issue.code === state.auditFilter)) {
+      state.auditFilter = "all";
+    }
+  } catch (error) {
+    if (current()) throw error;
+    return;
+  } finally {
+    if (current()) setAuditBusy(false);
   }
   renderAudits();
 }
@@ -507,8 +650,21 @@ function renderAudits() {
     return `<button class="audit-chip px-2.5 py-1 border cursor-pointer transition-colors ${active ? "border-[var(--foreground)] bg-[var(--foreground)] text-[var(--background)] font-semibold" : "border-[var(--border)] text-[var(--muted-foreground)]"}" data-filter="${html(code)}" title="${html(code)}" aria-pressed="${active}">${html(label)} (${count})</button>`;
   }).join("");
 
-  const items = state.issues.filter(issue => state.auditFilter === "all" || issue.code === state.auditFilter);
-  $("auditCardsList").innerHTML = items.length ? items.map(a => `
+  state.auditItems = state.auditFilter === "all" ? state.issues :
+    state.issues.filter(issue => issue.code === state.auditFilter);
+  state.auditRendered = 0;
+  $("auditCardsList").innerHTML = state.auditItems.length ? "" : `<div class="panel-enter text-center py-12 font-mono text-xs text-[var(--muted-foreground)]">${state.bookId
+    ? state.bookLoading || state.auditLoading ? "" : "当前没有审计问题" : "选择书目后检查校样"
+  }</div>`;
+  $("auditCardsList").parentElement.scrollTop = 0;
+  appendAuditPage();
+  updateButtons();
+}
+
+function appendAuditPage() {
+  const start = state.auditRendered;
+  const page = state.auditItems.slice(start, start + AUDIT_PAGE_SIZE);
+  $("auditCardsList").insertAdjacentHTML("beforeend", page.map(a => `
     <div data-acard="${html(a.paragraph_id)}" data-rule="${html(a.code)}" class="audit-item p-4 space-y-2.5 text-xs">
       <div class="flex items-center justify-between gap-2">
         <label class="flex flex-wrap items-center gap-2 font-mono font-medium cursor-pointer">
@@ -523,10 +679,14 @@ function renderAudits() {
         <div class="text-[var(--muted-foreground)] leading-relaxed border-l border-[var(--border)] pl-3">${html(a.src_excerpt)}</div>
         <div class="leading-relaxed border-l border-[var(--primary)] pl-3">${highlightLeak(a)}</div>
       </div>
-    </div>`).join("") : `<div class="panel-enter text-center py-12 font-mono text-xs text-[var(--success)]">${
-    state.bookId ? "当前没有审计问题" : "选择书目后检查校样"
-  }</div>`;
-  updateButtons();
+    </div>`).join(""));
+  state.auditRendered += page.length;
+  const remaining = state.auditItems.length - state.auditRendered;
+  $("auditPager").classList.toggle("hidden", remaining === 0);
+  $("auditMoreBtn").textContent = `加载更多（剩余 ${remaining} 条）`;
+  if (page.length && document.activeElement === $("auditMoreBtn")) {
+    $("auditCardsList").children[start]?.querySelector("button:not(:disabled), input:not(:disabled)")?.focus();
+  }
 }
 
 function highlightLeak(issue) {
@@ -554,7 +714,7 @@ async function requeue(byRule) {
   if (epoch !== state.epoch) return;
   ids.forEach(id => state.selected.delete(id));
   notice(`已将 ${result.requeued ?? ids.size} 段送回待译队列。`);
-  await Promise.all([loadAudit(), updateEstimate()]);
+  await Promise.all([loadAudit(), reloadChapters().then(updateEstimate)]);
 }
 
 function resetProofChoices() {
@@ -648,24 +808,19 @@ function renderProof() {
     renderProof();
     renderPreview();
     notice("修订已写入书库。");
-    const result = await api(bookPath("/audit"));
-    if (epoch !== state.epoch) return;
-    const remaining = new Set(result.issues.filter(issue => issue.paragraph_id === p.id).map(issue => issue.code));
-    await collapseAudits(row => row.acard === p.id && !remaining.has(row.rule));
-    if (epoch !== state.epoch) return;
-    state.issues = result.issues;
-    if (!remaining.size) state.selected.delete(p.id);
-    if (state.auditFilter !== "all" && !state.issues.some(issue => issue.code === state.auditFilter)) state.auditFilter = "all";
-    renderAudits();
+    await Promise.all([loadAudit(p.id), reloadChapters()]);
   });
 }
 
 function renderPreview() {
-  const book = state.books.find(book => book.id === state.bookId);
   const chapter = state.chapters.find(ch => ch.id === state.proof?.chapter_id);
-  $("previewRunningHeader").textContent = book?.title || "—";
+  $("previewRunningHeader").textContent = state.book?.title || "—";
   $("previewTitle").textContent = chapter ? chapterTitle(chapter) : "";
-  $("previewText").textContent = (state.proof?.translation || state.proof?.source_text || "选择段落时显示文字样张。").slice(0, 460);
+  const target = (state.proof?.translation || state.proof?.text_final || "").trim();
+  const source = state.proof?.source_text?.trim() || "";
+  const text = target || source || "选择段落时显示文字样张。";
+  $("previewSourceBadge").classList.toggle("hidden", Boolean(target) || !source);
+  $("previewText").textContent = text.length > 460 ? `${text.slice(0, 460).trimEnd()}…` : text;
 }
 
 
@@ -675,23 +830,48 @@ function renderFormats() {
     btn.setAttribute("aria-pressed", active);
     btn.className = `fmt-btn py-2 px-2 text-center cursor-pointer font-medium transition-colors ${active ? "bg-[var(--primary)] text-[var(--primary-foreground)]" : "hover:bg-[var(--card)] text-[var(--muted-foreground)]"}`;
   });
+  const pdf = state.fmt.startsWith("pdf");
+  $("typstOptions").classList.toggle("hidden", !pdf && state.fmt !== "typst");
+  $("typstStatus").classList.toggle("hidden", !pdf);
+  $("fontEnvironment").classList.toggle("hidden", !pdf);
+  $("exportBookBtn").textContent = pdf ? "编译并下载成书" : "导出并下载成书";
+  updateExportControls();
+}
+
+function updateExportControls() {
+  const typstMissing = state.fmt.startsWith("pdf") && state.config?.typst_available === false;
+  const scope = state.chapters.filter(ch => !ch.skipped && ch.paragraph_count > 0);
+  const noTranslation = scope.length > 0 && !scope.some(ch => ch.translated_count > 0);
+  const guide = state.bookId && !state.bookLoading ? (
+    !scope.length ? "当前范围没有可导出的段落。请先完成识别或勾选章节。"
+      : noTranslation && !$("optPartial").checked ? "当前范围还没有译文。请先翻译，或勾选「允许部分导出」以保留原文。"
+        : ""
+  ) : "";
+  $("typstGuide").classList.toggle("hidden", !typstMissing);
+  $("exportGuide").classList.toggle("hidden", !guide);
+  $("exportGuide").textContent = guide;
+  $("exportBookBtn").disabled = !scope.length || Boolean(guide) || typstMissing ||
+    jobActive() || state.bookLoading || state.exportRunning;
 }
 
 async function exportBook() {
   const button = $("exportBookBtn");
+  if (button.disabled) return;
   const toast = $("exportToast");
   const sweep = $("pressSweepOverlay");
   const epoch = state.epoch;
   const body = {
     format: state.fmt.startsWith("pdf") ? "pdf" : state.fmt,
     mode: state.fmt === "pdf-bi" ? "bilingual" : "monolingual",
-    toc: $("optToc").checked,
-    latin_font: $("optLatinFont").value || null,
     allow_partial: $("optPartial").checked,
   };
+  if (body.format === "pdf" || body.format === "typst") {
+    Object.assign(body, {toc: $("optToc").checked, latin_font: $("optLatinFont").value || null});
+  }
   if ($("optSelected").checked) body.chapters = checkedChapters();
-  button.disabled = true;
-  toast.textContent = "正在编译…";
+  state.exportRunning = true;
+  updateExportControls();
+  toast.textContent = body.format === "pdf" ? "正在编译…" : "正在导出…";
   toast.classList.remove("hidden");
   try {
     const result = await api(bookPath("/render"), {method: "POST", body});
@@ -707,16 +887,19 @@ async function exportBook() {
     toast.replaceChildren(link);
     link.click();
   } catch (error) {
-    toast.classList.add("hidden");
-    throw error;
+    if (epoch === state.epoch) {
+      toast.classList.add("hidden");
+      throw error;
+    }
   } finally {
-    updateButtons();
+    state.exportRunning = false;
+    updateExportControls();
   }
 }
 
 function showConfig(config) {
   state.config = config;
-  $("headerProvider").textContent = providerNames[config.provider] || config.provider;
+  renderConnection();
   $("concurrencyRange").value = config.concurrency;
   $("concurrencyReadout").textContent = config.concurrency;
   $("optToc").checked = config.toc;
@@ -725,9 +908,20 @@ function showConfig(config) {
     $("optLatinFont").add(new Option(config.latin_font, config.latin_font));
   }
   $("optLatinFont").value = config.latin_font;
-  $("typstStatus").textContent = config.typst_path ? "Typst 已配置" : "未探测到 Typst";
+  $("typstStatus").textContent = config.typst_available ? "Typst 已就绪" : "未探测到 Typst";
   $("fontStatus").textContent = `${config.font_paths.length} 个字体目录`;
   renderWorkerLanes();
+  updateExportControls();
+}
+
+function renderConnection() {
+  const config = state.config;
+  const warning = missingTranslationKey();
+  const name = providerNames[config.provider] || config.provider;
+  $("headerConnection").dataset.status = warning ? "warning" : "ready";
+  $("headerProvider").textContent = warning ? "未配置密钥 · 点击设置"
+    : !config.translation_requires_key ? `${name} · 本地就绪` : name;
+  $("headerConnection").setAttribute("aria-label", `${$("headerProvider").textContent}。打开接口设置`);
 }
 
 function chooseProvider(provider) {
@@ -737,6 +931,9 @@ function chooseProvider(provider) {
   $("cfgBaseUrl").value = values.base_url;
   $("cfgFastModel").value = values.fast_model;
   $("cfgSmartModel").value = values.smart_model;
+  $("cfgBaseUrl").placeholder = provider === "ollama" ? "http://localhost:11434/v1" : "";
+  $("cfgFastModel").placeholder = provider === "ollama" ? "qwen2.5:14b" : "";
+  $("cfgSmartModel").placeholder = provider === "ollama" ? "qwen2.5:14b" : "";
   $("cfgApiKey").value = "";
   $("cfgApiKey").disabled = provider === "ollama";
   $("forgetKey").disabled = provider === "ollama";
@@ -762,18 +959,21 @@ function chooseOCR(style) {
   $("forgetOcrKey").checked = false;
 }
 
+let settingsTrigger;
 function closeSettings() {
   $("settingsModal").classList.add("hidden");
   $("cfgApiKey").value = "";
   $("cfgOcrKey").value = "";
   document.querySelector("header").inert = false;
   document.querySelector("main").inert = false;
-  $("openSettingsBtn").focus();
+  settingsTrigger?.focus();
 }
 
-async function openSettings() {
+async function openSettings(message = "", focus = "closeSettingsBtn") {
+  settingsTrigger = document.activeElement;
   const config = await api("/config");
   state.config = config;
+  renderConnection();
   chooseProvider(config.provider);
   chooseOCR(config.ocr_api_style);
   $("cfgOcrPurpose").value = config.ocr_purpose;
@@ -781,7 +981,7 @@ async function openSettings() {
   $("cfgTypst").value = config.typst_path;
   $("cfgFonts").value = config.font_paths.join("\n");
   $("keySourceList").textContent = Object.entries(config.key_sources).map(([name, source]) => `${name} ${source}`).join(" · ");
-  notice("", "settingsStatus");
+  notice(message, "settingsStatus");
   document.querySelector("header").inert = true;
   document.querySelector("main").inert = true;
   const dialog = $("settingsDialog");
@@ -789,7 +989,7 @@ async function openSettings() {
   dialog.classList.remove("modal-enter");
   void dialog.offsetWidth;
   dialog.classList.add("modal-enter");
-  $("closeSettingsBtn").focus();
+  $(focus).focus();
 }
 
 async function saveSettings() {
@@ -809,7 +1009,7 @@ async function saveSettings() {
   const config = await api("/config", {method: "PATCH", body});
   showConfig(config);
   closeSettings();
-  renderBook(state.books.find(book => book.id === state.bookId));
+  renderBook(state.book);
   await updateEstimate();
 }
 
@@ -835,6 +1035,17 @@ function bindActions() {
   window.addEventListener("resize", moveNavRuler);
 
   handle("bookSwitcher", "change", event => selectBook(event.target.value));
+  handle("refreshBooksBtn", "click", () => refreshBooks(state.bookId, true));
+  handle("editBookBtn", "click", () => toggleMetadataForm($("bookMetadataForm").classList.contains("hidden")));
+  handle("bookMetadataForm", "submit", saveBookMetadata);
+  handle("cancelBookEditBtn", "click", () => {
+    toggleMetadataForm(false);
+    $("editBookBtn").focus();
+  });
+  handle("dismissAutoSkipBtn", "click", () => {
+    $("autoSkipNotice").classList.add("hidden");
+    $("autoSkipMatterBtn").focus();
+  });
   handle("uploadBtn", "click", () => $("uploadFile").click());
   const upload = file => {
     const data = new FormData();
@@ -879,7 +1090,11 @@ function bindActions() {
   handle("autoSkipMatterBtn", "click", () => skipChapters({action: "skip_matter"}));
   handle("selectAllChBtn", "click", () => skipChapters({action: "select_all"}));
   handle("selectCoreChBtn", "click", () => skipChapters({action: "core_only"}));
-  handle("translateReferences", "change", updateEstimate);
+  handle("translateReferences", "change", () => {
+    updateButtons();
+    return updateEstimate();
+  });
+  handle("pauseForGlossary", "change", updateButtons);
   all(".preset-btn").forEach(btn => btn.addEventListener("click", () => {
     state.preset = btn.dataset.preset;
     updateEstimate().catch(error => notice(error.message));
@@ -943,6 +1158,7 @@ function bindActions() {
     const id = event.target.closest("[data-proof]")?.dataset.proof;
     if (id) await openProof(id);
   });
+  handle("auditMoreBtn", "click", appendAuditPage);
   handle("proofChapter", "change", loadProofChoices);
   handle("proofParagraph", "change", event => event.target.value ? openProof(event.target.value) : undefined);
   handle("requeueSelectedBtn", "click", () => requeue(false));
@@ -954,14 +1170,19 @@ function bindActions() {
   for (const [id, field] of [["optToc", "toc"], ["optLatinFont", "latin_font"], ["optPartial", "allow_partial"]]) {
     handle(id, "change", async event => {
       const target = event.target;
+      updateExportControls();
       state.config = await api("/config", {
         method: "PATCH", body: {[field]: target.type === "checkbox" ? target.checked : target.value},
       });
     });
   }
+  handle("optSelected", "change", updateExportControls);
   handle("exportBookBtn", "click", exportBook);
 
-  handle("openSettingsBtn", "click", openSettings);
+  handle("openSettingsBtn", "click", () => openSettings());
+  handle("headerConnection", "click", () => missingTranslationKey()
+    ? openSettings("请填写当前服务商的 API 密钥并保存。", "cfgApiKey") : openSettings());
+  handle("configureTypstBtn", "click", () => openSettings("填入 Typst 可执行文件路径，再保存配置。", "cfgTypst"));
   handle("closeSettingsBtn", "click", closeSettings);
   handle("settingsModal", "click", event => { if (event.target === $("settingsModal")) closeSettings(); });
   handle("settingsDialog", "keydown", event => {

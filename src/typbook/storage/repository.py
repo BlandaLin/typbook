@@ -148,6 +148,20 @@ class BookRepository(OCRRepositoryMixin, TranslationRepositoryMixin):
             raise StorageError(f"Unknown book: {book_id}")
         return self._book(row)
 
+    def update_book_metadata(
+        self, book_id: str, *, title: str | None = None, author: str | None = None,
+    ) -> BookRecord:
+        if title is not None:
+            title = title.strip()
+            if not title:
+                raise ValueError("Book title cannot be empty")
+        with self.atomic():
+            self.db.execute(
+                "UPDATE books SET title=coalesce(?,title), author=coalesce(?,author) WHERE id=?",
+                (title, author, book_id),
+            )
+            return self.get_book(book_id)
+
     def delete_book(self, book_id: str) -> None:
         with self.atomic():
             if not self.db.execute("DELETE FROM books WHERE id=?", (book_id,)).rowcount:

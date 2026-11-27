@@ -141,7 +141,9 @@ def edit_paragraph(request: Request, book_id: str, para_id: str, options: Paragr
                    status=?,error_message='',meta_json=? WHERE id=?""",
                 (translation, translation, translation, translation, status, metadata, paragraph.id),
             )
-            return _details(_paragraph(repo, book.id, para_id))
+            updated = _details(_paragraph(repo, book.id, para_id))
+        state.catalog.invalidate(path)
+        return updated
 
 
 @router.get("/api/books/{book_id}/audit")
@@ -205,4 +207,5 @@ def requeue(request: Request, book_id: str, options: RequeueOptions):
                     raise HTTPException(422, "A paragraph is outside the selected chapters")
                 if ids:
                     repo.reset_paragraphs(paragraph_ids=ids)
+        state.catalog.invalidate(path)
     return {"paragraph_ids": ids, "requeued": len(ids)}

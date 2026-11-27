@@ -1,12 +1,12 @@
 """Local book discovery, ingest, chapter selection, estimates and asset previews."""
 
 import re
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import Response
-from pydantic import BaseModel, Field, PositiveInt, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, PositiveInt, StringConstraints, ValidationError
 from starlette.datastructures import UploadFile
 
 from typbook.domain.models import ModelPricing, ModelSlotConfig, PresetName
@@ -16,7 +16,6 @@ from typbook.translator.client import TranslationProvider, resolve_route
 from typbook.translator.pricing import estimate_book
 from typbook.web.book_catalog import (
     book_summary,
-    catalog,
     chapter_details,
     chapters_payload,
     find_book,
@@ -48,13 +47,16 @@ class EstimateOptions(BaseModel):
     pricing: list[ModelPricing] = Field(default_factory=list)
 
 
+class MetadataPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    title: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)] | None = None
+    author: Annotated[str, StringConstraints(strip_whitespace=True, max_length=500)] | None = None
+
+
 @router.get("/api/books")
-def books(request: Request):
-    result = []
-    for public_id, path, book in catalog(request.app.state.workbench):
-        with connect(path, read_only=True) as connection:
-            result.append(book_summary(BookRepository(connection), path, book, public_id))
-    return {"books": result}
+def books(request: Request, refresh: bool = False):
+    return request.app.state.workbench.catalog.list(refresh=refresh)
 
 
 def _ingest_options(data):
@@ -91,6 +93,19 @@ def chapters(request: Request, book_id: str):
         return chapters_payload(BookRepository(connection), path, book, book_id)
 
 
+@router.patch("/api/books/{book_id}")
+def edit_book(request: Request, book_id: str, patch: MetadataPatch):
+    state = request.app.state.workbench
+    path, book = find_book(state, book_id)
+    with state.jobs.writer(path):
+        with connect(path) as connection:
+            repo = BookRepository(connection)
+            updated = repo.update_book_metadata(book.id, title=patch.title, author=patch.author)
+            summary = book_summary(repo, path, updated, book_id)
+        state.catalog.invalidate(path, updated)
+    return {"book": summary}
+
+
 @router.post("/api/books/{book_id}/chapters/skip")
 def skip_chapters(request: Request, book_id: str, options: ChapterSkip):
     state = request.app.state.workbench
@@ -117,6 +132,7 @@ def skip_chapters(request: Request, book_id: str, options: ChapterSkip):
                     if chapter["suggested_skip"]
                 )
             repo.set_chapter_skipped(book.id, indices, skipped=options.skipped)
+        state.catalog.invalidate(path)
         return chapters_payload(repo, path, book, book_id)
 
 

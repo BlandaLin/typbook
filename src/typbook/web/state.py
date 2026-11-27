@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from typbook.http_api import is_loopback
 from typbook.ocr.client import (
     DEEPSEEK_BASE_URL,
     DEFAULT_BASE_URL,
@@ -22,6 +23,7 @@ from typbook.ocr.client import (
     MISTRAL_BASE_URL,
     MISTRAL_MODEL,
 )
+from typbook.web.book_catalog import BookCatalog
 
 Provider = Literal["deepseek", "openai", "anthropic", "gemini", "ollama"]
 OCRStyle = Literal["deepseek-tools", "mistral-ocr", "openai-vision"]
@@ -150,7 +152,8 @@ class ConfigStore:
     def public(self):
         with self._lock:
             values = self.preferences()
-            names = set(self.environ)
+            values["translation_requires_key"] = not is_loopback(urlsplit(values["base_url"]).hostname)
+            names = {name for name in KEY_NAMES if self.environ.get(name)}
             key_sources = {name: "env" if name in names else "unset" for name in KEY_NAMES}
             for purpose, field, selector, profiles in (
                 ("translation", "api_key", "provider", PROVIDERS),
@@ -233,3 +236,7 @@ class Workbench:
     jobs: object
     work_dir: Path
     exports: dict = dataclass_field(default_factory=dict)
+    catalog: BookCatalog = dataclass_field(init=False)
+
+    def __post_init__(self):
+        self.catalog = BookCatalog(self.workspace, self.external_db)

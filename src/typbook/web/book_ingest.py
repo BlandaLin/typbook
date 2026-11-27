@@ -16,7 +16,7 @@ from typbook.parser.markdown_parser import MarkdownBookParser
 from typbook.parser.pymupdf_parser import PyMuPDFBookParser
 from typbook.storage.db import connect, init_db
 from typbook.storage.repository import BookRepository
-from typbook.web.book_catalog import book_summary, catalog, workspace_path
+from typbook.web.book_catalog import auto_skipped_chapters, workspace_path
 
 SOURCE_SUFFIXES = {".pdf", ".md", ".markdown"}
 
@@ -102,6 +102,7 @@ def _parse(source, options, asset_root):
 
 def _save(state, candidate, parsed):
     database = workspace_path(state.workspace, Path(".typbook/books") / f"{candidate.id}.db")
+    excluded = []
     with state.jobs.writer(database):
         database.parent.mkdir(parents=True, exist_ok=True)
         if not database.exists():
@@ -113,9 +114,13 @@ def _save(state, candidate, parsed):
                 if parsed is None:
                     repo.create_book(candidate)
                 else:
-                    repo.save_parsed_book(parsed)
+                    excluded = auto_skipped_chapters(parsed)
+                    with repo.atomic():
+                        repo.save_parsed_book(parsed)
+                        repo.set_chapter_skipped(candidate.id, excluded)
                 book = candidate
-    return database, book
+        state.catalog.invalidate(database)
+    return database, book, len(excluded)
 
 
 def ingest(state, options, upload=None):
@@ -130,18 +135,16 @@ def ingest(state, options, upload=None):
         candidate, parsed, scan = _parse(source, options, source.parent if upload else state.workspace)
         if parsed is not None and not parsed.paragraphs:
             raise TypbookError("No paragraphs or preserved elements found in the source")
-        database, book = _save(state, candidate, parsed)
+        database, book, auto_skipped_count = _save(state, candidate, parsed)
         keep_source = keep_source or book.source_path == str(source)
     finally:
         if not keep_source:
             _discard_upload(source)
-    public_id = next(
-        (key for key, path, record in catalog(state) if path == database and record.id == book.id),
-        book.id,
-    )
-    with connect(database, read_only=True) as connection:
-        summary = book_summary(BookRepository(connection), database, book, public_id)
-    result = {"book": summary, "book_id": public_id, "source_type": summary["source_type"]}
+    summary = state.catalog.register(database, book.id)
+    result = {
+        "book": summary, "book_id": summary["id"], "source_type": summary["source_type"],
+        "auto_skipped_count": auto_skipped_count,
+    }
     if scan is not None and summary["source_type"] == "scanned_pdf":
         prefs = state.config.preferences()
         result["ocr_suggestion"] = {

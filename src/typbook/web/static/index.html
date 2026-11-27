@@ -11,19 +11,20 @@
 
   <!-- ==================== SWISS / RAMS INSTRUMENT HEADER ==================== -->
   <header class="sticky top-0 z-20 border-b border-[var(--border)] bg-[var(--background)]">
-    <div class="max-w-7xl mx-auto px-6 h-14 flex items-center justify-between gap-6">
+    <div class="workbench-header max-w-7xl mx-auto px-6">
 
       <!-- Left: Editorial Wordmark + Active Specimen -->
-      <div class="flex items-center gap-4 min-w-0">
+      <div class="header-book flex items-center gap-4 min-w-0">
         <div class="flex items-center gap-2.5 shrink-0">
           <span class="w-2.5 h-2.5 bg-[var(--primary)] inline-block transition-transform duration-300"></span>
           <span class="font-semibold text-sm tracking-tight uppercase">typbook</span>
-          <span class="text-xs font-mono text-[var(--muted-foreground)]">STUDIO / v0.6</span>
+          <span class="header-edition text-xs font-mono text-[var(--muted-foreground)]">STUDIO / v0.6</span>
         </div>
 
         <span class="h-4 w-px bg-[var(--border)] shrink-0"></span>
 
-        <select id="bookSwitcher" aria-label="选择书目" class="text-xs bg-transparent border-b border-[var(--border)] py-1 pr-4 max-w-[260px] truncate cursor-pointer focus:outline-none focus:border-[var(--primary)] font-medium transition-colors"><option value="">选择书目</option></select>
+        <select id="bookSwitcher" aria-label="选择书目" class="text-xs bg-transparent border-b border-[var(--border)] py-1 cursor-pointer focus:border-[var(--primary)] font-medium transition-colors"><option value="">选择书目</option></select>
+        <button id="refreshBooksBtn" type="button" class="utility-button" aria-label="刷新书目" title="刷新书目">刷新</button>
       </div>
 
       <!-- Center: Sliding Precision Ruler Navigation -->
@@ -44,13 +45,12 @@
       </nav>
 
       <!-- Right: Live Metering Instrument + Settings -->
-      <div class="flex items-center gap-4 shrink-0 text-xs">
-        <div class="hidden sm:flex items-center gap-3 font-mono tabular-nums">
-          <span class="flex items-center gap-1.5 text-[var(--muted-foreground)]">
-            <span id="headerDot" class="w-1.5 h-1.5 rounded-full bg-[var(--success)] transition-colors"></span>
+      <div class="header-tools flex items-center gap-3 text-xs">
+        <div class="flex items-center gap-3 font-mono tabular-nums">
+          <button id="headerConnection" type="button" class="flex items-center gap-1.5 text-[var(--muted-foreground)]" aria-label="服务状态与接口设置">
+            <span id="headerDot" class="w-1.5 h-1.5 rounded-full transition-colors"></span>
             <span id="headerProvider">—</span>
-          </span>
-          <span class="h-3 w-px bg-[var(--border)]"></span>
+          </button>
           <span id="headerBudget" class="text-[var(--foreground)]">—</span>
         </div>
         <button id="openSettingsBtn" class="px-3 py-1.5 border border-[var(--border)] bg-[var(--card)] hover:border-[var(--foreground)] text-xs font-medium cursor-pointer transition-colors">
@@ -71,6 +71,7 @@
   <!-- ==================== MAIN SWISS GRID WORKSPACE ==================== -->
   <main class="flex-1 max-w-7xl w-full mx-auto px-6 py-6">
     <p id="workbenchStatus" class="workbench-status hidden" role="status" aria-live="polite"></p>
+    <p id="bookLoadStatus" class="loading-status hidden" role="status">正在切换书目…</p>
 
     <!-- ==================== STEP 1: SPECIMEN, CHAPTER MATRIX & ESTIMATE ==================== -->
     <section id="panel-step-1" class="step-panel panel-enter">
@@ -86,6 +87,15 @@
               </div>
               <h1 id="s1BookTitle" class="proof-serif text-lg font-bold leading-snug pt-1">打开底本</h1>
               <p id="s1BookMeta" class="text-xs text-[var(--muted-foreground)]">上传 PDF 或 Markdown，或在上方选择已有书目。</p>
+              <button id="editBookBtn" type="button" class="utility-button hidden" aria-expanded="false" aria-controls="bookMetadataForm">编辑书名与作者</button>
+              <form id="bookMetadataForm" class="space-y-2.5 text-xs hidden">
+                <label class="block">书名<input id="bookTitleInput" class="field" required maxlength="500" /></label>
+                <label class="block">作者<input id="bookAuthorInput" class="field" maxlength="500" /></label>
+                <div class="flex gap-2">
+                  <button type="submit" class="utility-button primary-action">保存</button>
+                  <button id="cancelBookEditBtn" type="button" class="utility-button">取消</button>
+                </div>
+              </form>
             </div>
 
             <div id="s1OcrNotice" class="hidden border-l-2 border-[var(--warning)] pl-3 py-1 text-xs space-y-1">
@@ -110,13 +120,10 @@
             </div>
 
             <div id="assetBadges" class="asset-badges" aria-label="保全资产"></div>
-            <div id="uploadZone" class="grid grid-cols-2 gap-2 text-xs">
+            <div id="uploadZone" class="grid text-xs">
               <input id="uploadFile" type="file" accept=".pdf,.md,.markdown" hidden />
               <button id="uploadBtn" class="py-2 px-3 border border-[var(--border)] bg-[var(--background)] hover:border-[var(--foreground)] font-medium cursor-pointer transition-colors">
                 选择或拖入底本
-              </button>
-              <button id="autoSkipMatterBtn" class="py-2 px-3 border border-[var(--border)] bg-[var(--background)] hover:border-[var(--foreground)] font-medium cursor-pointer transition-colors">
-                仅留正文+文献
               </button>
             </div>
             <form id="localIngest" class="inline-form text-xs">
@@ -127,11 +134,12 @@
           </div>
 
           <!-- Cost Instrument with Tweened Number -->
-          <div class="pt-5 border-t border-[var(--border)] space-y-3.5">
+          <div id="estimatePanel" class="pt-5 border-t border-[var(--border)] space-y-3.5">
             <div class="flex items-center justify-between text-xs">
               <span class="font-mono uppercase tracking-wider text-[var(--muted-foreground)]">DRY-RUN / 离线预估</span>
               <span class="font-mono text-[var(--muted-foreground)]">$0 估算</span>
             </div>
+            <p id="estimateLoading" class="text-xs text-[var(--muted-foreground)] hidden" role="status">正在计算预算…</p>
 
             <div class="grid grid-cols-3 border border-[var(--border)] divide-x divide-[var(--border)] bg-[var(--background)]" role="radiogroup">
               <button data-preset="eco" class="preset-btn py-2 px-2.5 text-left cursor-pointer transition-colors duration-150">
@@ -174,16 +182,21 @@
         </div>
 
         <!-- Right Column (8/12) -->
-        <div class="lg:col-span-8 flex flex-col">
+        <div id="chapterPanel" class="lg:col-span-8 flex flex-col min-w-0">
           <div class="px-5 py-3.5 border-b border-[var(--border)] flex flex-wrap items-center justify-between gap-2 bg-[var(--background)]">
             <div class="text-xs">
               <span class="font-mono uppercase tracking-wider text-[var(--muted-foreground)] mr-2">INDEX / 章节选译矩阵</span>
               <span class="text-[var(--muted-foreground)]">勾除章节即跳过，参考文献默认免译</span>
             </div>
-            <div class="flex items-center gap-3 text-xs font-mono">
+            <div class="flex flex-wrap items-center gap-3 text-xs font-mono">
+              <button id="autoSkipMatterBtn" class="hover:text-[var(--primary)] underline underline-offset-4 cursor-pointer transition-colors">仅留正文+文献</button>
               <button id="selectAllChBtn" class="hover:text-[var(--primary)] underline underline-offset-4 cursor-pointer transition-colors">全选</button>
               <button id="selectCoreChBtn" class="hover:text-[var(--primary)] underline underline-offset-4 cursor-pointer transition-colors">仅核心章</button>
             </div>
+          </div>
+          <div id="autoSkipNotice" class="inline-notice hidden">
+            <p id="autoSkipMessage" role="status"></p>
+            <button id="dismissAutoSkipBtn" type="button" class="utility-button">关闭</button>
           </div>
 
           <div class="overflow-x-auto flex-1 max-h-[520px] scroll-thin">
@@ -230,11 +243,9 @@
           </div>
 
           <div class="flex flex-wrap items-center gap-2">
-            <button id="prepBtn" class="utility-button">抽取术语与风格</button>
+            <button id="prepBtn" class="utility-button primary-action">① 抽取术语与风格</button>
+            <button id="runTranslateBtn" class="utility-button">② 启动批翻</button>
             <button id="cancelJobBtn" class="utility-button hidden">优雅停止</button>
-            <button id="runTranslateBtn" class="px-4 py-1.5 bg-[var(--primary)] text-[var(--primary-foreground)] text-xs font-semibold cursor-pointer hover:opacity-90 transition-all">
-              ▶ 启动批翻
-            </button>
             <button id="goStep3Btn" class="px-3 py-1.5 border border-[var(--border)] bg-[var(--card)] hover:border-[var(--foreground)] text-xs font-medium cursor-pointer transition-colors">
               进入校样台 →
             </button>
@@ -333,10 +344,10 @@
 
     <!-- ==================== STEP 3: GALLEY PROOF AUDIT & PUBLISHING PRESS ==================== -->
     <section id="panel-step-3" class="step-panel hidden">
-      <div class="grid grid-cols-1 lg:grid-cols-12 border border-[var(--border)] bg-[var(--card)]">
+      <div class="proof-grid border border-[var(--border)] bg-[var(--card)]">
 
         <!-- Left (7/12): Collapsible Galley Audit Items -->
-        <div class="lg:col-span-7 border-b lg:border-b-0 lg:border-r border-[var(--border)] flex flex-col">
+        <div class="min-w-0 border-b lg:border-b-0 lg:border-r border-[var(--border)] flex flex-col">
           <div class="px-5 py-3.5 border-b border-[var(--border)] bg-[var(--background)] space-y-3">
             <div class="flex flex-wrap items-center justify-between gap-2">
               <div>
@@ -363,11 +374,17 @@
             <select id="proofParagraph" class="field" disabled><option value="">选择段落</option></select>
           </div>
           <div id="proofEditor" class="hidden proof-editor"></div>
-          <div id="auditCardsList" class="divide-y divide-[var(--border)] max-h-[470px] overflow-y-auto scroll-thin"></div>
+          <p id="auditLoading" class="loading-status hidden" role="status">正在检查校样…</p>
+          <div class="audit-scroll max-h-[470px] overflow-y-auto scroll-thin">
+            <div id="auditCardsList" class="divide-y divide-[var(--border)]"></div>
+            <div id="auditPager" class="audit-pager hidden">
+              <button id="auditMoreBtn" type="button" class="utility-button"></button>
+            </div>
+          </div>
         </div>
 
         <!-- Right (5/12): Press & Specimen Preview with Compile Ink Sweep -->
-        <div class="lg:col-span-5 p-5 flex flex-col justify-between space-y-5">
+        <div class="min-w-0 p-5 flex flex-col justify-between space-y-5">
           <div class="space-y-4">
             <div class="font-mono text-xs uppercase tracking-wider text-[var(--muted-foreground)] border-b border-[var(--border)] pb-2.5">
               PRESS / 排版与成书出口
@@ -384,33 +401,40 @@
             </div>
 
             <div class="border border-[var(--border)] bg-[var(--background)] p-3.5 space-y-2.5 text-xs">
-              <div class="flex items-center justify-between">
-                <label class="flex items-center gap-2 cursor-pointer">
-                  <input id="optToc" type="checkbox" checked class="accent-[var(--primary)]" />
-                  <span>书前目录页（--toc）</span>
+              <div id="typstOptions" class="space-y-2.5">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <label class="flex items-center gap-2 cursor-pointer">
+                    <input id="optToc" type="checkbox" checked class="accent-[var(--primary)]" />
+                    <span>生成书前目录页</span>
+                  </label>
+                  <span id="typstStatus" class="font-mono text-[var(--muted-foreground)]"></span>
+                </div>
+                <label class="flex flex-wrap items-center justify-between gap-2">
+                  <span class="text-[var(--muted-foreground)]">西文混排字体</span>
+                  <select id="optLatinFont" class="px-2 py-1 border border-[var(--border)] bg-[var(--card)] text-xs">
+                    <option value="">排版默认</option>
+                    <option value="Georgia">Georgia</option>
+                    <option value="Source Serif 4">Source Serif 4</option>
+                    <option value="Libertinus Serif">Libertinus Serif</option>
+                  </select>
                 </label>
-                <span id="typstStatus" class="font-mono text-[var(--muted-foreground)]"></span>
-              </div>
-              <div class="flex items-center justify-between gap-2">
-                <span class="text-[var(--muted-foreground)]">西文混排字体</span>
-                <select id="optLatinFont" class="px-2 py-1 border border-[var(--border)] bg-[var(--card)] text-xs">
-                  <option value="">排版默认</option>
-                  <option value="Georgia">Georgia</option>
-                  <option value="Source Serif 4">Source Serif 4</option>
-                  <option value="Libertinus Serif">Libertinus Serif</option>
-                </select>
-              </div>
-              <div class="flex items-center justify-between pt-2 border-t border-[var(--border)] text-[var(--muted-foreground)]">
-                <span>本地字体环境</span>
-                <span id="fontStatus" class="font-mono text-[var(--success)]"></span>
+                <div id="fontEnvironment" class="flex items-center justify-between pt-2 border-t border-[var(--border)] text-[var(--muted-foreground)]">
+                  <span>字体目录</span>
+                  <span id="fontStatus" class="font-mono text-[var(--muted-foreground)]"></span>
+                </div>
               </div>
               <label class="flex items-center gap-2 cursor-pointer">
-                <input id="optPartial" type="checkbox" class="accent-[var(--primary)]" /> 允许导出未完成章节
+                <input id="optPartial" type="checkbox" class="accent-[var(--primary)]" /> 允许部分导出
               </label>
               <label class="flex items-center gap-2 cursor-pointer">
                 <input id="optSelected" type="checkbox" class="accent-[var(--primary)]" /> 仅导出已勾选章节
               </label>
             </div>
+            <div id="typstGuide" class="inline-notice warning-notice hidden">
+              <p>未探测到 Typst。免装 Typst 也可直接导出 EPUB 3 或 Markdown。</p>
+              <button id="configureTypstBtn" type="button" class="utility-button">配置 Typst 路径</button>
+            </div>
+            <p id="exportGuide" class="inline-notice warning-notice hidden" role="status"></p>
 
             <!-- Editorial A5 Page Specimen with Press Sweep Layer -->
             <div class="relative overflow-hidden border border-[var(--border)] bg-[var(--background)] p-5 space-y-3">
@@ -421,6 +445,7 @@
               </div>
               <div class="proof-serif space-y-2.5 pt-1">
                 <div id="previewTitle" class="text-sm font-bold text-center tracking-wide"></div>
+                <span id="previewSourceBadge" class="asset-badge preview-source hidden">尚未翻译 · 原文预览</span>
                 <p id="previewText" class="text-xs leading-[1.8] indent-4">选择段落时显示文字样张。</p>
               </div>
             </div>

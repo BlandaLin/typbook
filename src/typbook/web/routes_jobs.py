@@ -101,7 +101,15 @@ def _start(request, book_id, kind, options):
             run_translation, db_path=db_path, record_id=record.id,
             config=state.config, preferences=preferences, options=options,
         )
-    return state.jobs.start(db_path, book_id, kind, concurrency, work).snapshot()
+
+    def run(job):
+        try:
+            work(job)
+        finally:
+            # Failed or cancelled jobs can still have committed checkpoints.
+            state.catalog.invalidate(db_path)
+
+    return state.jobs.start(db_path, book_id, kind, concurrency, run).snapshot()
 
 
 @router.post("/api/books/{book_id}/ocr", status_code=202)

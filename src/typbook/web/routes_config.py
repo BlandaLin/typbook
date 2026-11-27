@@ -2,14 +2,22 @@
 
 from fastapi import APIRouter, HTTPException, Request
 
+from typbook.domain.errors import RenderError
+from typbook.renderer.typst_compiler import find_compiler
 from typbook.web.state import OCR_PROFILES, PROVIDERS, ConfigPatch
 
 router = APIRouter(prefix="/api/config")
 
 
 def _profiles(config):
+    try:
+        find_compiler(config["typst_path"] or None)
+        typst_available = True
+    except (RenderError, OSError, ValueError):
+        typst_available = False
     return {
         **config,
+        "typst_available": typst_available,
         "providers": {
             name: {field: item[field] for field in ("base_url", "fast_model", "smart_model")}
             for name, item in PROVIDERS.items()
