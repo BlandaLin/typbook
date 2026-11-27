@@ -87,6 +87,14 @@ class ModelPricing(Value):
     input_cache_miss_per_1m: Money
     output_per_1m: Money
     reasoning_output_multiplier: Decimal = Field(default=Decimal("1.0"), ge=1, allow_inf_nan=False)
+    is_unpriced: bool = False
+
+    @classmethod
+    def unpriced(cls, model: str) -> "ModelPricing":
+        return cls(
+            model=model, input_cache_hit_per_1m=0, input_cache_miss_per_1m=0,
+            output_per_1m=0, is_unpriced=True,
+        )
 
 
 class Record(Value):
@@ -233,6 +241,7 @@ class TranslationRunRecord(Record, BookUsage):
     book_id: Name
     stage: RunStage
     model: Name
+    unpriced_model: Name | None = None
     preset: PresetName
     book_prefix_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     chapter_prefix_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
@@ -251,6 +260,7 @@ class DryRunEstimate(TokenUsage):
     draft_batches: int = 0
     polish_batches: int = 0
     prep_requests: int = 0
+    unpriced_models: tuple[str, ...] = ()
 
     @property
     def requests(self) -> int:

@@ -61,7 +61,7 @@ def _needs_migration(db: sqlite3.Connection) -> bool:
     return (
         _paragraphs_need_rebuild(schema)
         or not {"text_final", "text_draft", "text_polished", "error_message"} <= paragraphs
-        or "reasoning_tokens" not in runs
+        or not {"reasoning_tokens", "unpriced_model"} <= runs
         or not {"brief_prepared", "ocr_ingest_sha256"} <= books
         or "title_tgt" not in chapters
         or not db.execute("PRAGMA table_info(ocr_pages)").fetchone()
@@ -138,6 +138,8 @@ def _migrate(db: sqlite3.Connection) -> None:
         runs = {r["name"] for r in db.execute("PRAGMA table_info(translation_runs)")}
         if "reasoning_tokens" not in runs:
             db.execute("ALTER TABLE translation_runs ADD COLUMN reasoning_tokens INTEGER NOT NULL DEFAULT 0")
+        if "unpriced_model" not in runs:
+            db.execute("ALTER TABLE translation_runs ADD COLUMN unpriced_model TEXT")
 
         if books and "brief_prepared" not in books:
             db.execute("ALTER TABLE books ADD COLUMN brief_prepared INTEGER NOT NULL DEFAULT 0")

@@ -12,10 +12,12 @@ from typing import Annotated
 import typer
 from pydantic import TypeAdapter
 from rich.console import Console
+from rich.panel import Panel
 from rich.progress import Progress
 from rich.table import Column, Table
 from rich.text import Text
 
+from typbook.cli.common import TimeoutOption, errors, print_unpriced_models
 from typbook.domain.errors import TypbookError
 from typbook.domain.models import (
     GlossaryTerm,
@@ -297,6 +299,7 @@ def translate(
     concurrency: Annotated[
         int, typer.Option("--concurrency", min=1, help="Maximum concurrent batch requests.")
     ] = 3,
+    timeout: TimeoutOption = 120.0,
     auto_approve_glossary: bool = False,
     retry_failed: bool = False,
     retranslate: bool = False,
@@ -334,6 +337,7 @@ def translate(
             "pricing": rates,
         }
         (estimate,) = estimate_book(repo, record.id, **options)
+        print_unpriced_models(estimate.unpriced_models)
         empty_paragraph_scope = paragraphs is not None and not estimate.requests
         if empty_paragraph_scope:
             console.print(Text("No pending work matches the selected paragraph IDs.", style="yellow"))
@@ -366,7 +370,7 @@ def translate(
             return
         with (
             OpenAICompatibleClient(
-                base_url=base_url, api_key=api_key, concurrency=concurrency
+                base_url=base_url, api_key=api_key, concurrency=concurrency, timeout=timeout,
             ) as client,
             Progress() as progress,
         ):
@@ -396,3 +400,16 @@ def translate(
         )
         if result.budget_reached:
             typer.echo("Budget reached. Completed work is saved.")
+        if fatal := result.fatal_error:
+            status = f"HTTP {fatal.status_code}" if fatal.status_code is not None else "Fatal error"
+            errors.print(Panel(
+                Text(
+                    f"{status} during {result.fatal_stage.value}\n"
+                    f"Endpoint: {fatal.endpoint}\nDetail: {fatal.detail}\n"
+                    f"Unfinished paragraphs: {result.aborted_remaining_paragraphs}\n"
+                    f"Unfinished preparation requests: {result.aborted_remaining_prep_requests}\n"
+                    "Check the API key, model name, and --base-url. Completed work is saved."
+                ),
+                title="Translation aborted", border_style="red",
+            ))
+            raise typer.Exit(1)

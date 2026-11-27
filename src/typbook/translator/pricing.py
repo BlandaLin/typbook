@@ -19,7 +19,7 @@ from typbook.translator.planning import plan_work
 from typbook.translator.prefix import build_chapter_prefix, translation_prefix
 from typbook.translator.prep import ChapterTitleTask, book_prep_task, chapter_prep_tasks
 
-# Historical V3/R1 USD per million, configurable via estimate_book(pricing=...) or CLI --pricing.
+# Reference USD per million. Use --pricing for provider, tier or gateway-specific rates.
 # https://api-docs.deepseek.com/news/news1226/ and https://api-docs.deepseek.com/news/news250120/
 DEFAULT_PRICING = MappingProxyType(
     {
@@ -35,6 +35,36 @@ DEFAULT_PRICING = MappingProxyType(
             input_cache_miss_per_1m="0.55",
             output_per_1m="2.19",
             reasoning_output_multiplier="5.0",
+        ),
+        "deepseek-flash": ModelPricing(
+            model="deepseek-flash",
+            input_cache_hit_per_1m="0.006",
+            input_cache_miss_per_1m="0.30",
+            output_per_1m="1.20",
+        ),
+        "deepseek-v4-pro": ModelPricing(
+            model="deepseek-v4-pro",
+            input_cache_hit_per_1m="0.044",
+            input_cache_miss_per_1m="1.32",
+            output_per_1m="3.96",
+        ),
+        "gpt-4o": ModelPricing(
+            model="gpt-4o",
+            input_cache_hit_per_1m="1.25",
+            input_cache_miss_per_1m="2.50",
+            output_per_1m="10.00",
+        ),
+        "gpt-4o-mini": ModelPricing(
+            model="gpt-4o-mini",
+            input_cache_hit_per_1m="0.075",
+            input_cache_miss_per_1m="0.15",
+            output_per_1m="0.60",
+        ),
+        "gemini-2.5-flash": ModelPricing(
+            model="gemini-2.5-flash",
+            input_cache_hit_per_1m="0.03",
+            input_cache_miss_per_1m="0.30",
+            output_per_1m="2.50",
         ),
     }
 )
@@ -79,9 +109,7 @@ def model_rates(pricing=None):
 
 
 def price_for(rates, model):
-    if model not in rates:
-        raise ValueError(f"Missing USD rate for {model}. Supply a local --pricing file.")
-    return rates[model]
+    return rates[model] if model in rates else ModelPricing.unpriced(model)
 
 
 @dataclass
@@ -94,8 +122,11 @@ class _Budget:
     draft_batches: int = 0
     polish_batches: int = 0
     prep_requests: int = 0
+    unpriced_models: set[str] = field(default_factory=set)
 
     def add(self, rate, hit, miss, output):
+        if rate.is_unpriced:
+            self.unpriced_models.add(rate.model)
         output = ceil(output * rate.reasoning_output_multiplier)
         self.hit += hit
         self.miss += miss
@@ -200,6 +231,7 @@ def estimate_book(
                 draft_batches=budget.draft_batches,
                 polish_batches=budget.polish_batches,
                 prep_requests=budget.prep_requests,
+                unpriced_models=tuple(sorted(budget.unpriced_models)),
             )
         )
     return estimates

@@ -1,5 +1,9 @@
+import json
 from contextlib import nullcontext
+from functools import partial
+from xml.etree import ElementTree as ET
 
+import httpx
 import pymupdf
 import pytest
 from typer.testing import CliRunner
@@ -9,6 +13,7 @@ from typbook.domain.models import ChapterRecord, ParagraphRecord, ParagraphRole
 from typbook.ocr.client import OCRPageResult
 from typbook.storage.db import connect
 from typbook.storage.repository import BookRepository
+from typbook.translator.client import OpenAICompatibleClient
 
 runner = CliRunner()
 
@@ -103,3 +108,56 @@ def test_ingest_database_parameter(command, spelling, input_pdf, tmp_path, monke
             book, = repo.list_books()
             chapter, = repo.chapters(book.id)
             assert len(repo.paragraphs(chapter.id)) == 1
+
+
+@pytest.mark.parametrize("command", ["translate", "ocr"])
+@pytest.mark.parametrize("timeout", ["0", "-1", "nan", "inf"])
+def test_timeout_must_be_finite_and_positive(command, timeout, db_path, input_pdf):
+    args = [str(db_path)] if command == "translate" else [str(input_pdf), str(db_path)]
+    result = runner.invoke(app, [command, *args, "--timeout", timeout, "--dry-run"])
+    assert result.exit_code == 2 and "finite positive" in result.output
+
+
+def test_unknown_local_model_estimate_dry_run_translate_and_status(repo, book, db_path, monkeypatch):
+    model = "qwen2.5:14b"
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        assert str(request.url) == "http://localhost:11434/v1/chat/completions"
+        assert "Authorization" not in request.headers
+        assert request.extensions["timeout"]["read"] == 270
+        payload = json.loads(request.content)
+        assert payload["model"] == model
+        prompt = payload["messages"][-1]["content"]
+        if '<p id=' in prompt:
+            batch = ET.fromstring("<batch>" + prompt[prompt.index('<p id='):] + "</batch>")
+            content = "\n".join(f'<p id="{node.attrib["id"]}">译文。</p>' for node in batch)
+        else:
+            content = "译文。"
+        return httpx.Response(200, json={
+            "choices": [{"message": {"content": content}}], "model": "gateway-model-alias",
+        })
+
+    monkeypatch.setattr(
+        "typbook.cli.translation.OpenAICompatibleClient",
+        partial(OpenAICompatibleClient, transport=httpx.MockTransport(handler), sleep=pytest.fail),
+    )
+    args = [
+        "translate", str(db_path), "--preset", "eco", "--fast-model", model,
+        "--base-url", "http://localhost:11434", "--timeout", "270",
+    ]
+
+    def invoke(*command):
+        result = runner.invoke(app, list(command))
+        assert result.exit_code == 0, result.output + repr(result.exception)
+        assert f"{model} (unpriced model)" in result.output and "USD cost reported as $0.00" in result.output
+        return result.output
+
+    assert "0.00000000" in invoke("estimate", str(db_path), "--fast-model", model, "--smart-model", model)
+    assert "estimated USD 0.000000000" in invoke(*args, "--dry-run")
+    assert requests == []
+    assert "Drafted 3" in invoke(*args) and len(requests) == 2
+    assert "0.000000000" in invoke("status", str(db_path))
+    assert repo.usage(book.id).cost_usd == repo.usage(book.id).total_tokens == 0
+    assert repo.status_counts(book.id)["drafted"] == 3

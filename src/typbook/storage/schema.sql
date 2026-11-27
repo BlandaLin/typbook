@@ -65,6 +65,7 @@ CREATE TABLE IF NOT EXISTS translation_runs (
     book_id TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
     stage TEXT NOT NULL CHECK (stage IN ('glossary','summary','draft','polish')),
     model TEXT NOT NULL,
+    unpriced_model TEXT,
     preset TEXT NOT NULL CHECK (preset IN ('eco','balanced','literary')),
     input_cache_hit_tokens INTEGER NOT NULL CHECK (input_cache_hit_tokens >= 0),
     input_cache_miss_tokens INTEGER NOT NULL CHECK (input_cache_miss_tokens >= 0),

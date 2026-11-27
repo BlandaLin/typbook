@@ -483,6 +483,97 @@ def _use_transport(monkeypatch, handler):
         monkeypatch.setattr(vision, client_type.__name__, partial(client_type, transport=transport))
 
 
+@pytest.fixture
+def sanitized_deepseek_response():
+    return {
+        "object": "ocr.result",
+        "pages": [{
+            "index": 0,
+            "text": (
+                "<｜ref｜>header<｜/ref｜><｜box｜>[[0,0,80,6]]<｜/box｜>Running header\n"
+                "<｜ref｜>sub_title<｜/ref｜><｜box｜>[[132,81,395,111]]<｜/box｜>\n"
+                "Prologue\n"
+                "<｜ref｜>text<｜/ref｜><｜box｜>[[132,120,395,500]]<｜/box｜>\n"
+                "The first paragraph begins here.\n"
+                "<｜ref｜>footer<｜/ref｜><｜box｜>[[1,90,60,95]]<｜/box｜>Running footer\n"
+                "<｜ref｜>page_number<｜/ref｜><｜box｜>[[1,95,10,99]]<｜/box｜>12\n"
+                "<｜ref｜>stamp<｜/ref｜><｜box｜>[[11,95,50,99]]<｜/box｜>Library stamp"
+            ),
+        }],
+    }
+
+
+def test_deepseek_tools_real_shape_ingests_clean_text_and_audit(
+    scan, tmp_path, monkeypatch, sanitized_deepseek_response,
+):
+    def handler(request):
+        assert request.url.path == "/v1/tools/ocr"
+        assert request.extensions["timeout"]["read"] == 225
+        return httpx.Response(200, json=sanitized_deepseek_response)
+
+    _use_transport(monkeypatch, handler)
+    database = tmp_path / "ocr.db"
+    output = _run_scan(
+        scan, database, "--api-style", "deepseek-tools", "--api-key", "synthetic-tools",
+        "--pages", "1", "--timeout", "225",
+    )
+    assert "OCR attempted 1 | succeeded 1" in output
+    with connect(database, read_only=True) as db:
+        repo = BookRepository(db)
+        (book,) = repo.list_books()
+        page = db.execute("SELECT * FROM ocr_pages").fetchone()
+        assert page["raw_markdown"] == sanitized_deepseek_response["pages"][0]["text"]
+        assert (page["input_tokens"], page["output_tokens"], page["cost_nanousd"]) == (0, 0, 0)
+        assert page["cleaned_markdown"].strip() == "Prologue\n\nThe first paragraph begins here."
+        paragraphs = [
+            p.source_text for chapter in repo.chapters(book.id) for p in repo.paragraphs(chapter.id)
+        ]
+        assert paragraphs == ["Prologue", "The first paragraph begins here."]
+        assert [(log.rule, log.before_text, log.page) for log in repo.cleaning_logs(book.id)] == [
+            ("running_header", "Running header", 1), ("running_footer", "Running footer", 1),
+            ("page_number", "12", 1), ("stamp", "Library stamp", 1),
+        ]
+
+
+@pytest.mark.parametrize("api_style", ["openai-vision", "deepseek-tools"])
+def test_ocr_loopback_omits_auth_and_accepts_nonstandard_usage(
+    scan, tmp_path, monkeypatch, isolate_ocr_config, api_style,
+):
+    isolate_ocr_config["TYPBOOK_OCR_API_KEY"] = "synthetic-cloud-key"
+
+    def handler(request):
+        assert "Authorization" not in request.headers
+        assert request.extensions["timeout"]["read"] == 120
+        if api_style == "openai-vision":
+            assert request.url.path == "/v1/chat/completions"
+            return httpx.Response(200, json={
+                "choices": [{"message": {"content": "Local text."}}],
+                "usage": {"input_tokens": "12", "completion_tokens": "unknown"},
+            })
+        assert request.url.path == "/v1/tools/ocr"
+        return httpx.Response(200, json={
+            "pages": [
+                {"index": 2, "text": "Local text."},
+                {"index": 1, "text": "  "},
+                {"index": 0, "text": "Earlier text."},
+            ],
+            "usage": [],
+        })
+
+    _use_transport(monkeypatch, handler)
+    database = tmp_path / "local.db"
+    _run_scan(
+        scan, database, "--api-style", api_style, "--base-url", "http://localhost:11434/v1",
+        "--pages", "1", "--no-ingest",
+    )
+    with connect(database, read_only=True) as db:
+        row = db.execute("SELECT raw_markdown, input_tokens, output_tokens FROM ocr_pages").fetchone()
+        expected = ("Local text.", 12, 0) if api_style == "openai-vision" else (
+            "Earlier text.\n\nLocal text.", 0, 0,
+        )
+        assert tuple(row) == expected
+
+
 @pytest.mark.parametrize(
     ("env", "args", "expected_style", "endpoint", "settings"),
     [
@@ -616,9 +707,15 @@ def test_ocr_cli_shows_nonfatal_failure_and_only_ingests_done_pages(scan, tmp_pa
             pytest.fail("Empty OCR pages must not be ingested")
 
         monkeypatch.setattr(cli_ocr, "ingest_ocr_to_ir", forbidden)
-    _use_transport(monkeypatch, lambda _: httpx.Response(400, json={"message": "Image rejected"}))
+    key = "synthetic-cli-secret"
+    _use_transport(monkeypatch, lambda _: httpx.Response(400, json={
+        "error": {"message": f"Image rejected for {key}"},
+    }))
 
-    output = _run_scan(scan, database, "--pages", "2", "--api-key", "synthetic-cli-secret")
+    result = runner.invoke(app, ["ocr", str(scan), str(database), "--pages", "2", "--api-key", key])
+    assert result.exit_code == 1, result.output
+    output = result.output
     assert "OCR failures" in output and "Page" in output
+    assert "succeeded 0" in output and key not in output and "[redacted]" in output
     assert any("│ 2 " in row and "HTTP 400" in row and "Image rejected" in row for row in output.splitlines())
     assert ("Imported OCR Markdown into the book IR." in output) == existing_done

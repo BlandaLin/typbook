@@ -1,5 +1,6 @@
 import re
 from contextlib import contextmanager
+from math import isfinite
 from pathlib import Path
 from typing import Annotated
 
@@ -12,6 +13,25 @@ from typbook.domain.errors import TypbookError
 errors = Console(stderr=True)
 DatabaseArgument = Annotated[Path | None, typer.Argument(help="Destination SQLite database.")]
 DatabaseOption = Annotated[Path | None, typer.Option("--db", help="Destination SQLite database.")]
+
+
+def _positive_timeout(value: float) -> float:
+    if not isfinite(value) or value <= 0:
+        raise typer.BadParameter("Timeout must be a finite positive number of seconds.")
+    return value
+
+
+TimeoutOption = Annotated[
+    float, typer.Option(help="HTTP request timeout in seconds.", callback=_positive_timeout)
+]
+
+
+def print_unpriced_models(models) -> None:
+    for model in sorted(set(models)):
+        typer.echo(
+            f"{model} (unpriced model) — USD cost reported as $0.00. "
+            "Pass --pricing <json> to set rates."
+        )
 
 
 @contextmanager

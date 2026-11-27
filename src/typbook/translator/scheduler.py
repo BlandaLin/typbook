@@ -18,7 +18,7 @@ from typbook.domain.models import (
     TranslationRunRecord,
 )
 from typbook.translator.batcher import batch_prompt, batches, parse_batch, parse_single
-from typbook.translator.client import ChatMessage, LLMClient, LLMResponse
+from typbook.translator.client import ChatMessage, FatalLLMError, LLMClient, LLMResponse
 from typbook.translator.planning import plan_work
 from typbook.translator.postclean import postclean
 from typbook.translator.prefix import ChapterPrefix, build_chapter_prefix, translation_prefix
@@ -39,6 +39,10 @@ class RunSummary:
     miss: int = 0
     cost_usd: Decimal = Decimal(0)
     budget_reached: bool = False
+    fatal_error: FatalLLMError | None = None
+    fatal_stage: RunStage | None = None
+    aborted_remaining_paragraphs: int = 0
+    aborted_remaining_prep_requests: int = 0
 
     @property
     def cache_hit_rate(self):
@@ -56,17 +60,25 @@ class _BatchResponse:
     failure: tuple[ParagraphRecord, str] | None = None
 
 
-def _batch_responses(client, model, system, group, polish, terms, anchor, stop_retries):
+def _batch_responses(client, model, system, group, polish, terms, anchor, stop_retries, aborted):
     def request(paragraphs):
         messages = [
             system,
             ChatMessage("user", batch_prompt(paragraphs, polish=polish, terms=terms, anchor=anchor)),
         ]
-        return client.chat(messages, model=model)
+        if aborted.is_set():
+            return None
+        try:
+            return client.chat(messages, model=model)
+        except FatalLLMError:
+            aborted.set()
+            raise
 
     multiple = len(group) > 1
     if multiple:
         response = request(group)
+        if response is None:
+            return
         try:
             values = parse_batch(response.content, [p.id for p in group])
         except BatchAlignmentError:
@@ -80,6 +92,8 @@ def _batch_responses(client, model, system, group, polish, terms, anchor, stop_r
             if (multiple or attempt) and stop_retries.is_set():
                 return
             response = request([paragraph])
+            if response is None:
+                return
             try:
                 value = parse_single(response.content)
             except BatchAlignmentError as exc:
@@ -117,6 +131,8 @@ class _Session:
         self.result = RunSummary()
         self.terms = []
         self.stop_retries = Event()
+        self.aborted = Event()
+        self.stage: RunStage | None = None
 
     def check_budget(self):
         if self.limit is not None and self.result.cost_usd >= self.limit:
@@ -134,6 +150,7 @@ class _Session:
             book_id=self.book_id,
             stage=stage,
             model=response.model,
+            unpriced_model=rate.model if rate.is_unpriced else None,
             preset=self.preset,
             input_cache_hit_tokens=hit,
             input_cache_miss_tokens=miss,
@@ -170,6 +187,7 @@ class _Session:
 
     def prepare(self, task, auto_approve_glossary, prefix=None):
         self.check_budget()
+        self.stage = task.stage
         model = self.slots.fast_model
         rate = price_for(self.rates, model)
         response = self.client.chat(task.messages(prefix) if prefix else task.messages(), model=model)
@@ -211,13 +229,15 @@ class _Session:
         if first is None:
             return
         stage = RunStage.POLISH if polish else RunStage.DRAFT
+        self.stage = stage
         model = self.slots.smart_model if polish else self.slots.fast_model
         rate = price_for(self.rates, model)
         system = ChatMessage("system", prefix.chapter_prefix.decode())
 
         def responses(group, anchor=None):
             return _batch_responses(
-                self.client, model, system, group, polish, self.terms, anchor, self.stop_retries
+                self.client, model, system, group, polish, self.terms, anchor,
+                self.stop_retries, self.aborted,
             )
 
         def sequential(group, anchor=None):
@@ -241,36 +261,50 @@ class _Session:
 
     def translate_parallel(self, stage, prefix, rate, groups, responses, concurrency):
         completed = SimpleQueue()
+        pending = set()
         error = None
+        fatal = None
         with ThreadPoolExecutor(max_workers=concurrency) as executor:
             def submit():
                 group = next(groups, None)
                 if group is None:
                     return False
                 future = executor.submit(_collect_batch_responses, responses(group))
+                pending.add(future)
                 future.add_done_callback(completed.put)
                 return True
 
-            in_flight = 0
             while True:
                 while (
                     error is None
+                    and not self.aborted.is_set()
                     and not self.result.budget_reached
-                    and in_flight < concurrency
+                    and len(pending) < concurrency
                     and completed.empty()
-                    and submit()
                 ):
-                    in_flight += 1
-                if not in_flight:
+                    if not submit():
+                        break
+                if not pending:
                     break
-                results, worker_error = completed.get().result()
-                in_flight -= 1
+                future = completed.get()
+                pending.remove(future)
+                if future.cancelled():
+                    continue
+                results, worker_error = future.result()
+                if self.aborted.is_set():
+                    for outstanding in pending:
+                        outstanding.cancel()
                 for result in results:
                     try:
                         self.save_batch_response(stage, prefix, rate, result)
                     except Exception as exc:  # noqa: BLE001 - defer failure until the pool drains
                         error = error or exc
-                error = error or worker_error
+                if isinstance(worker_error, FatalLLMError):
+                    fatal = fatal or worker_error
+                else:
+                    error = error or worker_error
+        if fatal is not None and (error is None or isinstance(error, Exception)):
+            raise fatal
         if error is not None:
             raise error
 
@@ -314,16 +348,13 @@ def translate_book(
         retranslate=retranslate,
         translate_references=translate_references,
     )
+    remaining_prep = 0
     try:
         session.check_budget()
-        # Validate all rates before any reset or paid call.
         prep_options = {"preset": preset, "translate_references": translate_references}
         book_task = book_prep_task(repo, book_id, work, **prep_options)
         chapter_tasks = list(chapter_prep_tasks(repo, work, **prep_options))
-        if book_task or chapter_tasks or any(target.for_stage() for target in work):
-            price_for(session.rates, slots.fast_model)
-        if preset == PresetName.LITERARY and any(target.paragraphs for target in work):
-            price_for(session.rates, slots.smart_model)
+        remaining_prep = int(book_task is not None) + len(chapter_tasks)
         if retranslate:
             repo.reset_paragraphs(
                 paragraph_ids=[p.id for target in work for p in target.paragraphs], preset=preset
@@ -338,11 +369,13 @@ def translate_book(
             )
         if book_task:
             session.prepare(book_task, auto_approve_glossary)
+            remaining_prep -= 1
         session.terms = repo.approved_terms(book_id)
         book_prefix = translation_prefix(repo.get_book(book_id), session.terms, preset)
         for task in chapter_tasks:
             prefix = book_prefix if isinstance(task, ChapterTitleTask) else None
             session.prepare(task, auto_approve_glossary, prefix)
+            remaining_prep -= 1
         summaries = {c.id: c.summary for c in repo.chapters(book_id)}
         for target in work:
             if not target.paragraphs:
@@ -372,4 +405,11 @@ def translate_book(
                 )
     except _BudgetReached:
         pass
+    except FatalLLMError as exc:
+        result = session.result
+        result.fatal_error = exc
+        result.fatal_stage = session.stage
+        finished = result.polished if preset == PresetName.LITERARY else result.drafted
+        result.aborted_remaining_paragraphs = sum(len(target.paragraphs) for target in work) - finished
+        result.aborted_remaining_prep_requests = remaining_prep
     return session.result

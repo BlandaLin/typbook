@@ -11,6 +11,7 @@ from rich.text import Text
 from typbook.cli.common import (
     DatabaseArgument,
     DatabaseOption,
+    TimeoutOption,
     cli_errors,
     destination_database,
     errors,
@@ -95,6 +96,7 @@ def ocr(
     dpi: Annotated[int, typer.Option(min=1)] = 150,
     color: Annotated[bool, typer.Option("--color", help="Rasterize in color.")] = False,
     concurrency: Annotated[int, typer.Option(min=1, help="Maximum in-flight OCR requests.")] = 3,
+    timeout: TimeoutOption = 120.0,
     max_cost_usd: Annotated[
         str | None, typer.Option(help="Stop dispatching at the run budget (USD).")
     ] = None,
@@ -128,7 +130,8 @@ def ocr(
 
         def client_factory():
             return config.connect(
-                api_key=api_key, prompt_style=prompt_style, prompt=prompt, concurrency=concurrency,
+                api_key=api_key, prompt_style=prompt_style, prompt=prompt,
+                concurrency=concurrency, timeout=timeout,
             )
 
         with Progress(transient=True, disable=dry_run or budget == 0) as progress:
@@ -167,7 +170,7 @@ def ocr(
         _print_failures(report)
         if report.book is not None and (export_md is not None or not no_ingest):
             _publish_ocr_pages(db, report.book.id, export_md, no_ingest)
-        if report.fatal_error is not None:
+        if report.fatal_error is not None or (report.processed_pages > 0 and report.succeeded_pages == 0):
             raise typer.Exit(1)
 
 

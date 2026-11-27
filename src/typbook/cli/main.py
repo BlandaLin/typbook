@@ -17,6 +17,7 @@ from typbook.cli.common import (
     destination_database,
     errors,
     page_range,
+    print_unpriced_models,
 )
 from typbook.cli.ocr import ocr
 from typbook.cli.translation import (
@@ -83,6 +84,7 @@ def status(db_path: Path) -> None:
                 table.add_row("OCR failed pages", str(ocr_progress.failed))
                 table.add_row("OCR cost (USD)", f"{ocr_progress.cost_usd:.9f}")
             console.print(table)
+            print_unpriced_models(repo.unpriced_models(book.id))
 
 
 @app.command()
@@ -113,6 +115,7 @@ def estimate(
         if not books:
             console.print("No books in the database.")
             return
+        unpriced_models = set()
         for book in books:
             table = Table(
                 "Preset",
@@ -132,6 +135,7 @@ def estimate(
                 retranslate=True,
                 translate_references=translate_references,
             ):
+                unpriced_models.update(item.unpriced_models)
                 table.add_row(
                     item.preset.value.title(),
                     str(item.input_cache_hit_tokens),
@@ -141,6 +145,7 @@ def estimate(
                     f"{item.cost_usd:.8f}",
                 )
             console.print(table)
+        print_unpriced_models(unpriced_models)
         console.print("Eco uses a fast draft. Balanced adds preparation. Literary also polishes.")
         omitted = "skipped paragraphs" if translate_references else "skipped paragraphs and references"
         console.print(f"Full book except {omitted}. Cache starts cold per model.")

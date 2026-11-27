@@ -81,6 +81,20 @@ def test_grounding_preserves_untagged_structures_after_furniture():
     assert [log.before_text for log in parsed.clean_logs] == ["Running title"] * 3
 
 
+@pytest.mark.parametrize("pipe", ["|", "｜"])
+@pytest.mark.parametrize("location", ["det", "box"])
+def test_grounding_removes_location_tags_and_coordinates(pipe, location):
+    parsed = parse_markdown(
+        f"<{pipe}ref{pipe}>sub_title<{pipe}/ref{pipe}>"
+        f"<{pipe}{location}{pipe}>\n[[132,81,395,111]]\n<{pipe}/{location}{pipe}>\n"
+        "Prologue\n\n"
+        "The first sentence.\n"
+        f"<{pipe}ref{pipe}>stamp<{pipe}/ref{pipe}>Library stamp\n"
+    )
+    assert [p.source_text for p in parsed.paragraphs] == ["Prologue", "The first sentence."]
+    assert [(log.rule, log.before_text) for log in parsed.clean_logs] == [("stamp", "Library stamp")]
+
+
 def test_heading_footnote_blockquote_captions_and_other_markdown_boundaries():
     parsed = parse_markdown(
         "An untitled preface.\n\n"

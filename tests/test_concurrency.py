@@ -3,6 +3,7 @@
 from collections import Counter
 from contextlib import nullcontext
 from decimal import Decimal
+from functools import partial
 from hashlib import sha256
 from threading import Barrier, Event, Lock, get_ident
 from time import monotonic_ns, perf_counter
@@ -22,7 +23,8 @@ from typbook.ocr.rasterizer import PDFRasterizer
 from typbook.ocr.runner import run_ocr
 from typbook.storage.db import connect
 from typbook.storage.repository import BookRepository
-from typbook.translator.client import LLMResponse
+from typbook.translator import scheduler
+from typbook.translator.client import FatalLLMError, LLMResponse, OpenAICompatibleClient
 from typbook.translator.prompts import SINGLE_POLISH_INSTRUCTIONS
 from typbook.translator.scheduler import translate_book
 
@@ -202,6 +204,75 @@ def test_translation_partial_fallback_error_drains_other_batches(repo):
         "p1", "p2", "p3", "p5", "p6", "p7", "p8",
     ]
     assert repo.db.execute("SELECT count(*) FROM translation_runs").fetchone()[0] == 5
+
+
+@pytest.mark.parametrize("status", [401, 403, 404])
+@pytest.mark.parametrize("concurrency", [1, 3])
+@pytest.mark.parametrize("preset", ["eco", "balanced"])
+def test_translation_first_fatal_response_aborts_cli(
+    repo, book, db_path, monkeypatch, status, concurrency, preset,
+):
+    key = "synthetic-translation-secret"
+    requests = []
+    repo.update_chapter_summary("c1", "")
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(status, json={"error": {"message": f"Gateway refused {key}"}})
+
+    monkeypatch.setattr(
+        "typbook.cli.translation.OpenAICompatibleClient",
+        partial(OpenAICompatibleClient, transport=httpx.MockTransport(handler), sleep=pytest.fail),
+    )
+    result = CliRunner().invoke(app, [
+        "translate", str(db_path), "--base-url", "https://mock.invalid/v1", "--api-key", key,
+        "--preset", preset, "--concurrency", str(concurrency),
+    ])
+    assert len(requests) == 1 and result.exit_code == 1
+    stage = "draft" if preset == "eco" else "summary"
+    assert "Translation aborted" in result.output and f"HTTP {status} during {stage}" in result.output
+    assert "https://mock.invalid/v1/chat/completions" in result.output
+    assert "Gateway refused [redacted]" in result.output and key not in result.output
+    assert "Unfinished paragraphs: 3" in result.output
+    assert f"Unfinished preparation requests: {int(preset == 'balanced')}" in result.output
+    assert "Check the API key" in result.output
+    assert repo.status_counts(book.id)["pending"] == 3
+
+
+def test_translation_parallel_fatal_drains_in_flight_without_dispatching_more(repo, monkeypatch):
+    _add_translation_book(repo, 8)
+    window = Barrier(3, timeout=5)
+    fatal_seen = Event()
+    starts = []
+    collect = scheduler._collect_batch_responses
+
+    def observe_fatal(responses):
+        result, error = collect(responses)
+        if isinstance(error, FatalLLMError):
+            fatal_seen.set()
+        return result, error
+
+    monkeypatch.setattr(scheduler, "_collect_batch_responses", observe_fatal)
+
+    class ParallelLLM:
+        def chat(self, messages, *, model):
+            index = int(messages[-1].content.split("\n原文\n", 1)[1])
+            starts.append(index)
+            if index > 1:
+                assert 2 <= index <= 4
+                window.wait()
+                if index == 2:
+                    raise FatalLLMError(404, "https://mock.invalid/v1/chat/completions", "Model missing")
+                assert fatal_seen.wait(5)
+            return LLMResponse("译文。", model, 0, 0, 0, 1)
+
+    result = translate_book(repo, "b", ParallelLLM(), preset="eco", concurrency=3, max_batch_items=1)
+    assert starts[0] == 1 and sorted(starts) == [1, 2, 3, 4]
+    assert result.fatal_error.status_code == 404 and result.fatal_stage == "draft"
+    assert (result.requests, result.drafted, result.aborted_remaining_paragraphs) == (3, 3, 5)
+    assert result.aborted_remaining_prep_requests == 0
+    assert [p.id for p in repo.paragraphs("c") if p.status == "drafted"] == ["p1", "p3", "p4"]
+    assert repo.usage("b").output_tokens == 3
 
 
 @pytest.fixture

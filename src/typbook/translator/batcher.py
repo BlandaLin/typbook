@@ -18,6 +18,7 @@ _FENCE = re.compile(
     r"(?P<fence>`{3,}|~{3,})[^\r\n]*\r?\n(?P<body>.*?)^[ \t]*(?P=fence)[ \t]*$",
     re.DOTALL | re.MULTILINE,
 )
+_THINK = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 
 
 def batches(
@@ -85,7 +86,10 @@ def batch_prompt(batch, *, polish=False, terms=(), anchor=None):
 
 
 def unfence(content):
-    content = content.strip()
+    """Remove model reasoning before unwrapping the response's Markdown fence."""
+    content = _THINK.sub("", content).strip()
+    if content.lower().startswith("<think>"):
+        return ""
     match = _FENCE.match(content)
     return match["body"].strip() if match and match.end() == len(content) else content
 

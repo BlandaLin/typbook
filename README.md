@@ -46,7 +46,7 @@ uv run typbook --help
 
 ## 从原生 PDF 到译稿
 
-以下示例把本地的 `source.pdf` 解析到 `work/book.db`。先查看章节编号与三个预设的离线预算。内置费率对应历史 V3/R1 模型。
+以下示例把本地的 `source.pdf` 解析到 `work/book.db`。先查看章节编号与三个预设的离线预算。内置费率是部分 DeepSeek、OpenAI 和 Gemini 模型的参考价。
 
 ```powershell
 uv run typbook parse .\source.pdf --db .\work\book.db
@@ -72,6 +72,31 @@ uv run typbook render .\work\book.db --format epub --output .\out\book.epub
 ```
 
 `translate --chapters 1,3-5` 只处理指定章节。译稿中断后可用相同参数续跑。想先审阅样章，可在 `render` 后加 `--allow-partial`，缺译段落保留原文，摘要列出回退数。通过 `skip-chapter` 跳过的段落会从导出稿省略。数据库含多本书时用 `render --book <ID>` 选书。
+
+### 本地模型与第三方网关
+
+启动本地的 OpenAI 兼容服务，将 `--fast-model` 换成服务实际暴露的模型 ID。翻译和 OCR 的回环地址默认免 Key。若本地服务开启了鉴权，可通过 `--api-key` 指定本地 Key。Ollama 的裸地址会自动补全为 `/v1/chat/completions`。
+
+```powershell
+# Ollama
+uv run typbook translate .\work\book.db --base-url http://localhost:11434 --fast-model qwen2.5:14b --timeout 300
+# LM Studio
+uv run typbook translate .\work\book.db --base-url http://localhost:1234/v1 --fast-model qwen2.5-14b-instruct
+# vLLM
+uv run typbook translate .\work\book.db --base-url http://127.0.0.1:8000/v1 --fast-model Qwen/Qwen2.5-14B-Instruct
+```
+
+云端网关需要对应服务商的 Key 和模型 ID。使用 Literary 预设时，再通过 `--smart-model` 指定润色模型。也可以用 `TYPBOOK_BASE_URL`、`TYPBOOK_FAST_MODEL` 和 `TYPBOOK_SMART_MODEL` 保存会话配置。
+
+```powershell
+$env:TYPBOOK_API_KEY = Read-Host 'Gemini API key' -MaskInput
+uv run typbook translate .\work\book.db --base-url https://generativelanguage.googleapis.com/v1beta/openai/ --fast-model gemini-2.5-flash
+
+$env:TYPBOOK_API_KEY = Read-Host 'OpenRouter API key' -MaskInput
+uv run typbook translate .\work\book.db --base-url https://openrouter.ai/api/v1 --fast-model openai/gpt-4o-mini
+```
+
+未配置费率的模型可直接使用，`estimate`、`translate` 和 `status` 会提示相应用量按 USD 0.00 记账。云端实际费用以服务商账单为准。用 `--pricing .\work\rates.json` 覆盖费率后，估算和后续请求按指定费率记账。翻译与 OCR 的请求超时均默认 120 秒，可通过 `--timeout` 调整。
 
 ## 从扫描 PDF 到译稿
 

@@ -225,11 +225,22 @@ class BookRepository(OCRRepositoryMixin, TranslationRepositoryMixin):
             self.db.execute(
                 """INSERT INTO translation_runs
                    (id,book_id,stage,model,preset,input_cache_hit_tokens,input_cache_miss_tokens,
-                    output_tokens,reasoning_tokens,cost_nanousd,book_prefix_sha256,chapter_prefix_sha256)
+                    output_tokens,reasoning_tokens,cost_nanousd,book_prefix_sha256,
+                    chapter_prefix_sha256,unpriced_model)
                    VALUES (:id,:book_id,:stage,:model,:preset,:input_cache_hit_tokens,:input_cache_miss_tokens,
-                           :output_tokens,:reasoning_tokens,:cost_nanousd,:book_prefix_sha256,:chapter_prefix_sha256)""",
+                           :output_tokens,:reasoning_tokens,:cost_nanousd,:book_prefix_sha256,
+                           :chapter_prefix_sha256,:unpriced_model)""",
                 values,
             )
+
+    def unpriced_models(self, book_id: str) -> list[str]:
+        return [
+            model for (model,) in self.db.execute(
+                """SELECT DISTINCT unpriced_model FROM translation_runs
+                   WHERE book_id=? AND unpriced_model IS NOT NULL ORDER BY unpriced_model""",
+                (book_id,),
+            )
+        ]
 
     def usage(self, book_id: str) -> BookUsage:
         hit, miss, output, cost = self.db.execute(

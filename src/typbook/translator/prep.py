@@ -69,13 +69,13 @@ class PrepTask:
         return [ChatMessage("system", prompt), ChatMessage("user", evidence)]
 
     def save(self, repo, book_id, content, auto_approve=False):
+        value = unfence(content)
         if self.stage == RunStage.SUMMARY:
-            value = unfence(content).strip()
             if not value:
                 raise ValueError("Empty chapter summary")
             repo.update_chapter_summary(self.target_id, value[:200])
             return
-        data = json.loads(unfence(content))
+        data = json.loads(value)
         if not isinstance(data, dict) or not isinstance(data.get("terms"), list):
             raise TypbookError("Book brief must contain a profile and a terms array")
         profile = BookProfile.model_validate(data.get("profile"))
@@ -141,7 +141,7 @@ class ChapterTitleTask:
         ]
 
     def save(self, repo, book_id, content, auto_approve=False):
-        title = unfence(content).strip()
+        title = unfence(content)
         if not title:
             raise ValueError("Empty translated chapter title")
         repo.save_chapter_title(self.chapter_id, title, previous_title=self.previous_title)

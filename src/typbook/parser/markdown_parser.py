@@ -17,9 +17,14 @@ from typbook.parser.text import DIVIDER, cjk, join_text
 ANCHOR = re.compile(r"^[ \t]*<!--[ \t]*typbook:page[ \t]+([1-9][0-9]*)[ \t]*-->[ \t]*$")
 FENCE = re.compile(r"^[ \t]*(`{3,})([^`]*)$")
 TOKEN = re.compile(
-    r"<\|ref\|>(?P<label>[^<]*)<\|/ref\|>|<\|det\|>[^<]*<\|/det\|>|(?P<end>\n|\Z)"
+    r"<[|｜]ref[|｜]>(?P<label>[^<]*)<[|｜]/ref[|｜]>"
+    r"|<[|｜](?P<location>det|box)[|｜]>[^<]*<[|｜]/(?P=location)[|｜]>"
+    r"|(?P<end>\n|\Z)"
 )
-FURNITURE = {"header": "running_header", "footer": "running_footer", "page_number": "page_number"}
+FURNITURE = {
+    "header": "running_header", "footer": "running_footer", "page_number": "page_number",
+    "stamp": "stamp",
+}
 HEADING = re.compile(r"^[ \t]*(#{1,6})(?:[ \t]+|$)(.*)$")
 QUOTE = re.compile(r"^[ \t]*>[ \t]?")
 FOOTNOTE = re.compile(r"^\s*(?:\\\*+|†|‡|\[\^[^\]]+\]:)\s+")

@@ -1,7 +1,9 @@
 import csv
 import json
 from contextlib import nullcontext
+from dataclasses import replace
 from hashlib import sha256
+from urllib.parse import quote
 from xml.etree import ElementTree as ET
 
 import httpx
@@ -14,16 +16,22 @@ from typbook.domain.models import (
     BookProfile,
     ChapterRecord,
     GlossaryTerm,
+    ModelPricing,
     ModelSlotConfig,
     ParagraphRecord,
 )
 from typbook.storage.db import connect
 from typbook.storage.repository import BookRepository
-from typbook.translator.batcher import batches, encode_batch, parse_batch
-from typbook.translator.client import ChatMessage, LLMResponse, OpenAICompatibleClient
+from typbook.translator.batcher import batches, encode_batch, parse_batch, parse_single
+from typbook.translator.client import (
+    ChatMessage,
+    FatalLLMError,
+    LLMResponse,
+    OpenAICompatibleClient,
+)
 from typbook.translator.prefix import build_book_prefix, translation_prefix
 from typbook.translator.prep import book_samples
-from typbook.translator.pricing import estimate_book
+from typbook.translator.pricing import charge, estimate_book, model_rates, price_for
 from typbook.translator.prompts import (
     CHAPTER_SUMMARY_PROMPT,
     CHAPTER_TITLE_PROMPT,
@@ -137,6 +145,48 @@ def test_prep_fences_scope_and_reuse(repo, book, auto):
     assert [len(c.summary) for c in repo.chapters(book.id)] == [200, 0]
     assert translate_book(repo, book.id, fake, **kwargs).requests == 0
     assert translate_book(repo, book.id, fake, **kwargs, retranslate=True).requests == 1
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_think_prefix_is_removed_from_prep_batch_and_single_translation(repo, book, fallback):
+    repo.update_book_profile(book.id, BookProfile())
+
+    class ThinkingModel(Fake):
+        def chat(self, messages, *, model):
+            reply = super().chat(messages, model=model)
+            if fallback and '<p id=' in messages[-1].content:
+                reply = replace(reply, content="Unaligned response")
+            return replace(reply, content="<think>let me think...\n</think>\n" + reply.content)
+
+    result = translate_book(repo, book.id, ThinkingModel(), preset="balanced")
+    assert (result.requests, result.drafted, result.failed) == (3 + 2 * fallback, 3, 0)
+    assert repo.get_book(book.id).approved_title == "书名"
+    assert [term.term_tgt for term in repo.list_glossary_terms(book.id)] == ["河流"]
+    assert [p.text_draft for c in ("c1", "c2") for p in repo.paragraphs(c)] == ["初 译..."] * 3
+
+
+def test_unclosed_think_prefix_is_discarded_and_inline_literal_is_preserved():
+    with pytest.raises(BatchAlignmentError, match="Empty single"):
+        parse_single(" \n<think>Unclosed reasoning")
+    assert parse_single("正文保留字面标签 <think>") == "正文保留字面标签 <think>"
+
+
+def test_unknown_model_uses_zero_rates_with_explicit_unpriced_flag(repo, book):
+    model = "qwen2.5:14b"
+    rate = price_for(model_rates(), model)
+    assert rate == ModelPricing.unpriced(model)
+    assert rate.is_unpriced and charge(rate, 100, 100, 100) == 0
+    slots = ModelSlotConfig(fast_model=model, smart_model=model)
+    (estimate,) = estimate_book(repo, book.id, preset="literary", slots=slots)
+    assert estimate.requests and estimate.cost_usd == 0 and estimate.unpriced_models == (model,)
+
+    override = ModelPricing(
+        model=model, input_cache_hit_per_1m=1, input_cache_miss_per_1m=2, output_per_1m=3,
+    )
+    (estimated_priced,) = estimate_book(
+        repo, book.id, preset="eco", slots=slots, pricing={model: override},
+    )
+    assert estimated_priced.cost_usd > 0 and not estimated_priced.unpriced_models
 
 
 def test_sample_bounds_skips_and_representatives(repo, book):
@@ -396,12 +446,64 @@ def test_http_usage_and_reasoner(extra, expected):
     assert (response.cache_hit_tokens, response.cache_miss_tokens) == expected
 
 
+@pytest.mark.parametrize(("base_url", "endpoint", "local"), [
+    ("http://localhost:11434", "http://localhost:11434/v1/chat/completions", True),
+    ("http://127.0.0.1:8000/", "http://127.0.0.1:8000/v1/chat/completions", True),
+    ("http://[::1]:1234/v1", "http://[::1]:1234/v1/chat/completions", True),
+    ("http://0.0.0.0:8000", "http://0.0.0.0:8000/v1/chat/completions", True),
+    ("https://api.openai.com/v1///", "https://api.openai.com/v1/chat/completions", False),
+    (
+        "https://generativelanguage.googleapis.com/v1beta/openai/",
+        "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", False,
+    ),
+    ("https://api.deepseek.com", "https://api.deepseek.com/chat/completions", False),
+    ("https://mock.invalid/custom/chat/completions", "https://mock.invalid/custom/chat/completions", False),
+])
+def test_http_endpoint_normalization_and_optional_auth(base_url, endpoint, local):
+    def handler(request):
+        assert str(request.url) == endpoint
+        assert request.headers.get("Authorization") == (None if local else "Bearer synthetic-key")
+        assert request.extensions["timeout"]["read"] == 120
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+    with OpenAICompatibleClient(
+        base_url=base_url, api_key="" if local else "synthetic-key",
+        transport=httpx.MockTransport(handler),
+    ) as client:
+        reply = client.chat([], model="qwen2.5:14b")
+    assert reply == LLMResponse("ok", "qwen2.5:14b", 0, 0, 0, 0)
+
+
+@pytest.mark.parametrize("base_url", [
+    "https://synthetic-url-secret@mock.invalid/v1",
+    "https://mock.invalid/v1?secret=synthetic-url-secret",
+    "https://mock.invalid/v1#synthetic-url-secret",
+])
+def test_http_rejects_unsafe_endpoint_without_exposing_url(base_url):
+    with pytest.raises(TypbookError, match="^Invalid chat base URL$"):
+        OpenAICompatibleClient(base_url=base_url, api_key="synthetic-key")
+
+
+@pytest.mark.parametrize(("usage", "expected"), [
+    ([], (0, 0, 0, 0, 0)),
+    ({"completion_tokens": 7}, (0, 0, 0, 7, 0)),
+    ({"prompt_tokens": 30, "prompt_cache_miss_tokens": 10}, (30, 20, 10, 0, 0)),
+    ({"prompt_cache_hit_tokens": 12, "completion_tokens_details": "bad"}, (0, 12, 0, 0, 0)),
+])
+def test_http_partial_usage_is_accepted(usage, expected):
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, json={
+        "choices": [{"message": {"content": "ok"}}], "usage": usage,
+    }))
+    with OpenAICompatibleClient(base_url="http://localhost", transport=transport) as client:
+        result = client.chat([], model="model")
+    assert result == LLMResponse("ok", "model", *expected)
+
+
 @pytest.mark.parametrize(
     ("statuses", "count", "ok"),
     [
         ([429, 503, 200], 3, True),
         ([500, 500, 500], 3, False),
-        ([401], 1, False),
         (["timeout", 200], 2, True),
         (["connect"], 1, False),
     ],
@@ -436,6 +538,39 @@ def test_http_retry_boundaries(statuses, count, ok):
     assert len(attempts) == count and sleeps == [0.5, 1.0][: count - 1]
 
 
+@pytest.mark.parametrize("status", [401, 403, 404, 429, 503])
+def test_http_errors_are_bounded_and_redacted(status, caplog):
+    key = "synthetic+secret/key"
+    detail = f"Gateway rejected {key} ({quote(key, safe='')})\n" + "x" * 400
+    calls, sleeps = [], []
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(status, json={"error": {"message": detail}})
+
+    fatal = status in (401, 403, 404)
+    with (
+        OpenAICompatibleClient(
+            base_url="https://mock.invalid/v1", api_key=key,
+            transport=httpx.MockTransport(handler), sleep=sleeps.append,
+        ) as client,
+        pytest.raises(FatalLLMError if fatal else TypbookError) as raised,
+    ):
+        client.chat([], model="model")
+    error = raised.value
+    assert f"HTTP {status}" in str(error)
+    assert "Gateway rejected [redacted] ([redacted])" in str(error)
+    assert str(error).endswith("…") and len(str(error)) < 345
+    assert key not in str(error) + caplog.text and quote(key, safe="") not in str(error) + caplog.text
+    if fatal:
+        assert len(calls) == 1 and not sleeps
+        assert error.status_code == status and error.endpoint == "https://mock.invalid/v1/chat/completions"
+        assert len(error.detail) == 301
+    else:
+        assert len(calls) == 3 and sleeps == [0.5, 1.0]
+        assert "Gateway rejected [redacted]" in caplog.text
+
+
 def test_automatic_phase_two_migration_on_open(db_path, repo, book):
     # Construct an old database in tmp_path, including a completed translation.
     with repo.db:
@@ -449,6 +584,25 @@ def test_automatic_phase_two_migration_on_open(db_path, repo, book):
             assert old.text_draft == old.text_final == old.translation == "旧稿"
             assert polished.text_polished == polished.text_final == polished.translation == "定稿"
             assert not polished.text_draft and not old.error_message
+
+
+def test_unpriced_metadata_migration_preserves_existing_billing(db_path, repo, book):
+    first_run = translate_book(repo, book.id, Fake(), preset="eco")
+    assert first_run.cost_usd > 0
+    with repo.db:
+        repo.db.execute("ALTER TABLE translation_runs DROP COLUMN unpriced_model")
+
+    with connect(db_path) as db:
+        migrated = BookRepository(db)
+        assert migrated.usage(book.id).cost_usd == first_run.cost_usd
+        assert migrated.unpriced_models(book.id) == []
+        slots = ModelSlotConfig(fast_model="qwen2.5:14b")
+        result = translate_book(
+            migrated, book.id, Fake(), preset="eco", slots=slots, retranslate=True,
+        )
+        assert result.drafted == 3 and result.cost_usd == 0
+        assert migrated.usage(book.id).cost_usd == first_run.cost_usd
+        assert migrated.unpriced_models(book.id) == ["qwen2.5:14b"]
 
 
 def test_v020_chapter_title_migration_and_scoped_backfill(db_path, repo, book):

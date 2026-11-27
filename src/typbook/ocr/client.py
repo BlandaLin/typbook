@@ -1,17 +1,16 @@
 """HTTP clients and configuration for page OCR."""
 
-import json
 import time
 from base64 import b64encode
 from dataclasses import dataclass
 from enum import StrEnum
 from os import environ, getenv
 from typing import Protocol
-from urllib.parse import quote
 
 import httpx
 
 from typbook.domain.errors import TypbookError
+from typbook.http_api import Redactor, is_loopback, token_count
 
 DEFAULT_MODEL = "deepseek-ai/DeepSeek-OCR"
 DEFAULT_BASE_URL = "https://api.siliconflow.cn/v1"
@@ -84,15 +83,16 @@ class OCRConfig:
 
     def connect(
         self, *, api_key: str | None = None, prompt_style: PromptStyle = PromptStyle.DEEPSEEK_OCR,
-        prompt: str | None = None, concurrency: int = 3,
+        prompt: str | None = None, concurrency: int = 3, timeout: float = 120.0,
     ):
         if self.api_style == OCRApiStyle.DEEPSEEK_TOOLS:
             return DeepSeekToolsOCRClient(
-                base_url=self.base_url, api_key=api_key, purpose=self.purpose, concurrency=concurrency,
+                base_url=self.base_url, api_key=api_key, purpose=self.purpose,
+                concurrency=concurrency, timeout=timeout,
             )
         return OpenAIVisionOCRClient(
             base_url=self.base_url, api_key=api_key, model=self.model,
-            prompt_style=prompt_style, prompt=prompt, concurrency=concurrency,
+            prompt_style=prompt_style, prompt=prompt, concurrency=concurrency, timeout=timeout,
         )
 
 
@@ -129,14 +129,13 @@ def _ocr_endpoint(base_url: str, style: OCRApiStyle) -> httpx.URL:
         or url.userinfo or "?" in base_url or "#" in base_url
     ):
         raise TypbookError("Invalid OCR base URL")
-    path = url.path.rstrip("/")
-    if style == OCRApiStyle.DEEPSEEK_TOOLS:
-        if _TOOLS_PATH in path:
-            return url
-        suffix = _TOOLS_PATH
-    else:
-        suffix = "/chat/completions"
-    return url.copy_with(raw_path=url.raw_path.rstrip(b"/") + suffix.encode("ascii"))
+    suffix = _TOOLS_PATH if style == OCRApiStyle.DEEPSEEK_TOOLS else "/chat/completions"
+    path = url.raw_path.rstrip(b"/")
+    if path.endswith(suffix.encode("ascii")):
+        return url
+    if not path and is_loopback(url.host):
+        path = b"/v1"
+    return url.copy_with(raw_path=path + suffix.encode("ascii"))
 
 
 class _HTTPOCRClient:
@@ -146,18 +145,18 @@ class _HTTPOCRClient:
     ):
         if concurrency < 1:
             raise ValueError("OCR concurrency must be at least 1")
-        if not api_key or not api_key.strip():
+        local = is_loopback(endpoint.host)
+        key = api_key if api_key and api_key.strip() else None
+        if not key and not local:
             raise TypbookError("Specify --api-key or configure TYPBOOK_OCR_API_KEY")
-        if not api_key.isascii() or any(c.isspace() or not c.isprintable() for c in api_key):
+        if key and (not key.isascii() or any(c.isspace() or not c.isprintable() for c in key)):
             raise TypbookError("OCR API key must be an ASCII token without spaces")
         self.endpoint = endpoint
-        self._secret_forms = sorted(
-            {api_key, json.dumps(api_key)[1:-1], quote(api_key, safe="")}, key=len, reverse=True,
-        )
+        self.redactor = Redactor(key)
         self.sleep = sleep
         self.http = httpx.Client(
-            transport=transport,
-            headers={"Authorization": f"Bearer {api_key}"},
+            transport=transport, trust_env=not local,
+            headers={"Authorization": f"Bearer {key}"} if key else {},
             timeout=timeout,
             limits=httpx.Limits(max_connections=concurrency, max_keepalive_connections=concurrency),
         )
@@ -167,31 +166,6 @@ class _HTTPOCRClient:
 
     def __exit__(self, *exc):
         self.http.close()
-
-    def _safe_text(self, value: str) -> str:
-        for secret in self._secret_forms:
-            value = value.replace(secret, "[redacted]")
-        return " ".join("".join(c if c.isprintable() else " " for c in value).split())
-
-    def _detail(self, response: httpx.Response) -> str:
-        detail = response.text
-        try:
-            data = response.json()
-        except (ValueError, RecursionError):
-            pass
-        else:
-            if isinstance(data, dict):
-                error = data.get("error")
-                for item in (error, data):
-                    if isinstance(item, dict):
-                        message = item.get("message") or item.get("detail") or item.get("msg")
-                    else:
-                        message = item
-                    if isinstance(message, str) and message.strip():
-                        detail = message
-                        break
-        summary = self._safe_text(detail)
-        return (summary[:300] + ("…" if len(summary) > 300 else "")) or "No response body"
 
     def _post(self, **kwargs) -> httpx.Response:
         for attempt in range(3):
@@ -207,11 +181,13 @@ class _HTTPOCRClient:
                     return response
                 if response.status_code in _FATAL_STATUSES:
                     raise FatalOCRError(
-                        response.status_code, self._safe_text(str(self.endpoint)), self._detail(response),
+                        response.status_code, self.redactor.text(str(self.endpoint)),
+                        self.redactor.response_detail(response),
                     )
                 if attempt == 2 or not (response.status_code == 429 or response.is_server_error):
                     raise TypbookError(
-                        f"OCR request failed (HTTP {response.status_code}): {self._detail(response)}"
+                        f"OCR request failed (HTTP {response.status_code}): "
+                        f"{self.redactor.response_detail(response)}"
                     )
             self.sleep(0.5 * 2**attempt)
         raise AssertionError("unreachable")
@@ -221,18 +197,18 @@ class OpenAIVisionOCRClient(_HTTPOCRClient):
     def __init__(
         self, *, base_url: str | None = None, api_key: str | None = None, model: str | None = None,
         prompt_style: PromptStyle | str = PromptStyle.DEEPSEEK_OCR, prompt: str | None = None,
-        timeout: float = 90.0, concurrency: int = 3, transport: httpx.BaseTransport | None = None,
+        timeout: float = 120.0, concurrency: int = 3, transport: httpx.BaseTransport | None = None,
         sleep=time.sleep,
     ):
         self.model = model or getenv("TYPBOOK_OCR_MODEL") or DEFAULT_MODEL
         url = base_url or getenv("TYPBOOK_OCR_BASE_URL") or DEFAULT_BASE_URL
-        key = (
-            api_key or getenv("TYPBOOK_OCR_API_KEY") or getenv("SILICONFLOW_API_KEY")
-            or getenv("OPENAI_API_KEY")
-        )
+        endpoint = _ocr_endpoint(url, OCRApiStyle.OPENAI_VISION)
+        key = api_key
+        if not key and not is_loopback(endpoint.host):
+            key = getenv("TYPBOOK_OCR_API_KEY") or getenv("SILICONFLOW_API_KEY") or getenv("OPENAI_API_KEY")
         self.prompt = PROMPTS[PromptStyle(prompt_style)] if prompt is None else prompt
         super().__init__(
-            endpoint=_ocr_endpoint(url, OCRApiStyle.OPENAI_VISION), api_key=key, timeout=timeout,
+            endpoint=endpoint, api_key=key, timeout=timeout,
             concurrency=concurrency, transport=transport, sleep=sleep,
         )
 
@@ -254,17 +230,15 @@ class OpenAIVisionOCRClient(_HTTPOCRClient):
             data = response.json()
             markdown = data["choices"][0]["message"]["content"]
             model = data.get("model") or self.model
-            usage = data["usage"]
-            inputs, outputs = usage["prompt_tokens"], usage["completion_tokens"]
+            usage = data.get("usage")
             if not isinstance(markdown, str) or not isinstance(model, str):
                 raise TypeError
-            if any(type(count) is not int for count in (inputs, outputs)):
-                raise TypeError
-            if min(inputs, outputs) < 0:
-                raise ValueError
-            return OCRPageResult(markdown, model, inputs, outputs)
-        except (IndexError, KeyError, TypeError, ValueError, AttributeError):
-            raise TypbookError("Invalid OCR response or missing token usage") from None
+            return OCRPageResult(
+                markdown, model, token_count(usage, "prompt_tokens", "input_tokens") or 0,
+                token_count(usage, "completion_tokens", "output_tokens") or 0,
+            )
+        except (IndexError, KeyError, TypeError, ValueError, AttributeError, RecursionError):
+            raise TypbookError("Invalid OCR response") from None
 
 
 def _ocr_text(value: object) -> str:
@@ -273,6 +247,12 @@ def _ocr_text(value: object) -> str:
     if isinstance(value, list):
         return "\n\n".join(filter(None, map(_ocr_text, value)))
     if isinstance(value, dict):
+        pages = value.get("pages")
+        if isinstance(pages, list):
+            if all(isinstance(page, dict) and type(page.get("index")) is int for page in pages):
+                pages = sorted(pages, key=lambda page: page["index"])
+            if text := _ocr_text(pages):
+                return text
         for key in ("markdown", "text", "content", "data", "result", "blocks"):
             text = _ocr_text(value.get(key))
             if text:
@@ -285,25 +265,20 @@ def _ocr_text(value: object) -> str:
     return ""
 
 
-def _usage_count(usage: dict, *names: str) -> int:
-    for name in names:
-        count = usage.get(name)
-        if type(count) is int and count >= 0:
-            return count
-    return 0
-
-
 class DeepSeekToolsOCRClient(_HTTPOCRClient, OCRClient):
     def __init__(
         self, *, base_url: str | None = None, api_key: str | None = None, purpose: str = DEFAULT_PURPOSE,
-        timeout: float = 90.0, concurrency: int = 3, transport: httpx.BaseTransport | None = None,
+        timeout: float = 120.0, concurrency: int = 3, transport: httpx.BaseTransport | None = None,
         sleep=time.sleep,
     ):
         url = base_url or getenv("TYPBOOK_OCR_BASE_URL") or DEEPSEEK_BASE_URL
-        key = api_key or getenv("TYPBOOK_OCR_API_KEY") or getenv("DEEPSEEK_API_KEY")
+        endpoint = _ocr_endpoint(url, OCRApiStyle.DEEPSEEK_TOOLS)
+        key = api_key
+        if not key and not is_loopback(endpoint.host):
+            key = getenv("TYPBOOK_OCR_API_KEY") or getenv("DEEPSEEK_API_KEY")
         self.purpose = purpose
         super().__init__(
-            endpoint=_ocr_endpoint(url, OCRApiStyle.DEEPSEEK_TOOLS), api_key=key, timeout=timeout,
+            endpoint=endpoint, api_key=key, timeout=timeout,
             concurrency=concurrency, transport=transport, sleep=sleep,
         )
 
@@ -318,14 +293,14 @@ class DeepSeekToolsOCRClient(_HTTPOCRClient, OCRClient):
         except (ValueError, RecursionError):
             markdown = ""
         if not markdown:
-            raise TypbookError(f"DeepSeek OCR response contains no text: {self._detail(response)}")
+            raise TypbookError(
+                f"DeepSeek OCR response contains no text: {self.redactor.response_detail(response)}"
+            )
         data = payload if isinstance(payload, dict) else {}
         usage = data.get("usage")
-        if not isinstance(usage, dict):
-            usage = {}
         model = data.get("model")
         return OCRPageResult(
             markdown, model if isinstance(model, str) and model else OCRApiStyle.DEEPSEEK_TOOLS.value,
-            _usage_count(usage, "prompt_tokens", "input_tokens"),
-            _usage_count(usage, "completion_tokens", "output_tokens"),
+            token_count(usage, "prompt_tokens", "input_tokens") or 0,
+            token_count(usage, "completion_tokens", "output_tokens") or 0,
         )
