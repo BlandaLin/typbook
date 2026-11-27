@@ -1,6 +1,7 @@
 """Exercise the complete native EPUB export without any external tools."""
 
 import json
+import posixpath
 import re
 import xml.etree.ElementTree as ET
 from zipfile import ZIP_STORED, ZipFile
@@ -249,3 +250,167 @@ def test_epub_atomic_replace_failure(repo, epub_book, monkeypatch, tmp_path):
     assert output.read_bytes() == b"existing edition"
     assert list(tmp_path.iterdir()).count(output) == 1
     assert not list(tmp_path.glob("*.tmp.epub"))
+
+
+LONG_URL = "https://example.invalid/resources/" + "archive-collection_" * 14 + "?item=1&rev=2"
+
+
+def _numbered_notes_book(repo, case):
+    book = repo.create_book(BookRecord(
+        title="Collected Studies", approved_title="论集", author="何青",
+    ))
+    chapters = [
+        ChapterRecord(
+            book_id=book.id, position=1, title="Chapter 1: Origins[^1]", title_tgt="第一章 起源[^1]",
+        ),
+        ChapterRecord(
+            book_id=book.id, position=2, title="Chapter 2: Change", title_tgt="第二章 变迁",
+        ),
+        ChapterRecord(
+            book_id=book.id, position=3,
+            title="Textual apparatus" if case == "unnamed-notes" else "Notes",
+            title_tgt="文献说明" if case == "unnamed-notes" else "注释",
+        ),
+    ]
+    repo.add_chapters(chapters)
+    repeated = " Repeated.[^1]" if case == "repeat-ref" else ""
+    first_notes = [("endnote", f"1. Origin report. {LONG_URL}", f"1. 起源报告。{LONG_URL}")]
+    if case == "repeat-note":
+        first_notes.append(("endnote", "1. Another report.", "1. 另一篇报告。"))
+    if case == "gap":
+        first_notes.append(("endnote", "3. Another report.", "3. 另一篇报告。"))
+    rows = [
+        [
+            ("heading_2", "Records[^*]", "史料[^*]"),
+            ("heading_3", "First period", "第一时期"),
+            ("body", f"Lenin’s records.{repeated}", f"Lenin’s 记录。{repeated}"),
+            ("reference", f"Archive. {LONG_URL}", ""),
+        ],
+        [("body", "The claim.[^1]", "主张。[^1]")],
+        [
+            ("heading_2", "Prior editions", "以往版本") if case == "unnamed-notes"
+            else ("heading_2", "Chapter 1", "第一章"),
+            *first_notes,
+            ("heading_2", "Further reading", "延伸阅读") if case == "unnamed-notes"
+            else ("heading_2", "Chapter 2", "第二章"),
+            ("endnote", "1. Change report.", "1. 变迁报告。"),
+            ("heading_3", "Editorial remarks", "编校说明"),
+            ("endnote", "1. Editorial report.", "1. 编校报告。"),
+        ],
+    ]
+    for chapter, paragraphs in zip(chapters, rows, strict=True):
+        repo.add_paragraphs([
+            ParagraphRecord(
+                chapter_id=chapter.id, position=index, role=role, source_text=source,
+                text_final=target, status="drafted" if target else "pending",
+            )
+            for index, (role, source, target) in enumerate(paragraphs, 1)
+        ])
+    return book.id
+
+
+def _read_epub_xml(archive):
+    return {
+        name: ET.fromstring(archive.read(name))
+        for name in archive.namelist() if name.endswith((".xml", ".opf", ".xhtml"))
+    }
+
+
+def _assert_local_links_resolve(documents):
+    for filename, document in documents.items():
+        ids = [item.get("id") for item in document.iter() if item.get("id")]
+        assert len(ids) == len(set(ids))
+        for anchor in document.findall(".//x:a", NS):
+            path, _, fragment = anchor.get("href").partition("#")
+            target = posixpath.normpath(posixpath.join(posixpath.dirname(filename), path)) if path else filename
+            assert target in documents
+            if fragment:
+                assert sum(item.get("id") == fragment for item in documents[target].iter()) == 1
+
+
+@pytest.mark.parametrize("case", ["unique", "repeat-ref", "repeat-note", "gap", "unnamed-notes"])
+def test_epub_numbered_endnote_sections_and_links(repo, tmp_path, case):
+    book_id = _numbered_notes_book(repo, case)
+    output = tmp_path / "notes.epub"
+    TypstRenderer().render(repo, book_id, output, format="epub", mode="bilingual")
+    with ZipFile(output) as archive:
+        documents = _read_epub_xml(archive)
+        css = archive.read("OEBPS/styles/book.css").decode()
+
+    _assert_local_links_resolve(documents)
+    first = documents["OEBPS/text/ch001.xhtml"]
+    second = documents["OEBPS/text/ch002.xhtml"]
+    notes = documents["OEBPS/text/ch003.xhtml"]
+    note_children = list(notes.find("x:body", NS))
+    assert [child.tag.removeprefix(f"{{{XHTML}}}") for child in note_children] == [
+        "h1", "h2", "ol", "h2", "ol", "h3", "ol",
+    ]
+    lists = notes.findall('.//x:ol[@class="endnotes"]', NS)
+    assert all(group.get(EPUB_TYPE) == "endnotes" for group in lists)
+    assert "起源报告。" in "".join(lists[0].itertext())
+    assert "变迁报告。" in "".join(lists[1].itertext())
+    assert "编校报告。" in "".join(lists[2].itertext())
+    assert not lists[2].findall(".//x:a", NS)
+
+    for chapter, group in zip((first, second), lists[:2], strict=True):
+        refs = chapter.findall('.//x:a[@class="noteref"]', NS)
+        backrefs = group.findall('.//x:a[@class="note-backref"]', NS)
+        if case == "unique" or (chapter is second and case != "unnamed-notes"):
+            ref, = refs
+            backlink, = backrefs
+            target, = [li for li in group if li.get("id")]
+            chapter_file = "ch001.xhtml" if chapter is first else "ch002.xhtml"
+            assert ref.get(EPUB_TYPE) == "noteref"
+            assert ref.get("href") == f'ch003.xhtml#{target.get("id")}'
+            assert backlink.get("href") == f'{chapter_file}#{ref.get("id")}'
+            assert backlink.text == "↩"
+        else:
+            assert not refs and not backrefs
+            assert chapter.findtext('.//x:sup[@class="noteref"]', namespaces=NS) == "1"
+
+    nav = documents["OEBPS/nav.xhtml"]
+    links = [link.text for link in nav.findall(".//x:nav//x:a", NS)]
+    assert "第一章 起源" in links and "史料" in links and "第一时期" in links
+    assert all("[^" not in text for text in links)
+    assert first.findtext(".//x:h1//x:sup", namespaces=NS) == "1"
+    assert first.findtext(".//x:h2/x:sup", namespaces=NS) == "*"
+    assert "Lenin’s 记录。" in "".join(first.itertext())
+    assert LONG_URL in "".join(first.itertext()) and LONG_URL in "".join(notes.itertext())
+    assert re.search(r"\.bib-entry, \.endnotes, \.footnotes\s*\{[^}]*overflow-wrap: anywhere;"
+                     r"[^}]*word-break: break-word;", css)
+
+
+@pytest.mark.parametrize("full_metadata", [True, False])
+def test_epub_colophon_metadata_copy_and_reading_order(repo, book, tmp_path, full_metadata):
+    book_id = _numbered_notes_book(repo, "unique") if full_metadata else book.id
+    output = tmp_path / "colophon.epub"
+    TypstRenderer().render(
+        repo, book_id, output, format="epub", allow_partial=True, colophon=True,
+        colophon_date="2026 年 3 月",
+    )
+    with ZipFile(output) as archive:
+        documents = _read_epub_xml(archive)
+    _assert_local_links_resolve(documents)
+    package = documents["OEBPS/content.opf"]
+    item = package.find('.//opf:item[@id="colophon"]', NS)
+    assert item.get("href") == "text/colophon.xhtml"
+    identifiers = [node.get("idref") for node in package.findall("./opf:spine/opf:itemref", NS)]
+    assert identifiers[:3] == ["cover", "colophon", "ch1"]
+
+    colophon = documents["OEBPS/text/colophon.xhtml"]
+    section = colophon.find(".//x:section", NS)
+    assert section.get(EPUB_TYPE) == "colophon"
+    assert section.findtext("x:h1", namespaces=NS) == "译本说明与版权信息"
+    assert section.findtext("x:footer", namespaces=NS) == "本电子书由 Typbook 学术排版管线制作"
+    assert [item.text for item in section.findall("x:ol/x:li", NS)] == [
+        "本版系依据原著文本自动解析、机器辅助翻译并经结构化排版生成之中文阅读校样，仅供个人学习、学术查考与内部审校使用。",
+        "原著之章节层级、引文、脚注、尾注、文献著录及图表编号均力求依原版体例保留；正文与注释间的上标编号与原著一一对应。",
+        "专有名词、历史人名、机构与核心学术概念以全书统一术语表为准；首次出现或存在译名分歧处，得于括注中保留原文以备核查。",
+        "译文虽经分阶段审校与规则质检，仍难免存在疏漏或未尽之处；引用原著观点、史料与数据，请以原版文献为准。",
+    ]
+    keys = (item.text for item in section.findall("x:dl/x:dt", NS))
+    values = (item.text for item in section.findall("x:dl/x:dd", NS))
+    expected = {"中文书名": "论集" if full_metadata else book.title, "制本日期": "2026 年 3 月"}
+    if full_metadata:
+        expected.update({"原著书名": "Collected Studies", "著者": "何青"})
+    assert dict(zip(keys, values, strict=True)) == expected

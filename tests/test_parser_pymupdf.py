@@ -860,3 +860,179 @@ def test_fragment_repair_preserves_index_entries_with_lowercase_labels(tmp_path)
         "Education and work 23, 25, 28, 32", "industry 38, 50", "land use 52, 58",
     ]
     assert parsed.diagnostics.cross_page_merges == 0
+
+
+def test_native_precleaning_preserves_quote_and_endnote_continuation(tmp_path):
+    body = "Ordinary prose establishes the width and type size of the main text."
+    quote_head = "A long quotation begins here and proceeds"
+    quote_tail = "across the pages to finish its argument."
+    note_head = "1 A first sentence is followed by an observation."
+    note_tail = "The end of the observation is set at the hanging margin."
+    pages = [
+        [(40, 110, body, 12), (40, 125, body, 12),
+         (65, 489, "An opening line records the original words", 11),
+         (65, 503, quote_head, 11),
+         (65 + fitz.get_text_length(quote_head, fontsize=11), 499, "3", 7)],
+        [(93, 290, "This page intentionally left blank", 10),
+         (40, 520, "Copyright material from https://example.org/archive", 9)],
+        [(65, 100, quote_tail, 11),
+         (65 + fitz.get_text_length(quote_tail, fontsize=11), 96, "4", 7),
+         (40, 250, body, 12), (40, 280, "Notes", 18), (40, 485, note_head, 10),
+         (65, 500, "One more sentence is present in this endnote.", 10)],
+        [(65, 105, note_tail, 10),
+         (65 + fitz.get_text_length(note_tail, fontsize=10), 101, "2", 7),
+         (40, 135, "2 A distinct note begins here.", 10),
+         (40, 548, "All rights reserved. Access provided by the University Library.", 7)],
+    ]
+    dates = ("2024-08-09T08:10:11Z", "2025-02-13T15:16:17Z", "2025-12-11T10:28:52Z", "2026-01-03T10:11:59Z")
+    addresses = ("2001:db8::1", "2001:db8:5::2", "192.0.2.15", "198.51.100.4")
+    for i, (rows, date, address) in enumerate(zip(pages, dates, addresses, strict=True), 1):
+        slug = ("red", "green", "brown", "blue")[i - 1]
+        rows.append((25, 584, f"Access record https://example.org/{slug} {date} {address} page {i}", 7))
+    source = pdf(tmp_path, pages)
+    parsed = PARSER.parse(source)
+    quote, = [p for p in parsed.paragraphs if p.role == "blockquote"]
+    note, second = [p for p in parsed.paragraphs if p.role == "endnote"]
+    assert parsed.diagnostics.pages[1].kind == "blank"
+    assert (quote.page_start, quote.page_end, quote.continues_from_prev) == (1, 3, True)
+    assert quote.source_text.endswith(f"{quote_head}[^3] {quote_tail}[^4]")
+    assert (note.page_start, note.page_end, note.continues_from_prev) == (3, 4, True)
+    assert note.source_text.startswith(note_head) and note.source_text.endswith(f"{note_tail}[^2]")
+    assert second.source_text == "2 A distinct note begins here."
+    for paragraph, labels in ((quote, ["3", "4"]), (note, ["2"])):
+        assert [(item["label"], item["offset"]) for item in refs(paragraph)] == [
+            (label, paragraph.source_text.index(f"[^{label}]")) for label in labels
+        ]
+    fingerprints = [log for log in parsed.clean_logs if log.rule == "watermark_fingerprint"]
+    assert [log.page for log in fingerprints] == [1, 2, 3, 4]
+    assert all(json.loads(log.evidence_json)["pages"] == [1, 2, 3, 4] for log in fingerprints)
+    assert [log.page for log in parsed.clean_logs if log.rule == "drm_notice"] == [2, 4]
+    assert [log.page for log in parsed.clean_logs if log.rule == "intentional_blank"] == [2]
+    scoped = PARSER.parse(source, pages=(1, 1))
+    only, = scoped.clean_logs
+    assert json.loads(only.evidence_json)["pages"] == [1, 2, 3, 4]
+
+
+def test_endnote_hanging_indent_tracks_each_pages_mirrored_margin(tmp_path):
+    parsed = PARSER.parse(pdf(tmp_path, [
+        [(40, 98, "Notes", 18), (40, 480, "1. The first note begins on this page.", 10),
+         (65, 493, "A continuation ends at this margin.", 10),
+         (40, 582, "This content was downloaded from https://example.org/archive", 8)],
+        [(85, 105, "The note resumes at the mirrored hanging margin.", 10),
+         (60, 118, "2. Another note starts on the next line.", 10),
+         (60, 131, "3. This note has its own entry.", 10)],
+    ]))
+    first, second, third = [p for p in parsed.paragraphs if p.role == "endnote"]
+    assert (first.page_start, first.page_end) == (1, 2)
+    assert first.source_text.endswith("The note resumes at the mirrored hanging margin.")
+    assert second.source_text == "2. Another note starts on the next line."
+    assert third.source_text == "3. This note has its own entry."
+    assert [log.rule for log in parsed.clean_logs] == ["drm_notice"]
+
+
+def test_unindented_endnote_can_continue_an_unfinished_sentence(tmp_path):
+    parsed = PARSER.parse(pdf(tmp_path, [
+        [(40, 98, "Notes", 18), (40, 480, "1. The first note begins with", 10)],
+        [(60, 105, "further text at the new note margin.", 10),
+         (60, 118, "2. Another note starts on the next line.", 10)],
+    ]))
+    first, second = [p for p in parsed.paragraphs if p.role == "endnote"]
+    assert first.source_text == "1. The first note begins with further text at the new note margin."
+    assert (first.page_start, first.page_end) == (1, 2)
+    assert second.source_text == "2. Another note starts on the next line."
+
+
+def test_blank_notice_inside_printed_prose_is_not_standalone(tmp_path):
+    text = "The typesetter imprinted these words as an example:\nThis page intentionally left blank\nin the next copy of the edition."
+    parsed = PARSER.parse(pdf(tmp_path, [[(40, 190, text, 12)]]))
+    para, = parsed.paragraphs
+    assert para.source_text == text.replace("\n", " ")
+    assert not parsed.clean_logs
+
+
+@pytest.mark.parametrize("baselines", [(584, 584), (559, 573, 587)])
+def test_variable_fingerprint_needs_three_pages_in_one_band(tmp_path, baselines):
+    rows = [[(40, 140, "Main text.", 12),
+             (40, y, f"Archive record https://example.org/copy-{i} at 12:34:5{i} page {i}", 8)]
+            for i, y in enumerate(baselines, 1)]
+    parsed = PARSER.parse(pdf(tmp_path, rows))
+    assert all(log.rule != "watermark_fingerprint" for log in parsed.clean_logs)
+    assert sum("Archive record" in p.source_text for p in parsed.paragraphs) == len(rows)
+
+
+@pytest.mark.parametrize(("x", "size", "head", "joined"), [
+    (40, 12, "Russia is discussed next.", True),
+    (49, 12, "Russia starts a new indented paragraph.", False),
+    (40, 11, "Russia appears in a different point size.", False),
+    (40, 12, "1. Russia appears in a list.", False),
+])
+def test_dangling_function_word_merges_proper_name_only_in_same_flow(tmp_path, x, size, head, joined):
+    source = pdf(tmp_path, [[(40, 480, "The history of", 12)],
+                            [(x, 120, head, size),
+                             (40, 280, "An ordinary separate paragraph sets the baseline.", 12)]])
+    parsed = PARSER.parse(source)
+    assert parsed.diagnostics.cross_page_merges == int(joined)
+    if joined:
+        assert parsed.paragraphs[0].source_text == "The history of Russia is discussed next."
+
+
+@pytest.mark.parametrize("shell", ["C H A P T E R 1", "Chapter 1: An Archival Study"])
+def test_chapter_shell_joins_the_real_chapter_without_a_duplicate_entry(tmp_path, shell):
+    title = "Chapter 1: An Archival Study"
+    parsed = PARSER.parse(pdf(tmp_path, [
+        [(40, 200, shell, 18)],
+        [(40, 105, "An Archival Study", 18), (40, 185, "The sustained narrative follows here.", 12),
+         (40, 230, "The next paragraph stays under the existing chapter.", 12)],
+    ], toc=[[1, title, 1]]))
+    chapter, = parsed.chapters
+    assert chapter.title == title
+    assert [(p.role, p.source_text) for p in parsed.paragraphs][:1] == [("heading_1", "An Archival Study")]
+    assert all(p.chapter_id == chapter.id for p in parsed.paragraphs)
+    actual, = [log for log in parsed.clean_logs if log.rule == "chapter_shell"]
+    assert actual.before_text == shell
+
+
+def test_body_sized_separator_without_outline_merges_into_the_printed_chapter(tmp_path):
+    parsed = PARSER.parse(pdf(tmp_path, [
+        [(40, 210, "C H A P T E R 1", 12)],
+        [(40, 105, "An Archival Study", 18), (40, 185, "The narrative occupies the real chapter.", 12)],
+    ]))
+    assert [c.title for c in parsed.chapters] == ["Chapter 1: An Archival Study"]
+    assert [p.source_text for p in parsed.paragraphs] == [
+        "An Archival Study", "The narrative occupies the real chapter.",
+    ]
+    assert [log.rule for log in parsed.clean_logs] == ["chapter_shell"]
+
+
+def test_spaced_running_labels_trim_only_furniture_and_keep_the_real_heading(tmp_path):
+    parsed = PARSER.parse(pdf(tmp_path, [
+        [(40, 90, "C H A P T E R 3", 17), (40, 145, "This is a substantive opening paragraph.", 12),
+         (40, 525, "The first page ends here. A P P E N D I X E", 12)],
+        [(40, 89, "A P P E N D I X E The next page carries on.", 12),
+         (40, 160, "Its ordinary text is retained.", 12)],
+    ], toc=[[1, "C H A P T E R 3", 1]]))
+    assert [p.source_text for p in parsed.paragraphs] == [
+        "C H A P T E R 3", "This is a substantive opening paragraph.", "The first page ends here.",
+        "The next page carries on.", "Its ordinary text is retained.",
+    ]
+    assert [log.after_text for log in parsed.clean_logs if log.rule == "spaced_running_label"] == [
+        "The first page ends here.", "The next page carries on.",
+    ]
+
+
+def test_uppercase_subheading_promotion_preserves_acronyms_and_scholarly_roles(tmp_path):
+    parsed = PARSER.parse(pdf(tmp_path, [[
+        (40, 91, "Main Chapter", 18), (40, 130, "An ordinary prose paragraph starts the chapter.", 12),
+        (40, 170, "AGAINST BOYCOTT", 12), (40, 200, "USSR", 12),
+        (40, 238, "RSDLP", 12), (40, 270, "CHRONOLOGY", 12),
+        (40, 308, "RÉCITS ET SOURCES", 12), (40, 342, "2024 AND THE U.S. CASE", 12),
+        (40, 378, "AB123.X4A56 2024", 12), (40, 415, "The chapter continues here.", 12),
+        (40, 452, "Bibliography", 12), (40, 488, "UPPERCASE BOOK TITLE", 12),
+    ]]))
+    assert [(p.role, p.source_text) for p in parsed.paragraphs] == [
+        ("heading_1", "Main Chapter"), ("body", "An ordinary prose paragraph starts the chapter."),
+        ("heading_3", "AGAINST BOYCOTT"), ("body", "USSR"), ("body", "RSDLP"),
+        ("heading_3", "CHRONOLOGY"), ("heading_3", "RÉCITS ET SOURCES"), ("heading_3", "2024 AND THE U.S. CASE"),
+        ("body", "AB123.X4A56 2024"), ("body", "The chapter continues here."),
+        ("heading_2", "Bibliography"), ("reference", "UPPERCASE BOOK TITLE"),
+    ]

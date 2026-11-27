@@ -17,10 +17,11 @@ from typer.testing import CliRunner
 from typbook.cli.main import app as cli
 from typbook.domain.models import BookRecord
 from typbook.ocr.client import OCRPageResult
+from typbook.renderer.base import RenderResult
 from typbook.storage.db import connect, init_db
 from typbook.storage.repository import BookRepository
 from typbook.translator.client import FatalLLMError, LLMResponse
-from typbook.web import book_catalog, job_workers
+from typbook.web import book_catalog, book_export, job_workers
 from typbook.web.app import create_app
 
 TOKEN = "local-test-session"
@@ -96,7 +97,9 @@ def test_web_static_resources_and_cookie_bootstrap(workbench):
     assert "httponly" in cookie.lower() and "samesite=strict" in cookie.lower()
     assert client.get("/").status_code == client.get("/api/config").status_code == 200
     html = activated.text
-    for label in ("建书与预算", "翻译与术语", "校样与出书", "SYSTEM CONFIG"):
+    for label in (
+        "建书与预算", "翻译与术语", "校样与出书", "SYSTEM CONFIG", "奇数页起章", "附中文译例版权页",
+    ):
         assert label in html
     for resource in ("styles.css", "app.js"):
         path = f"/static/{resource}"
@@ -460,6 +463,33 @@ def test_web_native_assets_budget_translation_and_proof(workbench, illustrated_b
         sources = [name for name in archive.namelist() if name.endswith(".typ")]
         assert len(sources) >= 2
         assert any("改订河口低潮图" in archive.read(name).decode() for name in sources)
+
+
+@pytest.mark.parametrize(
+    ("format", "options", "expected"),
+    [
+        ("pdf", {"recto": True, "colophon": True}, (True, True)),
+        ("epub", {"colophon": True}, (False, True)),
+        ("pdf", {}, (False, False)),
+    ],
+)
+def test_web_export_passes_layout_options(
+    workbench, illustrated_book, monkeypatch, format, options, expected,
+):
+    client, _, _ = workbench
+    rendered = []
+
+    def render(self, repository, book_id, output, *, recto, colophon, **kwargs):
+        rendered.append((recto, colophon))
+        output.write_bytes(b"rendered book")
+        return RenderResult(output, ())
+
+    monkeypatch.setattr(book_export.TypstRenderer, "render", render)
+    response = client.post(
+        illustrated_book + "/render", headers=AUTH, json={"format": format, **options},
+    )
+    assert response.is_success, response.text
+    assert rendered == [expected]
 
 
 def test_web_cancel_saves_inflight_translation(workbench, illustrated_book, monkeypatch):

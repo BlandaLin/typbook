@@ -831,7 +831,9 @@ function renderFormats() {
     btn.className = `fmt-btn py-2 px-2 text-center cursor-pointer font-medium transition-colors ${active ? "bg-[var(--primary)] text-[var(--primary-foreground)]" : "hover:bg-[var(--card)] text-[var(--muted-foreground)]"}`;
   });
   const pdf = state.fmt.startsWith("pdf");
-  $("typstOptions").classList.toggle("hidden", !pdf && state.fmt !== "typst");
+  const typst = pdf || state.fmt === "typst";
+  $("typstOptions").classList.toggle("hidden", !typst);
+  $("colophonOptions").classList.toggle("hidden", !typst && state.fmt !== "epub");
   $("typstStatus").classList.toggle("hidden", !pdf);
   $("fontEnvironment").classList.toggle("hidden", !pdf);
   $("exportBookBtn").textContent = pdf ? "编译并下载成书" : "导出并下载成书";
@@ -866,8 +868,12 @@ async function exportBook() {
     allow_partial: $("optPartial").checked,
   };
   if (body.format === "pdf" || body.format === "typst") {
-    Object.assign(body, {toc: $("optToc").checked, latin_font: $("optLatinFont").value || null});
+    Object.assign(body, {
+      toc: $("optToc").checked, latin_font: $("optLatinFont").value || null,
+      recto: $("optRecto").checked,
+    });
   }
+  if (body.format !== "markdown") body.colophon = $("optColophon").checked;
   if ($("optSelected").checked) body.chapters = checkedChapters();
   state.exportRunning = true;
   updateExportControls();

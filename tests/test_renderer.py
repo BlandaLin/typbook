@@ -9,6 +9,7 @@ from importlib.resources import files
 from pathlib import Path
 from unittest.mock import Mock
 
+import pymupdf
 import pytest
 from typer.testing import CliRunner
 
@@ -121,14 +122,8 @@ def test_publication_template_spacing_and_type():
     assert "leading: leading" in quote
     assert "block(sticky: true, breakable: false, above: above, below: below," in template
     assert "inset: (bottom: room), body)" in template and "v(-room)" in template
-    for level, above, below in [
-        (1, "0pt", "18pt"), (2, "1.4em", "0.8em"),
-        (3, "1.2em", "0.6em"), (4, "1em", "0.7em"),
-    ]:
-        assert (
-            f"show heading.where(level: {level}): "
-            f"it => keep-heading(it.body, above: {above}, below: {below})"
-        ) in template
+    assert "heading-gaps = ((0pt, 18pt), (1.4em, 0.8em), (1.2em, 0.85em), (1em, 0.7em))" in template
+    assert "show heading: it => keep-heading(it.level, it.body)" in template
     assert "columns: (20pt, 1fr)" in template and "align: (right, left)" in template
     assert "set text(size: 8pt, fill: luma(50))" in template
     assert "set text(size: 9pt, fill: luma(40))" in template
@@ -188,7 +183,9 @@ def test_typst_omits_overlapping_opening_title_and_keeps_its_note(repo, tmp_path
     assert "#heading(level: 4)[河谷]\n\n江水上涨。" in text
 
 
-@pytest.mark.parametrize("options", [[], ["--toc"], ["--latin-font", "Source Serif 4"]])
+@pytest.mark.parametrize("options", [
+    [], ["--toc"], ["--latin-font", "Source Serif 4"], ["--recto", "--colophon"],
+])
 def test_cli_typst_toc_and_western_font_are_independent(db_path, manuscript_id, tmp_path, options):
     output = tmp_path / "book.typ"
     result = CliRunner().invoke(app, [
@@ -199,6 +196,8 @@ def test_cli_typst_toc_and_western_font_are_independent(db_path, manuscript_id, 
     source = output.read_text(encoding="utf-8")
     assert ("show-toc: true" in source) == ("--toc" in options)
     assert ('latin-font: "Source Serif 4"' in source) == ("--latin-font" in options)
+    assert ("recto: true" in source) == ("--recto" in options)
+    assert ("译本说明与版权信息" in source) == ("--colophon" in options)
 
     template = (tmp_path / "zh-book-v1.typ").read_text(encoding="utf-8")
     assert "show-toc: false, latin-font: none" in template
@@ -208,11 +207,150 @@ def test_cli_typst_toc_and_western_font_are_independent(db_path, manuscript_id, 
     assert 'show regex("[“”‘’…—–‥]"): set text(font: serif) if latin-font != none' in template
     assert re.search(
         r"if show-toc \{\s+page\(header: none, footer: none, numbering: none, \{.*?"
-        r"outline\(title: \[目录\], indent: 2em, depth: 2\).*?"
+        r"outline\(title: \[目录\], indent: 2em, depth: 3\).*?"
         r"counter\(page\)\.update\(1\).*?\n  body",
         template,
         re.DOTALL,
     )
+
+
+def _notes_book(repo, problem="none"):
+    book = repo.create_book(BookRecord(title="A Study of Rivers"))
+    first, second, notes = (
+        ChapterRecord(book_id=book.id, position=1, title="Chapter 1: Tributaries[^1]", title_tgt="第一章 支流"),
+        ChapterRecord(book_id=book.id, position=2, title="Deltas", title_tgt="河口"),
+        ChapterRecord(book_id=book.id, position=3, title="Notes", title_tgt="注释"),
+    )
+    repo.add_chapters([first, second, notes])
+    introduction = "Witness accounts."
+    if problem == "repeated-reference":
+        introduction += "[^1]"
+    first_heading = "Appendix M" if problem == "unknown-section" else "Chapter I"
+    first_label = "3" if problem == "number-gap" else "1"
+    first_notes = [
+        ("heading_2", first_heading, "支流注释"),
+        ("endnote", f"{first_label}. Field journal.", "野外记录。"),
+    ]
+    if problem == "duplicate-note":
+        first_notes.append(("endnote", "1. Another field journal.", "另一份野外记录。"))
+    for chapter, rows in (
+        (first, [("body", introduction, introduction)]),
+        (second, [("heading_3", "Second survey[^1]", "第二次调查"), ("body", "New data.", "新数据。")]),
+        (notes, [*first_notes, ("heading_3", "Deltas", "河口注释"), ("endnote", "1. Map.", "地图。")]),
+    ):
+        repo.add_paragraphs([
+            ParagraphRecord(chapter_id=chapter.id, position=index, role=role,
+                            source_text=source, text_final=target, status="drafted")
+            for index, (role, source, target) in enumerate(rows, 1)
+        ])
+    return book.id
+
+
+@pytest.mark.parametrize("problem", ["none", "repeated-reference", "duplicate-note", "number-gap", "unknown-section"])
+def test_typst_orders_endnotes_and_links_only_unique_matches(repo, tmp_path, problem):
+    output = tmp_path / "notes.typ"
+    TypstRenderer().render(repo, _notes_book(repo, problem), output, format="typst", show_toc=True)
+    text = output.read_text(encoding="utf-8")
+    notes_body = text.split("#chapter[注释]\n", 1)[1]
+    assert notes_body.index("[支流注释]") < notes_body.index("野外记录。")
+    assert notes_body.index("野外记录。") < notes_body.index("[河口注释]") < notes_body.index("地图。")
+    assert notes_body.count("#endnotes((") == 2 and "#heading-group" not in notes_body
+    assert "short-title: [第一章 支流]" in text
+    assert "#book-heading(3, [第二次调查], [第二次调查#link" in text
+
+    definitions = re.findall(r"<((?:endnote|noteref)-[^>]+)>", text)
+    targets = re.findall(r'#link\(label\("((?:endnote|noteref)-[^\"]+)"\)\)', text)
+    assert sorted(definitions) == sorted(targets) == sorted(set(definitions))
+    assert "endnote-c2-c3" in text and "noteref-c2-c3" in text
+    if problem == "none":
+        assert len(definitions) == 4
+        assert '#link(label("endnote-c1-c3-n1"))[#noteref[1]]<noteref-c1-c3-n1>' in text
+        assert '#link(label("noteref-c1-c3-n1"))[1]<endnote-c1-c3-n1>' in notes_body
+    else:
+        assert len(definitions) == 2 and "#chapter([第一章 支流#noteref[1]]" in text
+
+
+def test_typst_pdf_outline_anchors_and_recto(repo, tmp_path):
+    try:
+        compiler = find_compiler()
+        fonts = resolve_font_paths()
+    except RenderError as error:
+        pytest.skip(str(error))
+    command = [str(compiler), "fonts"]
+    for directory in fonts:
+        command.extend(("--font-path", str(directory)))
+    listing = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", check=True, timeout=30)
+    required_fonts = {
+        "Source Han Serif SC", "Source Han Sans SC", "Noto Serif CJK SC", "Noto Sans CJK SC",
+    }
+    if missing := required_fonts.difference(listing.stdout.splitlines()):
+        pytest.skip("Typst proof fonts unavailable: " + ", ".join(sorted(missing)))
+
+    output = tmp_path / "proof.pdf"
+    result = TypstRenderer().render(
+        repo, _notes_book(repo), output, typst=compiler, font_paths=fonts,
+        recto=True, colophon=True, colophon_date="2026 年 3 月", show_toc=True,
+    )
+    assert result.diagnostics == ()
+    with pymupdf.open(output) as pdf:
+        bookmarks = {title: page - 1 for _, title, page in pdf.get_toc()}
+        assert list(bookmarks) == ["第一章 支流", "河口", "第二次调查", "注释", "支流注释", "河口注释"]
+        first, second, notes = (bookmarks[title] for title in ("第一章 支流", "河口", "注释"))
+        assert (first, second, notes) == (4, 6, 8)
+        assert pdf[3].get_text().strip() == ""
+        assert "译本说明与版权信息" in pdf[1].get_text()
+        printed_outline = pdf[2].get_text()
+        assert re.search(r"第一章 支流 +\.", printed_outline)
+        assert re.search(r"第二次调查 +\.", printed_outline)
+        assert pdf[first].get_text().splitlines()[-1] == "1"
+        assert re.search(r"第一章 支流\s*1\b", pdf[first].get_text())
+        assert re.search(r"第二次调查\s*1\b", pdf[second].get_text())
+        for page in (first, second):
+            assert [link["page"] for link in pdf[page].get_links()] == [notes]
+        assert [link["page"] for link in pdf[notes].get_links()] == [first, second]
+        note_text = pdf[notes].get_text()
+        assert note_text.index("支流注释") < note_text.index("野外记录。")
+        assert note_text.index("野外记录。") < note_text.index("河口注释") < note_text.index("地图。")
+
+
+def test_typst_colophon_recto_and_breakable_citations(repo, tmp_path):
+    book = repo.create_book(BookRecord(title="Lenin’s Collected Documents", approved_title="文献汇编", author="林泉"))
+    chapter = ChapterRecord(book_id=book.id, position=1, title="Documents", title_tgt="文献")
+    repo.add_chapters([chapter])
+    url = "https://example.invalid/a-long_archive/item?query=" + "longvalue" * 12 + "&lang=en"
+    repo.add_paragraphs([
+        ParagraphRecord(chapter_id=chapter.id, position=index, role=role,
+                        source_text=source, text_final=source, status="drafted")
+        for index, (role, source) in enumerate((
+            ("body", "参阅 Lenin’s Collected Documents。"),
+            ("reference", f"Bibliographic entry. {url}"),
+            ("endnote", f"1. Online archive. {url}"),
+        ), 1)
+    ])
+    output = tmp_path / "edition.typ"
+    TypstRenderer().render(
+        repo, book.id, output, format="typst", recto=True, colophon=True,
+        colophon_date="2026 年 3 月", latin_font="Source Serif 4", show_toc=True,
+    )
+    text = output.read_text(encoding="utf-8")
+    template = (tmp_path / "zh-book-v1.typ").read_text(encoding="utf-8")
+    assert '#chapter([文献], recto: true)' in text and 'pagebreak(to: "odd", weak: true)' in template
+    assert 'original-title: "Lenin’s Collected Documents"' in text and "参阅 Lenin’s Collected Documents。" in text
+    assert 'text(size: 9.5pt, lang: "en", region: "US",' in template
+    assert "colophon: (title: \"译本说明与版权信息\"" in text
+    for item in (
+        '("中文书名", "文献汇编")', '("原著书名", "Lenin’s Collected Documents")',
+        '("著者", "林泉")', '("制本日期", "2026 年 3 月")',
+        "本版系依据原著文本自动解析、机器辅助翻译并经结构化排版生成之中文阅读校样，仅供个人学习、学术查考与内部审校使用。",
+        "原著之章节层级、引文、脚注、尾注、文献著录及图表编号均力求依原版体例保留；正文与注释间的上标编号与原著一一对应。",
+        "专有名词、历史人名、机构与核心学术概念以全书统一术语表为准；首次出现或存在译名分歧处，得于括注中保留原文以备核查。",
+        "译文虽经分阶段审校与规则质检，仍难免存在疏漏或未尽之处；引用原著观点、史料与数据，请以原版文献为准。",
+        "本电子书由 Typbook 学术排版管线制作",
+    ):
+        assert item in text
+    wrapped = re.findall(r'#text\(lang: "en"\)\[([^\]]+)\]', text)
+    assert len(wrapped) == 2 and all("\u200b" in value for value in wrapped)
+    assert all(value.replace("\u200b", "").replace("\\", "") == url for value in wrapped)
 
 
 @pytest.mark.parametrize("format, extension", [("typst", ".typ"), ("markdown", ".md")])
@@ -235,8 +373,9 @@ def test_whole_book_roles_versions_and_counts(repo, manuscript_id, tmp_path, for
     assert ("River water" in text) == (mode == "bilingual")
     if format == "typst":
         assert text.count("#chapter") == 1
-        assert "#heading-group[\n#heading(level: 2)" in text
-        assert all(re.search(rf"#heading\(level: {level}\)", text) for level in (2, 3, 4))
+        assert "#heading-group[\n" in text
+        assert all(re.search(rf"#(?:heading\(level: {level}\)|book-heading\({level},)", text)
+                   for level in (2, 3, 4))
         assert all(markup in text for markup in (
             "#quote(block: true)", "#caption", "#fn", "#note-block", "#endnotes",
         ))

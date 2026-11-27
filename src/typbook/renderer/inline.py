@@ -8,8 +8,8 @@ from typbook.renderer.manuscript import INLINE_NOTE
 
 _TOKEN = re.compile(
     rf"{INLINE_NOTE.pattern}|\\[\\*]|(?P<ticks>`+)(?!`).*?(?<!`)(?P=ticks)(?!`)"
-    r"|(?:(?:[a-z][a-z0-9+.-]*://|www\.)|(?<![\w@])(?:[a-z0-9-]+\.)+[a-z]{2,}/)"
-    r"(?:(?!\[\^)[^\s<>\"'“”‘’])+"
+    r"|(?P<url>(?:(?:[a-z][a-z0-9+.-]*://|www\.)|(?<![\w@])(?:[a-z0-9-]+\.)+[a-z]{2,}/)"
+    r"(?:(?!\[\^)[^\s<>\"'“”‘’])+)"
     r"|(?P<stars>\*+)|(?P<newline>[\r\n])",
     re.IGNORECASE,
 )
@@ -19,11 +19,22 @@ def _punctuation(char: str) -> bool:
     return category(char)[0] in "PS"
 
 
+def format_inline_notes(text: str, escape: Callable[[str], str]) -> str:
+    parts = []
+    start = 0
+    for match in INLINE_NOTE.finditer(text):
+        parts.extend((escape(text[start:match.start()]), match[0]))
+        start = match.end()
+    parts.append(escape(text[start:]))
+    return "".join(parts)
+
+
 def format_inline(
     text: str,
     escape: Callable[[str], str],
     emphasis: Callable[[str, bool], str],
     marker: Callable[[re.Match[str]], str] | None = None,
+    *, url: Callable[[str], str] | None = None,
 ) -> str:
     parts = []
     start = 0
@@ -50,6 +61,9 @@ def format_inline(
                 continue
             if can_open:
                 opening = (len(parts), stars)
-        parts.append(marker(token) if marker is not None and token[1] else escape(token[0]))
+        if url is not None and token["url"]:
+            parts.append(url(token[0]))
+        else:
+            parts.append(marker(token) if marker is not None and token[1] else escape(token[0]))
     parts.append(escape(text[start:]))
     return "".join(parts)

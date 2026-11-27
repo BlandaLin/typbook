@@ -13,7 +13,8 @@ from typbook.parser.geometry import (
     extract_page,
     page_numbers,
 )
-from typbook.parser.native_profile import build_profile, strip_marginals
+from typbook.parser.native_cleanup import strip_marginals
+from typbook.parser.native_profile import build_profile
 from typbook.parser.structure import assemble, check_text
 from typbook.parser.text import normalize_glyphs
 from typbook.parser.visuals import collect_bitmaps, detect_visuals
@@ -57,7 +58,8 @@ class PyMuPDFBookParser(BookParser):
                           title=title or meta.get("title") or source.stem,
                           author=author if author is not None else (meta.get("author") or ""),
                           source_language=source_lang, target_language=target_lang)
-        logs = [log for log in strip_marginals(geometry, book.id) if log.page in numbers]
+        removed, intentional_blanks = strip_marginals(geometry, book.id, outline)
+        logs = [log for log in removed if log.page in numbers]
         profile = build_profile([p for p in geometry if p.number not in covers])
         selected = [geometry[n - 1] for n in numbers]
         logs.extend(log for page in selected for log in page.visuals.logs)
@@ -69,8 +71,11 @@ class PyMuPDFBookParser(BookParser):
         diagnostics = check_text(details, total, allow_low_text, codes)
         excluded = {p.page for p in details if p.kind in {"cover", "image", "blank"}}
         preceding = [page for page in geometry[:numbers.start - 1] if page.number not in covers]
-        chapters, paragraphs, merges = assemble(selected, profile, outline, book.id, excluded,
-                                                preceding=preceding)
+        chapters, paragraphs, merges, shells = assemble(
+            selected, profile, outline, book.id, excluded, preceding=preceding,
+            transparent=intentional_blanks - covers,
+        )
+        logs.extend(shells)
         assets = {}
         for page in selected:
             for region in page.visuals.regions:

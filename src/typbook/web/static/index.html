@@ -409,6 +409,9 @@
                   </label>
                   <span id="typstStatus" class="font-mono text-[var(--muted-foreground)]"></span>
                 </div>
+                <label class="flex items-center gap-2 cursor-pointer">
+                  <input id="optRecto" type="checkbox" class="accent-[var(--primary)]" /> 奇数页起章
+                </label>
                 <label class="flex flex-wrap items-center justify-between gap-2">
                   <span class="text-[var(--muted-foreground)]">西文混排字体</span>
                   <select id="optLatinFont" class="px-2 py-1 border border-[var(--border)] bg-[var(--card)] text-xs">
@@ -422,6 +425,11 @@
                   <span>字体目录</span>
                   <span id="fontStatus" class="font-mono text-[var(--muted-foreground)]"></span>
                 </div>
+              </div>
+              <div id="colophonOptions">
+                <label class="flex items-center gap-2 cursor-pointer">
+                  <input id="optColophon" type="checkbox" class="accent-[var(--primary)]" /> 附中文译例版权页
+                </label>
               </div>
               <label class="flex items-center gap-2 cursor-pointer">
                 <input id="optPartial" type="checkbox" class="accent-[var(--primary)]" /> 允许部分导出

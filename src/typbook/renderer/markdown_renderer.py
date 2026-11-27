@@ -8,6 +8,7 @@ from typbook.domain.headings import is_reference_heading
 from typbook.domain.models import ParagraphRole
 from typbook.domain.tables import TableGrid
 from typbook.renderer.book_elements import asset_filename, markdown_verbatim
+from typbook.renderer.inline import format_inline_notes
 from typbook.renderer.manuscript import (
     INLINE_NOTE,
     Manuscript,
@@ -15,7 +16,6 @@ from typbook.renderer.manuscript import (
     Passage,
     Reference,
     TextPair,
-    format_inline_notes,
 )
 
 _INLINE = str.maketrans({ch: "\\" + ch for ch in r"\`*_[]$|~"})
@@ -33,7 +33,7 @@ def _plain(text: str, *, source_only: bool = False) -> str:
             return value.translate(_SOURCE_INLINE)
         return escape(value, quote=False).translate(_INLINE)
 
-    text = format_inline_notes(text, escape_text, lambda match: match[0])
+    text = format_inline_notes(text, escape_text)
 
     def prefix(match: re.Match) -> str:
         group = match[2]

@@ -43,6 +43,7 @@ class BookRenderer(Protocol):
         allow_partial: bool = False,
         chapter_seq_indices: Collection[int] | None = None,
         show_toc: bool = False, latin_font: str | None = None,
+        recto: bool = False, colophon: bool = False, colophon_date: str | None = None,
     ) -> RenderResult:
         """Export the selected book in chapter order and report render diagnostics."""
         ...

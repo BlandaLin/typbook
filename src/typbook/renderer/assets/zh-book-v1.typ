@@ -17,8 +17,36 @@
 
 #let heading-group(body) = heading-block(48pt, body)
 
+#let heading-gaps = ((0pt, 18pt), (1.4em, 0.8em), (1.2em, 0.85em), (1em, 0.7em))
+
+#let keep-heading(level, body) = {
+  let (above, below) = heading-gaps.at(calc.min(4, level) - 1)
+  heading-block(36pt, body, above: above, below: below)
+}
+
+// A heading's semantic body feeds the outline and the bookmark. Show its printed copy once.
+#let book-heading(level, clean, printed, chapter-start: false) = {
+  show heading: it => keep-heading(level, printed)
+  if chapter-start { [#heading(level: level, clean) <typbook-chapter-start>] }
+  else { heading(level: level, clean) }
+}
+
+#let colophon-page(info) = {
+  set par(first-line-indent: 0pt, justify: false, leading: 0.55em)
+  v(13mm)
+  block(below: 1.15em, text(font: sans, size: 18pt, weight: "bold", info.title))
+  for (key, value) in info.metadata {
+    block(below: 0.45em, [#strong(key)　#value])
+  }
+  v(1.25em)
+  enum(indent: 1.2em, body-indent: 0.5em, spacing: 0.65em, ..info.rules)
+  v(1fr)
+  align(center, text(size: 9pt, fill: luma(90), info.footer))
+}
+
 #let book(title: "", author: "", running-title: auto, subtitle: none,
-  original-title: none, mode: "monolingual", show-toc: false, latin-font: none, body) = {
+  original-title: none, mode: "monolingual", show-toc: false, latin-font: none,
+  recto: false, colophon: none, body) = {
   let body-size = 12pt
   let s = body-size / 12pt
   let leading = (18pt - 8.75pt) * s
@@ -31,22 +59,19 @@
     leading: leading, spacing: leading)
   show: content => {
     show regex("[“”‘’…—–‥]"): set text(font: serif) if latin-font != none
+    show regex("\\p{Latin}+(?:[’‘]\\p{Latin}+)+"): set text(lang: "en", region: "US")
     content
   }
   set page(paper: "a5", margin: (top: 18mm, x: 18mm, bottom: 20mm))
   set heading(numbering: none)
-  let keep-heading = heading-block.with(36pt * s)
   show heading: set text(font: sans, weight: "bold")
   show heading: set par(first-line-indent: 0pt, justify: false)
   show heading.where(level: 1): set align(center)
   show heading.where(level: 1): set text(size: 22pt)
-  show heading.where(level: 1): it => keep-heading(it.body, above: 0pt, below: 18pt)
   show heading.where(level: 2): set text(size: 16pt)
-  show heading.where(level: 2): it => keep-heading(it.body, above: 1.4em, below: 0.8em)
   show heading.where(level: 3): set text(size: 14pt)
-  show heading.where(level: 3): it => keep-heading(it.body, above: 1.2em, below: 0.6em)
   show heading.where(level: 4): set text(size: 12pt)
-  show heading.where(level: 4): it => keep-heading(it.body, above: 1em, below: 0.7em)
+  show heading: it => keep-heading(it.level, it.body)
   show quote.where(block: true): it => {
     set text(font: kai)
     set par(first-line-indent: 0pt, leading: leading)
@@ -65,17 +90,22 @@
     if author != "" { block(above: 1.15em, text(size: 12pt, author)) }
     v(1fr)
     if original-title != none {
-      block(below: 0.7em, text(size: 9.5pt, fill: luma(95), original-title))
+      block(below: 0.7em, text(size: 9.5pt, lang: "en", region: "US",
+        fill: luma(95), original-title))
     }
     block(text(size: 8pt, fill: luma(115))[中文排版 · Typbook])
     v(0.12fr)
   }))
+  if colophon != none {
+    page(header: none, footer: none, numbering: none, colophon-page(colophon))
+  }
   if show-toc {
     page(header: none, footer: none, numbering: none, {
       set par(first-line-indent: 0pt, justify: false)
-      outline(title: [目录], indent: 2em, depth: 2)
+      outline(title: [目录], indent: 2em, depth: 3)
     })
   }
+  if recto { pagebreak(to: "odd", weak: true) }
   let even-title = if running-title == auto { title } else { running-title }
   set page(
     numbering: "1",
@@ -101,13 +131,15 @@
   body
 }
 
-#let chapter(title, short-title: auto) = {
-  pagebreak(weak: true)
+#let chapter(title, short-title: auto, recto: false) = {
+  if recto { pagebreak(to: "odd", weak: true) }
+  else { pagebreak(weak: true) }
   running-chapter.update(if short-title == auto { title } else { short-title })
   counter(footnote).update(0)
   author-notes.update(0)
   translator-notes.update(0)
-  [#heading(level: 1, title) <typbook-chapter-start>]
+  if short-title == auto { [#heading(level: 1, title) <typbook-chapter-start>] }
+  else { book-heading(1, short-title, title, chapter-start: true) }
 }
 
 #let bilingual-pair(src, tgt) = {
@@ -217,10 +249,12 @@
 })
 
 // Items carry their original printed label, including gaps and nonnumeric labels.
-#let endnotes(items) = {
+#let endnotes(items, titled: true) = {
   set text(size: 10pt)
   set par(first-line-indent: 0pt, justify: false)
-  block(above: 2em, below: 0.7em, sticky: true, text(font: sans, weight: "bold")[注释])
+  if titled {
+    block(above: 2em, below: 0.7em, sticky: true, text(font: sans, weight: "bold")[注释])
+  }
   grid(columns: (20pt, 1fr), column-gutter: 0.75em, row-gutter: 0.6em,
     align: (right, left), ..items.map(item => (item.n, item.body)).flatten())
 }

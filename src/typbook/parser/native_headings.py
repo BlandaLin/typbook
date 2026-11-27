@@ -1,11 +1,12 @@
 """Recognize native PDF headings and document sections."""
 import re
+import unicodedata
 
 from typbook.domain.headings import is_reference_heading
 from typbook.domain.models import ParagraphRole
-from typbook.parser.geometry import horizontal_heading_pair, section_number
+from typbook.parser.geometry import ROMAN, horizontal_heading_pair, section_number
 from typbook.parser.passage import STOP
-from typbook.parser.text import DIVIDER
+from typbook.parser.text import DIVIDER, NOTE
 
 OUTLINE_LABEL = re.compile(
     r"^(part|chapter)\s+([0-9]+|[ivxlcdm]+|one|two|three|four|five|six|seven|eight|nine|ten)\b"
@@ -14,6 +15,19 @@ OUTLINE_LABEL = re.compile(
 NOTES = {"notes", "endnotes", "end notes"}
 INDEX_HEADINGS = {"index", "subject index", "name index", "general index", "索引"}
 SECTION_ENDS = INDEX_HEADINGS | {"acknowledgments", "appendix"}
+FRONT_MATTER = {
+    "cover", "front cover", "half title", "title page", "copyright", "copyright page",
+    "contents", "table of contents", "封面", "扉页", "版权页", "目录",
+}
+CHAPTER_LABEL = re.compile(
+    r"^(chapter|appendix)\s+([0-9]{1,4}|[ivxlcdm]+|[a-z]|one|two|three|four|five|six|seven|eight|nine|ten)\b",
+    re.IGNORECASE,
+)
+SPACED_SECTION = re.compile(
+    r"(?<!\w)(?P<name>C\s+H\s+A\s+P\s+T\s+E\s+R|A\s+P\s+P\s+E\s+N\s+D\s+I\s+X)"
+    r"\s+(?P<number>[0-9]{1,4}|[IVXLCDM]+|[A-Z])\b",
+)
+HEADING_PUNCTUATION = set(" -–—‐.,:;!?()[]'’‘“”\"/&+")
 
 
 def key(text):
@@ -23,6 +37,41 @@ def key(text):
 def outline_key(text):
     name = key(text.rstrip(" *†‡§").replace("’", "'").replace(":", " ").replace("：", " "))
     return OUTLINE_LABEL.sub(r"\1 \2 ", name).strip()
+
+
+def spaced_section(text, *, whole=False):
+    return SPACED_SECTION.fullmatch(text) if whole else SPACED_SECTION.search(text)
+
+
+def chapter_label(text):
+    if (spaced := spaced_section(text)) and spaced.start() == 0:
+        text = "".join(spaced["name"].split()) + " " + text[spaced.start("number"):]
+    match = CHAPTER_LABEL.match(text)
+    return (match[1].casefold(), match[2].casefold()) if match else None
+
+
+def uppercase_heading(text):
+    if not 4 <= len(text) <= 90 or text.rstrip("'’”\")]}").endswith("."):
+        return False
+    if chapter_label(text) or ROMAN.fullmatch(text):
+        return False
+    label = NOTE.match(text)
+    if label and len(label[1] or label[2] or "") < 4:
+        return False
+    letters = [char for char in text if char.isalpha()]
+    if not letters or not all(char.isupper() and "LATIN" in unicodedata.name(char, "") for char in letters):
+        return False
+    if not all(char.isalpha() or char.isdecimal() or char in HEADING_PUNCTUATION for char in text):
+        return False
+    # Short runs of capital letters are indistinguishable from initialisms.
+    words = re.findall(r"(?<!\w)[^\W\d_]+(?!\w)", text)
+    if not words:
+        return False
+    if len(words) > 1:
+        return any(len(word) > 1 for word in words)
+    return len(words[0]) >= 6 and any(
+        char in "AEIOUY" for char in unicodedata.normalize("NFD", words[0])
+    )
 
 
 def section_heading(text):

@@ -4,7 +4,7 @@ from collections import Counter, defaultdict, deque
 from dataclasses import replace
 
 from typbook.domain.models import ParagraphRole
-from typbook.parser.passage import STOP, passage
+from typbook.parser.passage import STOP, page_follows, passage
 from typbook.parser.text import MARKER, NOTE, NOTE_LABEL, NoteRef
 
 INLINE_NOTE = re.compile(
@@ -88,9 +88,15 @@ def endnote_start(line):
     return number is not None and 0 < number < 1000
 
 
+def endnote_margin(lines):
+    starts = Counter(round(line.box.x0) for line in lines if endnote_start(line))
+    return max(starts, key=lambda x: (starts[x], -x), default=None)
+
+
 def endnote_chunks(lines, previous):
     left = min(line.box.x0 for line in lines)
-    if previous and previous.role == ParagraphRole.ENDNOTE:
+    if (previous and previous.role == ParagraphRole.ENDNOTE
+            and previous.lines[-1].page == lines[0].page):
         left = min(left, previous.lines[0].box.x0)
     start = 0
     for i, line in enumerate(lines[1:], 1):
@@ -100,15 +106,21 @@ def endnote_chunks(lines, previous):
     yield lines[start:]
 
 
-def endnote_continuation(previous, line):
+def endnote_continuation(previous, line, transparent=(), margin=None):
     first, tail = previous.lines[0], previous.lines[-1]
     step = line.baseline - tail.baseline
     size = line.size
     same_size = abs(size - tail.size) <= 0.6
-    if line.page == tail.page + 1:
-        indent = line.box.x0 - first.box.x0
-        return (same_size and 2 < indent <= 3 * size
-                and (abs(line.box.x0 - tail.box.x0) <= 2 or not STOP.search(previous.text)))
+    if page_follows(tail.page, line.page, transparent):
+        indent = line.box.x0 - (first.box.x0 if margin is None else margin)
+        tail_indent = tail.box.x0 - first.box.x0
+        unfinished = not STOP.search(previous.text)
+        if not same_size:
+            return False
+        if 2 < indent <= 3 * size:
+            return abs(indent - tail_indent) <= 2 or unfinished
+        return (abs(indent) <= 2 and abs(tail_indent) <= 2 and unfinished
+                and re.match(r"[a-z,;.)\]]", line.text.visible) is not None)
     if line.page != tail.page:
         return False
     if NOTE_LABEL.fullmatch(tail.text.raw):

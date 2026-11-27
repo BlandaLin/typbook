@@ -14,6 +14,7 @@ from typbook.parser.geometry import (
     split_page_start_marks,
 )
 from typbook.parser.native_headings import (
+    FRONT_MATTER,
     INDEX_HEADINGS,
     has_page_locator,
     heading_continuation,
@@ -24,11 +25,13 @@ from typbook.parser.native_headings import (
     outline_key,
     section_after,
     section_heading,
+    uppercase_heading,
 )
 from typbook.parser.native_notes import (
     anchor_detached,
     endnote_chunks,
     endnote_continuation,
+    endnote_margin,
     endnote_start,
     note_number,
     recover_page_note_refs,
@@ -62,7 +65,7 @@ def groups(lines, profile, note_labels):
     return sorted(result, key=lambda group: (group[0].baseline, group[0].box.x0))
 
 
-def role_of(lines, page, profile, toc, section, previous):
+def role_of(lines, page, profile, toc, section, previous, transparent, note_left):
     first = lines[0]
     text = " ".join(line.text.raw for line in lines)
     if first.inset:
@@ -83,7 +86,8 @@ def role_of(lines, page, profile, toc, section, previous):
     if section_heading(name):
         return ParagraphRole.HEADING_2
     if section == ParagraphRole.ENDNOTE and (endnote_start(first) or (
-        previous and previous.role == ParagraphRole.ENDNOTE and endnote_continuation(previous, first)
+        previous and previous.role == ParagraphRole.ENDNOTE
+        and endnote_continuation(previous, first, transparent, margin=note_left)
     )):
         return ParagraphRole.ENDNOTE
     continues_note = (previous and previous.role == ParagraphRole.FOOTNOTE and not STOP.search(previous.text)
@@ -152,10 +156,27 @@ def visual_passages(page):
     return protected
 
 
-def page_passages(page, profile, entries, section, starts=(), *, preceding_note=None, in_index=False):
+def standalone_uppercase(lines, previous, pending, profile):
+    if len(lines) != 1 or not uppercase_heading(lines[0].text.visible):
+        return False
+    line = lines[0]
+    if previous and previous.role in TEXT_ROLES:
+        tail = previous.lines[-1]
+        if tail.block == line.block and not breaks(tail, line, tail.box.x0, profile):
+            return False
+    if pending:
+        head = pending[0][0]
+        if head.block == line.block and not breaks(line, head, line.box.x0, profile):
+            return False
+    return True
+
+
+def page_passages(page, profile, entries, section, starts=(), *, preceding_note=None, in_index=False,
+                  transparent=()):
     toc = {outline_key(title): level for level, title in entries}
     result = []
     note_labels = bottom_note_labels(page, page.lines, profile.size)
+    note_left = endnote_margin(page.lines) if preceding_note else None
     label_atoms = {label.atom for label in note_labels.values()}
     unpaired = [line for line in page.lines if line.atom not in label_atoms]
     unpaired, detached = (unpaired, []) if section == ParagraphRole.ENDNOTE else (
@@ -175,13 +196,14 @@ def page_passages(page, profile, entries, section, starts=(), *, preceding_note=
         in_index = key(outline_chapter).rstrip(":：") in INDEX_HEADINGS
     contents = any(line.text.visible.casefold().strip() in {"contents", "table of contents", "目录"}
                    for line in page.lines)
+    front_matter = key(outline_chapter).rstrip(":：") in FRONT_MATTER
     while pending:
         lines = pending.popleft()
         if visual := protected.get(lines[0].atom):
             result.append(visual)
             continue
         previous = result[-1] if result else preceding_note
-        role = role_of(lines, page, profile, toc, section, previous)
+        role = role_of(lines, page, profile, toc, section, previous, transparent, note_left)
         name = " ".join(line.text.visible for line in lines)
         if (section is None and not in_index and not contents and outline_key(name) not in toc
                 and not section_heading(name) and role not in {
@@ -203,7 +225,7 @@ def page_passages(page, profile, entries, section, starts=(), *, preceding_note=
         if section == ParagraphRole.ENDNOTE and role in TEXT_ROLES | {ParagraphRole.ENDNOTE}:
             lines, *remaining = endnote_chunks(lines, previous)
             pending.extendleft(reversed(remaining))
-            role = role_of(lines, page, profile, toc, section, previous)
+            role = role_of(lines, page, profile, toc, section, previous, transparent, note_left)
         if section is None and pending and pending[0][0].atom not in protected:
             labels, title = lines, pending[0]
             # Small baseline differences can put the right-hand title first.
@@ -223,6 +245,9 @@ def page_passages(page, profile, entries, section, starts=(), *, preceding_note=
             pending.appendleft(lines[1:])
             lines = lines[:1]
         name = " ".join(line.text.visible for line in lines)
+        if (role == ParagraphRole.BODY and section is None and not in_index and not contents and not front_matter
+                and standalone_uppercase(lines, previous, pending, profile)):
+            role = ParagraphRole.HEADING_3
         if role.value.startswith("heading_") and not has_page_locator(lines[-1], pending):
             section = section_after(section, name, role, bookmarked=outline_key(name) in toc)
             in_index = key(name).rstrip(":：") in INDEX_HEADINGS or (

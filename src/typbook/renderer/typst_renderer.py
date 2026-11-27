@@ -81,6 +81,7 @@ class TypstRenderer(BookRenderer):
         font_paths: Sequence[str | Path] = (), strict_fonts: bool = True,
         chapter_seq_indices: Collection[int] | None = None,
         show_toc: bool = False, latin_font: str | None = None,
+        recto: bool = False, colophon: bool = False, colophon_date: str | None = None,
     ) -> RenderResult:
         format, mode = RenderFormat(format), RenderMode(mode)
         if mode == RenderMode.SOURCE and format != RenderFormat.MARKDOWN:
@@ -103,7 +104,7 @@ class TypstRenderer(BookRenderer):
 
         if format == RenderFormat.EPUB:
             _validate_paths([output], database, original)
-            write_epub(manuscript, output, mode=mode)
+            write_epub(manuscript, output, mode=mode, colophon=colophon, colophon_date=colophon_date)
         elif format == RenderFormat.MARKDOWN:
             assets = _asset_outputs(manuscript, output.parent)
             _validate_paths([output, *assets], database, original)
@@ -120,6 +121,7 @@ class TypstRenderer(BookRenderer):
             content = build_typst(
                 manuscript, mode=mode, template_name=template.name,
                 show_toc=show_toc, latin_font=latin_font,
+                recto=recto, colophon=colophon, colophon_date=colophon_date,
             )
             output.parent.mkdir(parents=True, exist_ok=True)
             _write_assets(assets)

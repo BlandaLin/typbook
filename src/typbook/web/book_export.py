@@ -31,6 +31,8 @@ class RenderOptions(BaseModel):
     chapters: list[PositiveInt] | None = None
     toc: bool | None = None
     latin_font: str | None = None
+    recto: bool = False
+    colophon: bool = False
     allow_partial: bool | None = None
     typst_path: str | None = None
     font_paths: list[str] | None = None
@@ -82,6 +84,7 @@ def render(request: Request, book_id: str, options: RenderOptions | None = None)
                     show_toc=prefs["toc"] if options.toc is None else options.toc,
                     latin_font=(options.latin_font if options.latin_font is not None
                                 else prefs["latin_font"]) or None,
+                    recto=options.recto, colophon=options.colophon,
                 )
             output, media_type = _downloadable(result.output_path, options.format)
             export = Export(state.work_dir / export_id, output.name, media_type)

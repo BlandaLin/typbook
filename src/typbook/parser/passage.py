@@ -12,6 +12,10 @@ NOTE_ROLES = {ParagraphRole.FOOTNOTE, ParagraphRole.ENDNOTE}
 TEXT_ROLES = {ParagraphRole.BODY, ParagraphRole.BLOCKQUOTE}
 
 
+def page_follows(previous, current, transparent=()):
+    return current > previous and all(page in transparent for page in range(previous + 1, current))
+
+
 def inline_gap(prev, line):
     gap = line.box.x0 - prev.box.x1
     same_style = prev.family == line.family or (prev.block == line.block and prev.emphasized != line.emphasized)

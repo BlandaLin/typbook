@@ -181,6 +181,8 @@ uv run typbook status .\work\scan.db
 2. OCR 书籍的静态提示词引导模型按历史或学术语境理解明显的识别误差。术语匹配使用小写和去变音符的视图，七字母及以上的单个拉丁词允许一次插入、删除、替换或相邻换位。匹配保留数据库里的原文拼写。
 3. 本地审计标记疑似与注号粘连的年份，例如译文照抄 `19141` 或遗漏应恢复的 `1914`。标记为 `medium`，默认的 `audit --requeue` 只重新排队高等级问题。
 
+v0.7.0 在 PDF 跨页拼段前清理重复边栏水印、通用下载声明和空白页提示，并将分隔页归并到所属章节。跨页引文与尾注保留原有角色，独立的全大写小节标题进入三级标题。
+
 ## 预设与 Prefix Caching
 
 | 预设 | 翻译步骤 | 适用场景 |
@@ -209,10 +211,13 @@ uv run typbook translate .\work\book.db --chapters 3
 
 EPUB 3 由 Typbook 直接生成，包含封面、章节目录和阅读器原生脚注。Markdown 便于校阅，可用 Typora 或 Obsidian 打开。两种格式均只需安装 Typbook。
 
+PDF 与 EPUB 3 均按原顺序呈现注释分节。正文注号和尾注之间存在唯一对应关系时，可双向跳转。正文标题保留上标注号，书前目录使用去除注号的标题。
+
 v0.5.2 从原生 PDF 保全配图、矢量图表和复杂表格的高清快照，也能按 OCR 定位框从扫描页裁图。图中文字被排除在正文抽取之外，附近的图注或表题进入翻译。规整表格按单元格翻译，诗歌保留分行，代码与独立公式原样透传，侧栏单独排版。图片随书存入 SQLite。EPUB 内含图片，Typst 和 Markdown 将引用的图片写到输出旁的 `assets/`。
 
 ```powershell
 uv run typbook render .\work\book.db --format epub --mode bilingual --output .\out\parallel.epub
+uv run typbook render .\work\book.db --format epub --colophon --output .\out\book.epub
 uv run typbook render .\work\book.db --format markdown --mode bilingual --output .\out\parallel.md
 ```
 
@@ -227,10 +232,13 @@ $env:TYPBOOK_FONT_PATH = 'D:\Fonts\SourceHan;D:\Fonts\Noto;D:\Fonts\LXGW'
 typst fonts --font-path D:\Fonts\SourceHan --font-path D:\Fonts\Noto --font-path D:\Fonts\LXGW
 uv run typbook render .\work\book.db --output .\out\book.pdf
 uv run typbook render .\work\book.db --toc --latin-font 'Source Serif 4' --output .\out\book.pdf
+uv run typbook render .\work\book.db --toc --recto --colophon --output .\out\book.pdf
 uv run typbook render .\work\book.db --format typst --mode bilingual --output .\out\parallel.typ
 ```
 
-PDF 和 Typst 源稿均支持 `--toc` 和 `--latin-font`。前者在封面后加入无页眉和页码的两级目录，正文从第 1 页开始。后者将已安装的西文衬线字体加入正文和注释的首选字体，中文引号、破折号和省略号仍使用中文衬线字体。两项默认关闭。
+PDF 和 Typst 源稿均支持 `--toc` 和 `--latin-font`。前者在前辅页加入无页眉和页码的目录，正文从第 1 页开始。后者将已安装的西文衬线字体加入正文和注释的首选字体，中文引号、破折号和省略号仍使用中文衬线字体。
+
+`--recto` 让 Typst 章节从奇数右页开始。`--colophon` 在封面后附一页中文译例与版权信息，适用于 PDF、Typst 源稿和 EPUB 3。两项默认关闭。工作台第 3 步在 PDF 导出区提供「奇数页起章」与「附中文译例版权页」，EPUB 3 导出也可勾选「附中文译例版权页」。
 
 `--font-path` 可重复，提供命令行目录后会使用这份列表。环境变量在 Windows 上用分号分隔，在 Linux 和 macOS 上用冒号分隔。默认校样要求编译成功、PDF 非空，且编译器没有报告未知字体家族，三项通过后才原子替换旧 PDF。试排时可显式加 `--allow-fallback-fonts`，摘要会保留字体警告。
 

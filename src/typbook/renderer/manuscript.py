@@ -2,7 +2,7 @@
 
 import json
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable, Collection
 from dataclasses import dataclass, replace
 from difflib import SequenceMatcher
@@ -75,6 +75,7 @@ class Chapter:
     title: Passage
     paragraphs: tuple[Passage, ...]
     endnotes: tuple[Note, ...]
+    endnote_positions: tuple[int, ...] = ()  # Count of preceding retained passages.
 
 
 @dataclass(frozen=True)
@@ -105,16 +106,21 @@ _CHAPTER_NUMBER = re.compile(
 )
 
 
-def format_inline_notes(
-    text: str, escape: Callable[[str], str], marker: Callable[[re.Match[str]], str],
-) -> str:
-    parts = []
-    start = 0
-    for match in INLINE_NOTE.finditer(text):
-        parts.extend((escape(text[start:match.start()]), marker(match)))
-        start = match.end()
-    parts.append(escape(text[start:]))
-    return "".join(parts)
+def strip_title_notes(text: str) -> str:
+    return INLINE_NOTE.sub("", text).strip()
+
+
+def _preserve_heading_notes(text: TextPair) -> TextPair:
+    if text.source == text.target:
+        return text
+    found = Counter(INLINE_NOTE.findall(text.target))
+    missing = []
+    for match in INLINE_NOTE.finditer(text.source):
+        if found[match[1]]:
+            found[match[1]] -= 1
+        else:
+            missing.append(match[0])
+    return TextPair(text.source, text.target + "".join(missing))
 
 
 def _split_note(text: str) -> tuple[str, str, str]:
@@ -229,9 +235,10 @@ def _assemble_chapter(
         for host_id, offset in positions:
             references[host_id].append(Reference(offset, key[1], note))
 
-    paragraphs, opening_refs = [], []
+    paragraphs, opening_refs, endnote_positions = [], [], []
     for row, text in rows:
         if row.role == ParagraphRole.ENDNOTE:
+            endnote_positions.append(len(paragraphs))
             continue
         if row.role == ParagraphRole.FOOTNOTE and row.id not in footnotes:
             continue
@@ -247,6 +254,8 @@ def _assemble_chapter(
         )
         if not target_grid or not source_grid.same_shape(target_grid):
             target_grid = source_grid
+        if row.role.startswith("heading_"):
+            text = _preserve_heading_notes(text)
         paragraphs.append(Passage(
             row.role, text, refs, footnotes.get(row.id),
             asset=assets.get(row.asset_sha256 or ""), source_table=source_grid,
@@ -271,7 +280,9 @@ def _assemble_chapter(
     if not title_src and paragraphs and paragraphs[0].role == ParagraphRole.HEADING_1:
         heading = paragraphs.pop(0)
         title = replace(heading, text=TextPair(heading.text.source, title_tgt or heading.text.target))
-    return Chapter(title, tuple(paragraphs), tuple(endnotes))
+        endnote_positions = [max(position - 1, 0) for position in endnote_positions]
+    title = replace(title, text=_preserve_heading_notes(title.text))
+    return Chapter(title, tuple(paragraphs), tuple(endnotes), tuple(endnote_positions))
 
 
 def read_manuscript(

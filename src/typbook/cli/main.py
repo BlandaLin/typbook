@@ -304,6 +304,12 @@ def render(
     latin_font: Annotated[
         str | None, typer.Option(help="Preferred Western serif font for the Typst edition.")
     ] = None,
+    recto: Annotated[
+        bool, typer.Option("--recto", help="Start Typst chapters on odd-numbered pages.")
+    ] = False,
+    colophon: Annotated[
+        bool, typer.Option("--colophon", help="Add the Chinese edition information page.")
+    ] = False,
     book: BookOption = None,
 ) -> None:
     """Export a book to PDF, EPUB 3, portable Typst source, or Markdown."""
@@ -314,6 +320,7 @@ def render(
             format=format, mode=mode, font_paths=font_path or (), typst=typst,
             allow_partial=allow_partial, strict_fonts=not allow_fallback_fonts,
             chapter_seq_indices=seq, show_toc=toc, latin_font=latin_font,
+            recto=recto, colophon=colophon,
         )
     table = Table(title=Text(record.approved_title or record.title))
     table.add_column("Metric")

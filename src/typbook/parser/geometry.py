@@ -87,6 +87,7 @@ class Page:
     pua: Counter = field(default_factory=Counter)
     replacements: int = 0
     raw_characters: int = 0
+    cleaned_empty: bool = False
 
 
 def page_numbers(doc, pages):
@@ -254,7 +255,7 @@ def describe_page(page, cover=False):
     effective = sum(c.isalnum() for line in page.lines for c in line.text.visible)
     if cover:
         kind = "cover"
-    elif page.lines or (page.raw_characters and not page.images and not page.drawings):
+    elif page.lines or (page.raw_characters and not page.cleaned_empty and not page.images and not page.drawings):
         kind = "body"
     elif page.image_ratio >= 0.90:
         # A full-page raster alone is not evidence of an exempt illustration.
