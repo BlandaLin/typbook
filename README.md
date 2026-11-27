@@ -117,9 +117,9 @@ uv run typbook translate .\work\book.db --base-url https://openrouter.ai/api/v1 
 
 ### Anthropic 原生 Messages 与提示词缓存
 
-默认的 `--provider auto` 在端点属于 `anthropic.com`，或未配置端点且快译或润色模型名以 `claude-` 开头时，使用 `https://api.anthropic.com/v1/messages`。显式配置 OpenRouter 或本地兼容网关时，自动模式沿用 OpenAI 兼容协议。可用 `--provider anthropic`、`--provider openai` 或 `TYPBOOK_PROVIDER` 固定协议。Anthropic 密钥依次取自 `--api-key`、`TYPBOOK_API_KEY` 和 `ANTHROPIC_API_KEY`。
+默认的 `--provider auto` 在端点属于 `anthropic.com`，或未配置端点且主连接的模型名以 `claude-` 开头时，使用 `https://api.anthropic.com/v1/messages`。显式配置 OpenRouter 或本地兼容网关时，自动模式沿用 OpenAI 兼容协议。可用 `--provider anthropic`、`--provider openai` 或 `TYPBOOK_PROVIDER` 固定协议。Anthropic 主连接的密钥依次取自 `--api-key`、`TYPBOOK_API_KEY` 和 `ANTHROPIC_API_KEY`。
 
-`--dry-run` 离线显示生效的协议和完整端点。Anthropic 请求在静态 system 内容块结尾设置 `ephemeral` 缓存断点。`--max-tokens` 默认 8192，也可用 `TYPBOOK_MAX_TOKENS` 设置。Literary 预设在同一端点调用两个模型槽位，请为两个槽位填写该端点支持的模型。
+`--dry-run` 离线显示生效的协议和完整端点。Anthropic 请求在静态 system 内容块结尾设置 `ephemeral` 缓存断点。`--max-tokens` 默认 8192，也可用 `TYPBOOK_MAX_TOKENS` 设置。Literary 预设默认复用主连接，`--smart-model` 为润色模型。
 
 ```powershell
 uv run typbook translate .\work\book.db --fast-model claude-sonnet-4-5 --dry-run
@@ -129,6 +129,23 @@ uv run typbook translate .\work\book.db --preset literary --fast-model claude-so
 ```
 
 Sonnet 4.5、Opus 4.5 和 Haiku 4.5 的内置参考费率将缓存读取按普通输入费率的 0.1 倍计费，写入按 1.25 倍计费。自定义费率可通过 `cache_write_per_m` 指定每百万写入 token 的美元价格，省略时按普通输入费率计算。离线预算按完整 system 块的首次写入及后续复用估计，实际读写量以服务端返回为准。
+
+### 独立润色槽位
+
+Literary 可用 DeepSeek 初译、Anthropic Messages 润色。先通过 `--dry-run` 核对两个槽位的协议、端点与润色模型，再用相同配置执行翻译。
+
+```powershell
+$env:DEEPSEEK_API_KEY = Read-Host 'DeepSeek API key' -MaskInput
+$env:TYPBOOK_POLISH_API_KEY = Read-Host 'Anthropic API key' -MaskInput
+$polish = @('--polish-provider', 'anthropic', '--polish-model', 'claude-sonnet-4-5')
+uv run typbook translate .\work\book.db --preset literary @polish --dry-run
+uv run typbook estimate .\work\book.db --preset literary @polish
+uv run typbook translate .\work\book.db --preset literary @polish --max-cost-usd 5
+```
+
+`--polish-provider`、`--polish-base-url`、`--polish-api-key`、`--polish-model` 和 `--polish-reasoning` 分别支持同名的 `TYPBOOK_POLISH_*` 环境变量。`--polish-model` 优先于 `--smart-model`。配置 Gemini 或本地润色服务时，填写其 OpenAI 兼容地址和模型。工作台可在「独立润色槽位」配置连接，密钥仅存于当前进程的内存。两个槽位按各自模型和缓存计费，共用本次运行的总费用阈值。
+
+`--polish-reasoning` 默认 `low`，也可选 `off` 或 `default`。推理控制只发往支持该控制的模型及端点。两阶段使用相同的推理模型时，预演和工作台会提醒自审与费用风险。
 
 ## 从扫描 PDF 到译稿
 
@@ -191,9 +208,23 @@ v0.7.0 在 PDF 跨页拼段前清理重复边栏水印、通用下载声明和�
 | `balanced`（默认） | 准备全书文体与术语候选、生成章摘要，再由快速模型初译 | 需要跨章术语与风格一致的译稿 |
 | `literary` | 在 balanced 流程上增加智能模型逐批润色 | 准备交付、需要打磨行文的译稿 |
 
-Balanced 和 Literary 将书级规则、核定书名和已批准的全局术语按固定顺序编码，接着追加章摘要，最后放本批段落和局部术语。同书、同章的请求因此具有相同的起始内容，服务端可复用已缓存的前缀。离线估算按模型从冷缓存起算，实际命中与未命中 token 取自服务端响应并记录在 SQLite 中。通过 `typbook glossary` 可审阅候选术语。[DeepSeek 上下文缓存](https://api-docs.deepseek.com/guides/kv_cache/)
+Balanced 和 Literary 将书级规则、核定书名和已批准的全局术语按固定顺序编码，接着追加章摘要，最后放本批段落。同书、同章的同阶段请求因此具有相同的起始内容，服务端可复用已缓存的前缀。离线估算按槽位和模型从冷缓存起算，实际命中与未命中 token 取自服务端响应并记录在 SQLite 中。[DeepSeek 上下文缓存](https://api-docs.deepseek.com/guides/kv_cache/)
+
+Literary 按段落角色区分学术正文、史料引文、诗歌和图表等语域。尾注默认保留初译，有需要时可用 `--polish-endnotes` 纳入润色。参考文献始终跳过润色。检测到字母编号的附录系列时，静态提示词会锁定字母序号，例如 `Appendix I` 对应「附录 I」。
 
 并发初译和润色时，每章先完成并保存该阶段的首批结果，为后续并发批次预热前缀缓存。用 `--concurrency 1` 可串行翻译并保留跨批尾句锚点。`--max-cost-usd` 达到阈值后，已派发的批次仍会完成并保存，最终费用可能超过阈值。
+
+## 离线扫描与交换术语表
+
+`typbook glossary scan` 从全书活跃段落提取高频专名和多词短语，合并常见拼写变体，并排除已锁定的词条。候选按频次排序，附覆盖段落数和原文摘录。扫描不调用翻译 API，可以在初译前运行。
+
+```powershell
+uv run typbook glossary scan .\work\book.db --min-freq 3 --limit 150 --export .\work\candidates.csv
+uv run typbook glossary import .\work\book.db .\work\reviewed.csv --approve
+uv run typbook glossary export .\work\book.db .\work\glossary.json
+```
+
+编辑候选表的 `term_zh` 列后可导入锁定。CSV 支持 `term_src,term_zh,category,note`，也可用 `term_tgt` 作为译名列。JSON 使用同名字段的对象数组。省略 `--approve` 可先导入待审词条。工作台第 2 步也支持扫描、导入和导出。
 
 ## 本地译文质检
 

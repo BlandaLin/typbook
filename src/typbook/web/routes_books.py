@@ -12,7 +12,7 @@ from starlette.datastructures import UploadFile
 from typbook.domain.models import ModelPricing, ModelSlotConfig, PresetName
 from typbook.storage.db import connect
 from typbook.storage.repository import BookRepository
-from typbook.translator.client import TranslationProvider, resolve_route
+from typbook.translator.polish import SAME_REASONING_MODEL_WARNING, same_reasoning_model
 from typbook.translator.pricing import estimate_book
 from typbook.web.book_catalog import (
     book_summary,
@@ -22,6 +22,7 @@ from typbook.web.book_catalog import (
 )
 from typbook.web.book_ingest import IngestOptions, ingest
 from typbook.web.state import PROVIDERS, Provider
+from typbook.web.translation_settings import translation_routes
 
 router = APIRouter()
 RASTER_TYPES = {"image/jpeg", "image/png", "image/gif", "image/webp"}
@@ -38,6 +39,7 @@ class EstimateOptions(BaseModel):
     preset: PresetName | None = None
     chapters: list[PositiveInt] | None = None
     translate_references: bool = False
+    polish_endnotes: bool = False
     retry_failed: bool = False
     retranslate: bool = True
     fast_model: str | None = Field(default=None, min_length=1)
@@ -148,26 +150,39 @@ def estimate(request: Request, book_id: str, options: EstimateOptions | None = N
     smart_model = options.smart_model or defaults["smart_model"] or fast_model
     if not fast_model:
         raise HTTPException(422, "Configure a fast model for the selected provider")
-    transport = TranslationProvider.ANTHROPIC if provider == "anthropic" else TranslationProvider.OPENAI
-    resolve_route(provider=transport, base_url=options.base_url or defaults["base_url"])
+    slots = ModelSlotConfig(
+        fast_model=fast_model, smart_model=smart_model, polish_model=prefs["polish_model"] or None,
+    )
+    routes = translation_routes(
+        prefs, provider=provider, base_url=options.base_url or defaults["base_url"],
+        polish_model=slots.effective_polish_model,
+    )
+    independent = routes.independent_endpoint or state.config.polish_credential(routes) is not None
     rates = {rate.model: rate for rate in options.pricing}
     if len(rates) != len(options.pricing):
         raise HTTPException(422, "Each model needs a single pricing entry")
     with connect(path, read_only=True) as connection:
         estimates = estimate_book(
             BookRepository(connection), book.id, pricing=rates,
-            slots=ModelSlotConfig(fast_model=fast_model, smart_model=smart_model),
+            slots=slots,
             chapter_seq_indices=options.chapters, preset=options.preset,
             translate_references=options.translate_references, retranslate=options.retranslate,
-            retry_failed=options.retry_failed,
-            anthropic_cache=transport == TranslationProvider.ANTHROPIC,
+            retry_failed=options.retry_failed, polish_endnotes=options.polish_endnotes,
+            **routes.estimate_options(independent_polish=independent),
         )
+    literary = any(item.preset == PresetName.LITERARY for item in estimates)
     return {
         "estimates": [
             {**item.model_dump(), "requests": item.requests, "total_tokens": item.total_tokens}
             for item in estimates
         ],
         "unpriced_models": sorted({model for item in estimates for model in item.unpriced_models}),
+        "translation_route": {"provider": routes.provider, "endpoint": str(routes.endpoint)},
+        "polish_route": {
+            "provider": routes.polish_provider, "endpoint": str(routes.polish_endpoint),
+            "model": slots.effective_polish_model, "independent": independent,
+        } if literary else None,
+        "polish_warning": SAME_REASONING_MODEL_WARNING if literary and same_reasoning_model(slots) else "",
         "offline": True,
     }
 

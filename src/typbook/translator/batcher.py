@@ -9,7 +9,7 @@ from typbook.domain.errors import BatchAlignmentError
 from typbook.domain.models import ParagraphRecord, ParagraphRole
 from typbook.translator.prompts import (
     BATCH_DRAFT_INSTRUCTIONS,
-    BATCH_POLISH_INSTRUCTIONS,
+    BATCH_POLISH_REQUEST,
     SINGLE_DRAFT_INSTRUCTIONS,
     SINGLE_POLISH_INSTRUCTIONS,
 )
@@ -101,15 +101,12 @@ def batch_prompt(batch, *, polish=False, terms=(), anchor=None):
     if single:
         parts = [SINGLE_POLISH_INSTRUCTIONS if polish else SINGLE_DRAFT_INSTRUCTIONS]
     else:
-        parts = [BATCH_POLISH_INSTRUCTIONS if polish else BATCH_DRAFT_INSTRUCTIONS]
+        parts = [BATCH_POLISH_REQUEST if polish else BATCH_DRAFT_INSTRUCTIONS]
     parts.extend(_prompt_context((p.source_text for p in batch), terms, anchor))
-    if single:
-        paragraph = batch[0]
-        if paragraph.role == ParagraphRole.VERSE:
-            parts.append("逐行翻译，每行与原文一一对应。严格保留换行和空行，禁止合并或增删行。")
-        parts.append("原文\n" + paragraph.source_text)
-        if polish:
-            parts.append("初译\n" + paragraph.text_draft)
+    if single and batch[0].role == ParagraphRole.VERSE:
+        parts.append("逐行处理，每行与原文一一对应。严格保留换行和空行，禁止合并或增删行。")
+    if single and not polish:
+        parts.append("原文\n" + batch[0].source_text)
     else:
         parts.append(encode_batch(batch, polish=polish))
     return "\n".join(parts)
@@ -149,10 +146,12 @@ def unfence(content):
     return match["body"].strip() if match and match.end() == len(content) else content
 
 
-def parse_single(content):
+def parse_single(content, paragraph_id=None):
     value = unfence(content)
     if not value:
         raise BatchAlignmentError("Empty single-paragraph translation")
+    if paragraph_id is not None and re.match(r"<p(?=\s|>)", value):
+        return parse_batch(value, [paragraph_id])[paragraph_id]
     return value
 
 

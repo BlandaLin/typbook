@@ -77,15 +77,18 @@ class Fake:
             stage = "title"
             content = "```text\n河流与城市\n```"
         elif user.startswith((SINGLE_DRAFT_INSTRUCTIONS, SINGLE_POLISH_INSTRUCTIONS)):
-            assert '<p id=' not in user
             sources = {
                 "A river ran east.": "p1",
                 "The rain stopped.": "p2",
                 "They left the city.": "p3",
             }
-            source = user.split("\n原文\n", 1)[1].split("\n初译\n", 1)[0]
-            ids = [sources[source]]
             stage = "polish" if user.startswith(SINGLE_POLISH_INSTRUCTIONS) else "draft"
+            if stage == "polish":
+                source = ET.fromstring(user[user.index("<p id="):]).findtext("src")
+            else:
+                assert '<p id=' not in user
+                source = user.split("\n原文\n", 1)[1]
+            ids = [sources[source]]
             text = "润 译..." if stage == "polish" else "初 译..."
             content = "```\n```" if ids[0] == self.bad else f" ~~~text/plain\r\n {text}\r\n~~~ "
         else:
@@ -377,7 +380,9 @@ def test_batch_translation_round_trip_and_single_plain_text(repo, book):
                 assert user.endswith("They left the city.") and '<p id=' not in user
                 content = "  原样 < 保留 > &  "
             elif user.startswith(SINGLE_POLISH_INSTRUCTIONS):
-                assert user.endswith("初译\n原样 < 保留 > &") and '<p id=' not in user
+                paragraph = ET.fromstring(user[user.index("<p id="):])
+                assert paragraph.attrib == {"id": "p3", "role": "body"}
+                assert paragraph.findtext("draft") == "原样 < 保留 > &"
                 content = "  原样 < 定稿 > &  "
             else:
                 xml = ET.fromstring("<batch>" + user[user.index("<p id=") :] + "</batch>")

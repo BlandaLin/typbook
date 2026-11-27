@@ -9,7 +9,13 @@ import httpx
 from typbook.domain.errors import TypbookError
 from typbook.http_api import token_count
 from typbook.translator.batcher import strip_thinking
-from typbook.translator.client import ChatHTTPClient, ChatMessage, LLMResponse, resolve_route
+from typbook.translator.client import (
+    ChatHTTPClient,
+    ChatMessage,
+    LLMResponse,
+    polish_vendor_key_env,
+    resolve_route,
+)
 
 DEFAULT_MAX_TOKENS = 8192
 
@@ -25,16 +31,23 @@ class AnthropicClient(ChatHTTPClient):
         timeout: float = 120.0,
         sleep=time.sleep,
         concurrency: int = 3,
+        use_main_key_env: bool = True,
     ):
         if max_tokens < 1:
             raise ValueError("Max output tokens must be positive")
-        _, endpoint = resolve_route(provider="anthropic", base_url=base_url)
+        provider, endpoint = resolve_route(
+            provider="anthropic", base_url=base_url, use_env_base_url=use_main_key_env
+        )
+        native_key = polish_vendor_key_env(provider, endpoint)
         super().__init__(
             endpoint=endpoint,
             api_key=api_key,
-            key_env=("TYPBOOK_API_KEY", "ANTHROPIC_API_KEY"),
+            key_env=("TYPBOOK_API_KEY", "ANTHROPIC_API_KEY") if use_main_key_env
+            else ((native_key,) if native_key else ()),
             key_header=lambda key: {"x-api-key": key},
             headers={"anthropic-version": "2023-06-01", "Content-Type": "application/json"},
+            key_hint="Specify --api-key or configure TYPBOOK_API_KEY" if use_main_key_env
+            else "Specify --polish-api-key or configure TYPBOOK_POLISH_API_KEY",
             transport=transport,
             timeout=timeout,
             sleep=sleep,

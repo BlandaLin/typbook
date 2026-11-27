@@ -4,12 +4,20 @@ from time import perf_counter
 from typing import Annotated
 
 import typer
-from pydantic import TypeAdapter, ValidationError
 from rich.console import Console, Group
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
+from typbook.cli.audit import audit
+from typbook.cli.book_scope import (
+    BookOption,
+    ChapterSelection,
+    chapters,
+    selected_book,
+    selected_chapter_indices,
+    skip_chapter,
+)
 from typbook.cli.common import (
     DatabaseArgument,
     DatabaseOption,
@@ -19,38 +27,23 @@ from typbook.cli.common import (
     page_range,
     print_unpriced_models,
 )
+from typbook.cli.estimate import estimate
+from typbook.cli.glossary import app as glossary_app
 from typbook.cli.ocr import ocr
-from typbook.cli.translation import (
-    BookOption,
-    ChapterSelection,
-    ChatBaseUrlOption,
-    FastModelOption,
-    ProviderOption,
-    SmartModelOption,
-    TranslateReferencesOption,
-    audit,
-    chapters,
-    glossary,
-    selected_book,
-    selected_chapter_indices,
-    skip_chapter,
-    translate,
-)
+from typbook.cli.translation import translate
 from typbook.domain.errors import ScanOnlyPdfError, TypbookError
-from typbook.domain.models import ModelPricing, ModelSlotConfig
 from typbook.parser.markdown_parser import MarkdownBookParser
 from typbook.parser.pymupdf_parser import PyMuPDFBookParser
 from typbook.renderer.base import RenderFormat, RenderMode
 from typbook.renderer.typst_renderer import TypstRenderer
 from typbook.storage.db import connect, init_db
 from typbook.storage.repository import BookRepository
-from typbook.translator.client import TranslationProvider, resolve_route
-from typbook.translator.pricing import estimate_book
 
 app = typer.Typer(
     help="Parse, translate, and typeset books through a local SQLite IR.",
     no_args_is_help=True,
     add_completion=False,
+    pretty_exceptions_show_locals=False,
 )
 console = Console()
 
@@ -129,81 +122,6 @@ def status(db_path: Path) -> None:
             print_unpriced_models(repo.unpriced_models(book.id))
 
 
-@app.command()
-def estimate(
-    db_path: Path,
-    pricing: Annotated[
-        Path | None, typer.Option(help="Local JSON array of ModelPricing overrides.")
-    ] = None,
-    fast_model: FastModelOption = None,
-    smart_model: SmartModelOption = None,
-    base_url: ChatBaseUrlOption = None,
-    provider: ProviderOption = TranslationProvider.AUTO,
-    translate_references: TranslateReferencesOption = False,
-) -> None:
-    """Compare three offline whole-book budgets using the configured model slots."""
-    with cli_errors(), connect(db_path) as db:
-        slots = ModelSlotConfig.from_env(fast_model=fast_model, smart_model=smart_model)
-        active_provider, _ = resolve_route(
-            provider=provider, base_url=base_url,
-            fast_model=slots.fast_model, smart_model=slots.smart_model,
-        )
-        anthropic = active_provider == TranslationProvider.ANTHROPIC
-        rates = {}
-        if pricing is not None:
-            try:
-                entries = TypeAdapter(list[ModelPricing]).validate_json(pricing.read_bytes())
-            except ValidationError as exc:
-                raise ValueError(f"Invalid pricing file {pricing}: {exc}") from exc
-            rates = {rate.model: rate for rate in entries}
-            if len(rates) != len(entries):
-                raise ValueError("Duplicate model in pricing file")
-        db.execute("BEGIN")
-        repo = BookRepository(db)
-        books = repo.list_books()
-        if not books:
-            console.print("No books in the database.")
-            return
-        unpriced_models = set()
-        for book in books:
-            table = Table(
-                "Preset",
-                "In hit",
-                "In miss",
-                *(("In write",) if anthropic else ()),
-                "Out",
-                "Total",
-                "USD",
-                title=Text(f"{book.title} · Offline dry-run"),
-                title_justify="left",
-            )
-            for item in estimate_book(
-                repo,
-                book.id,
-                pricing=rates,
-                slots=slots,
-                retranslate=True,
-                translate_references=translate_references,
-                anthropic_cache=anthropic,
-            ):
-                unpriced_models.update(item.unpriced_models)
-                table.add_row(
-                    item.preset.value.title(),
-                    str(item.input_cache_hit_tokens),
-                    str(item.input_cache_miss_tokens),
-                    *((str(item.input_cache_write_tokens),) if anthropic else ()),
-                    str(item.output_tokens),
-                    str(item.total_tokens),
-                    f"{item.cost_usd:.8f}",
-                )
-            console.print(table)
-        print_unpriced_models(unpriced_models)
-        console.print("Eco uses a fast draft. Balanced adds preparation. Literary also polishes.")
-        omitted = "skipped paragraphs" if translate_references else "skipped paragraphs and references"
-        console.print(f"Full book except {omitted}. Cache starts cold per model.")
-        console.print("Token planning margin ±30%. Actual reuse and output length may vary.")
-
-
 @app.command(no_args_is_help=True)
 def parse(
     input_path: Path,
@@ -273,8 +191,9 @@ def parse(
 
 app.command()(chapters)
 app.command()(skip_chapter)
-app.command()(glossary)
+app.add_typer(glossary_app, name="glossary")
 app.command()(audit)
+app.command()(estimate)
 app.command()(translate)
 app.command(no_args_is_help=True)(ocr)
 

@@ -72,6 +72,8 @@ CREATE TABLE IF NOT EXISTS glossary_terms (
     sort_key TEXT NOT NULL,
     approved INTEGER NOT NULL CHECK (approved IN (0,1)),
     local_context TEXT NOT NULL,
+    category TEXT NOT NULL DEFAULT '',
+    note TEXT NOT NULL DEFAULT '',
     UNIQUE (book_id, term_src, local_context)
 );
 CREATE INDEX IF NOT EXISTS glossary_approved ON glossary_terms(book_id, approved, sort_key, term_src);

@@ -1,24 +1,32 @@
 """Book work, glossary review, and resumable job telemetry endpoints."""
 
+from contextlib import nullcontext
+from dataclasses import asdict
 from decimal import Decimal
 from functools import partial
-from typing import Annotated
+from pathlib import PurePath
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import Response, StreamingResponse
 from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
     PositiveInt,
     StringConstraints,
+    TypeAdapter,
     model_validator,
 )
+from starlette.datastructures import UploadFile
 
 from typbook.domain.errors import StorageError, TypbookError
 from typbook.domain.models import GlossaryTerm, ParagraphStatus, PresetName, SourceType
 from typbook.storage.db import connect
+from typbook.storage.glossary import parse_glossary, read_glossary, write_glossary
 from typbook.storage.repository import BookRepository
+from typbook.translator.term_cluster import add_pending_terms, scan_book_terms
 from typbook.web.book_catalog import find_book
 from typbook.web.job_workers import run_ocr_job, run_translation, validate_ocr_source
 
@@ -46,6 +54,7 @@ class TranslateOptions(PrepOptions):
     retry_failed: bool = False
     retranslate: bool = False
     require_approved_glossary: bool = False
+    polish_endnotes: bool = False
 
 
 class OCROptions(_Options):
@@ -80,6 +89,14 @@ class TermPatch(BaseModel):
     local_context: str | None = Field(default=None, max_length=1500)
     sort_key: str | None = Field(default=None, max_length=500)
     approved: bool | None = None
+
+
+class TermScan(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    min_freq: PositiveInt = 3
+    limit: PositiveInt = 150
+    add_pending: bool = False
 
 
 def _start(request, book_id, kind, options):
@@ -185,6 +202,8 @@ def list_glossary(book_id: str, request: Request):
 
 
 def _save_term(repo, term):
+    if term.approved and not term.term_tgt.strip():
+        raise HTTPException(422, "Provide a translation before approving a term")
     if any(
         other.id != term.id and (other.term_src, other.local_context) == (term.term_src, term.local_context)
         for other in repo.list_glossary_terms(term.book_id)
@@ -230,3 +249,61 @@ def approve_glossary(book_id: str, request: Request):
     with state.jobs.writer(path), connect(path) as db:
         count = BookRepository(db).approve_glossary_terms(record.id, approve_all=True)
     return {"approved_count": count}
+
+
+@router.post("/api/books/{book_id}/glossary/scan")
+def scan_glossary(book_id: str, request: Request, options: TermScan | None = None):
+    options = options or TermScan()
+    state = request.app.state.workbench
+    path, record = find_book(state, book_id)
+    writer = state.jobs.writer(path) if options.add_pending else nullcontext()
+    with writer, connect(path, read_only=not options.add_pending) as db:
+        repo = BookRepository(db)
+        candidates = scan_book_terms(repo, record.id, min_freq=options.min_freq, limit=options.limit)
+        added = add_pending_terms(repo, record.id, candidates) if options.add_pending else 0
+    return {"candidates": [asdict(candidate) for candidate in candidates], "added_count": added}
+
+
+def _store_import(state, book_id, data, format, approve):
+    path, record = find_book(state, book_id)
+    entries = parse_glossary(data) if format is None else read_glossary(data, format)
+    with state.jobs.writer(path), connect(path) as db:
+        count = BookRepository(db).import_glossary_terms(record.id, entries, approve=approve)
+    return {"imported_count": count}
+
+
+@router.post("/api/books/{book_id}/glossary/import")
+async def import_glossary(book_id: str, request: Request, approve: bool | None = None):
+    state = request.app.state.workbench
+    content_type = request.headers.get("content-type", "").split(";", 1)[0].lower()
+    format = None
+    try:
+        if content_type == "multipart/form-data":
+            async with request.form() as form:
+                upload = form.get("file")
+                if not isinstance(upload, UploadFile):
+                    raise HTTPException(422, "Upload a CSV or JSON glossary file")
+                format = PurePath(upload.filename or "").suffix.lower().lstrip(".")
+                data = await upload.read()
+                requested = form.get("approve", False)
+        else:
+            data = await request.json()
+            requested = False
+            if isinstance(data, dict):
+                requested = data.get("approve", False)
+                data = data.get("terms")
+        approved = approve if approve is not None else TypeAdapter(bool).validate_python(requested)
+        return await run_in_threadpool(_store_import, state, book_id, data, format, approved)
+    except ValueError:
+        raise HTTPException(422, "Invalid CSV or JSON glossary data") from None
+
+
+@router.get("/api/books/{book_id}/glossary/export")
+def export_glossary(book_id: str, request: Request, format: Literal["csv", "json"] = "csv"):
+    path, record = find_book(request.app.state.workbench, book_id)
+    with connect(path, read_only=True) as db:
+        data = write_glossary(BookRepository(db).list_glossary_terms(record.id), format)
+    return Response(
+        data, media_type="text/csv" if format == "csv" else "application/json",
+        headers={"Content-Disposition": f'attachment; filename="glossary.{format}"'},
+    )

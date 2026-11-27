@@ -24,6 +24,7 @@ from typbook.domain.models import (
 )
 from typbook.parser.base import ParseDiagnostics, ParseResult
 from typbook.storage.db import connect, init_db
+from typbook.storage.glossary import GlossaryEntry
 from typbook.storage.repository import BookRepository
 
 TABLES = {
@@ -108,6 +109,28 @@ def test_run_cache_writes_are_persisted_and_counted_in_input_usage(repo, book):
     assert usage.total_tokens == 9
     assert usage.cache_hit_rate == 0.25
     assert usage.cost_usd == Decimal("0.000001234")
+
+
+def test_glossary_metadata_migrates_and_locked_terms_survive_import(db_path, repo, book):
+    locked = GlossaryTerm(book_id=book.id, term_src="Assembly", term_tgt="议会", approved=True)
+    repo.save_term(locked)
+    with repo.db:
+        repo.db.execute("ALTER TABLE glossary_terms DROP COLUMN category")
+        repo.db.execute("ALTER TABLE glossary_terms DROP COLUMN note")
+
+    with connect(db_path, read_only=True) as db:
+        assert BookRepository(db).approved_terms(book.id) == [locked]
+
+    entries = [GlossaryEntry("Assembly", "集会"), GlossaryEntry("Committee", "", note="Candidate")]
+    with connect(db_path) as db:
+        upgraded = BookRepository(db)
+        assert upgraded.import_glossary_terms(book.id, entries) == 1
+        assert upgraded.approve_glossary_terms(book.id, approve_all=True) == 1
+        assert upgraded.approved_terms(book.id) == [locked]
+        assert upgraded.list_glossary_terms(book.id)[1].note == "Candidate"
+        with pytest.raises(ValueError, match="translation is required"):
+            upgraded.import_glossary_terms(book.id, entries, approve=True)
+        assert upgraded.approved_terms(book.id) == [locked]
 
 
 @pytest.mark.parametrize("role", [ParagraphRole.REFERENCE, ParagraphRole.DIVIDER])

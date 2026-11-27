@@ -80,14 +80,21 @@ class BookProfile(Value):
 class ModelSlotConfig(Value):
     fast_model: Name = "deepseek-chat"
     smart_model: Name = "deepseek-chat"
+    polish_model: Name | None = None
+
+    @property
+    def effective_polish_model(self) -> str:
+        return self.polish_model or self.smart_model
 
     @classmethod
     def from_env(
         cls, *, fast_model: str | None = None, smart_model: str | None = None,
+        polish_model: str | None = None,
     ) -> "ModelSlotConfig":
         values = {
             "fast_model": os.getenv("TYPBOOK_FAST_MODEL") if fast_model is None else fast_model,
             "smart_model": os.getenv("TYPBOOK_SMART_MODEL") if smart_model is None else smart_model,
+            "polish_model": os.getenv("TYPBOOK_POLISH_MODEL") if polish_model is None else polish_model,
         }
         return cls(**{field: value for field, value in values.items() if value is not None})
 
@@ -250,10 +257,18 @@ class ChapterStats(Value):
 class GlossaryTerm(Record):
     book_id: Name
     term_src: Name
-    term_tgt: Name
+    term_tgt: str
     sort_key: str = ""
     approved: bool = False
     local_context: str = ""
+    category: str = ""
+    note: str = ""
+
+    @model_validator(mode="after")
+    def approved_translation(self) -> "GlossaryTerm":
+        if self.approved and not self.term_tgt:
+            raise ValueError("An approved term requires a translation")
+        return self
 
 
 class TokenUsage(Value):

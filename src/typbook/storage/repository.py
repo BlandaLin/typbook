@@ -14,13 +14,13 @@ from typbook.domain.models import (
     BookUsage,
     ChapterRecord,
     CleanAuditRecord,
-    GlossaryTerm,
     ParagraphRecord,
     ParagraphStatus,
     PresetName,
     SourceType,
     TranslationRunRecord,
 )
+from typbook.storage.glossary import GlossaryRepositoryMixin
 from typbook.storage.ocr import OCRRepositoryMixin
 from typbook.storage.translation import STATUS_FOR_COUNTS, TranslationRepositoryMixin
 
@@ -49,7 +49,7 @@ INSERT_ASSET = """INSERT INTO assets
     ON CONFLICT(book_id,sha256) DO NOTHING"""
 
 
-class BookRepository(OCRRepositoryMixin, TranslationRepositoryMixin):
+class BookRepository(OCRRepositoryMixin, TranslationRepositoryMixin, GlossaryRepositoryMixin):
     """Each write method commits atomically. The caller owns the connection."""
 
     def __init__(self, db: sqlite3.Connection):
@@ -247,22 +247,6 @@ class BookRepository(OCRRepositoryMixin, TranslationRepositoryMixin):
             if count != len(ids):
                 raise StorageError("Reset includes an unknown paragraph ID")
             return count
-
-    def save_term(self, term: GlossaryTerm) -> None:
-        with self.atomic():
-            self.db.execute(
-                """INSERT INTO glossary_terms (id,book_id,term_src,term_tgt,sort_key,approved,local_context)
-                   VALUES (:id,:book_id,:term_src,:term_tgt,:sort_key,:approved,:local_context)
-                   ON CONFLICT(id) DO UPDATE SET term_src=excluded.term_src, term_tgt=excluded.term_tgt,
-                   sort_key=excluded.sort_key, approved=excluded.approved, local_context=excluded.local_context
-                   WHERE glossary_terms.book_id=excluded.book_id""",
-                term.model_dump(),
-            )
-            if not self.db.execute("SELECT changes()").fetchone()[0]:
-                raise StorageError("Term ID already belongs to another book")
-
-    def approved_terms(self, book_id: str) -> list[GlossaryTerm]:
-        return self.list_glossary_terms(book_id, approved_only=True)
 
     def status_counts(
         self, book_id: str, *, include_dividers: bool = True,

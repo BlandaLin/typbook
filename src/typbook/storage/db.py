@@ -60,6 +60,7 @@ def _needs_migration(db: sqlite3.Connection) -> bool:
     books = {row["name"] for row in db.execute("PRAGMA table_info(books)")}
     chapters = {row["name"] for row in db.execute("PRAGMA table_info(chapters)")}
     ocr = {row["name"] for row in db.execute("PRAGMA table_info(ocr_pages)")}
+    glossary = {row["name"] for row in db.execute("PRAGMA table_info(glossary_terms)")}
     return (
         _paragraphs_need_rebuild(schema)
         or not {"text_final", "text_draft", "text_polished", "error_message"} <= paragraphs
@@ -68,6 +69,7 @@ def _needs_migration(db: sqlite3.Connection) -> bool:
         or not {"brief_prepared", "ocr_ingest_sha256", "source_type"} <= books
         or "title_tgt" not in chapters
         or "asset_markdown" not in ocr
+        or not {"category", "note"} <= glossary
         or not db.execute("PRAGMA table_info(assets)").fetchone()
     )
 
@@ -170,3 +172,7 @@ def _migrate(db: sqlite3.Connection) -> None:
             db.execute("ALTER TABLE chapters ADD COLUMN title_tgt TEXT NOT NULL DEFAULT ''")
         if "asset_markdown" not in {r["name"] for r in db.execute("PRAGMA table_info(ocr_pages)")}:
             db.execute("ALTER TABLE ocr_pages ADD COLUMN asset_markdown TEXT")
+
+        glossary = {r["name"] for r in db.execute("PRAGMA table_info(glossary_terms)")}
+        for column in {"category", "note"} - glossary:
+            db.execute(f"ALTER TABLE glossary_terms ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")

@@ -26,13 +26,13 @@ class BatchResponse:
 
 
 def batch_responses(
-    client, model, system, group, polish, terms, anchor, stop_retries, aborted, stopping,
+    chat, model, system, group, polish, terms, anchor, stop_retries, aborted, stopping,
 ):
     def request(prompt):
         if stopping():
             return None
         try:
-            return client.chat([system, ChatMessage("user", prompt)], model=model)
+            return chat([system, ChatMessage("user", prompt)], model=model)
         except FatalLLMError:
             aborted.set()
             raise
@@ -44,7 +44,7 @@ def batch_responses(
         yield from _table_responses(group[0], request, polish, terms, anchor, stop_retries)
         return
     if group[0].role == ParagraphRole.VERSE:
-        yield from _verse_responses(group[0], request, prose_prompt, stop_retries)
+        yield from _verse_responses(group[0], request, prose_prompt, stop_retries, polish)
         return
 
     multiple = len(group) > 1
@@ -68,7 +68,7 @@ def batch_responses(
             if response is None:
                 return
             try:
-                value = parse_single(response.content)
+                value = parse_single(response.content, paragraph.id if polish else None)
             except BatchAlignmentError as exc:
                 failure = (paragraph, str(exc)) if attempt else None
                 yield BatchResponse(response, failure=failure)
@@ -134,20 +134,21 @@ def _lines(text):
     return text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
 
 
-def _aligned_verse(content, source):
-    lines = _lines(parse_single(content))
+def _aligned_verse(content, source, paragraph_id):
+    lines = _lines(parse_single(content, paragraph_id))
     if [bool(line.strip()) for line in lines] != [bool(line.strip()) for line in source]:
         raise BatchAlignmentError("Verse translation must preserve line and stanza breaks")
     return "\n".join(lines)
 
 
-def _verse_responses(paragraph, request, prose_prompt, stop_retries):
+def _verse_responses(paragraph, request, prose_prompt, stop_retries, polish):
     source = _lines(paragraph.source_text)
+    paragraph_id = paragraph.id if polish else None
     response = request(prose_prompt([paragraph]))
     if response is None:
         return
     try:
-        value = _aligned_verse(response.content, source)
+        value = _aligned_verse(response.content, source, paragraph_id)
     except BatchAlignmentError:
         yield BatchResponse(response)
     else:
@@ -164,13 +165,23 @@ def _verse_responses(paragraph, request, prose_prompt, stop_retries):
 
     yield from _recover_units(
         paragraph, [i for i, line in enumerate(source) if line.strip()], request, prompt,
-        lambda value, i: _aligned_verse(value, [source[i]]),
+        lambda value, i: _aligned_verse(value, [source[i]], paragraph_id),
         lambda values: "\n".join(values.get(i, line) for i, line in enumerate(source)),
         stop_retries,
     )
 
 
-def translate_parallel(session, stage, prefix, rate, groups, responses, concurrency, collect):
+def _collect_batch_responses(responses):
+    # Retain responses already received if a later isolation request fails.
+    collected = []
+    try:
+        collected.extend(responses)
+    except BaseException as exc:  # noqa: BLE001 - re-raised after paid responses are saved
+        return collected, exc
+    return collected, None
+
+
+def translate_parallel(session, stage, prefix, rate, groups, responses, concurrency):
     completed = SimpleQueue()
     pending = set()
     error = None
@@ -180,7 +191,7 @@ def translate_parallel(session, stage, prefix, rate, groups, responses, concurre
             group = next(groups, None)
             if group is None:
                 return False
-            future = executor.submit(collect, responses(group))
+            future = executor.submit(_collect_batch_responses, responses(group))
             pending.add(future)
             future.add_done_callback(completed.put)
             return True

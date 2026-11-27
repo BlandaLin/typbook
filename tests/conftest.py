@@ -47,6 +47,9 @@ def offline(monkeypatch):
     import socket
     from threading import local
 
+    for setting in ("API_KEY", "BASE_URL", "MODEL", "PROVIDER", "REASONING"):
+        monkeypatch.delenv(f"TYPBOOK_POLISH_{setting}", raising=False)
+
     def forbidden(*args, **kwargs):
         raise AssertionError("Tests must use an offline transport")
 

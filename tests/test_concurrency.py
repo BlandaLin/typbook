@@ -23,7 +23,7 @@ from typbook.ocr.rasterizer import PDFRasterizer
 from typbook.ocr.runner import run_ocr
 from typbook.storage.db import connect
 from typbook.storage.repository import BookRepository
-from typbook.translator import scheduler
+from typbook.translator import batch_execution
 from typbook.translator.client import FatalLLMError, LLMResponse, OpenAICompatibleClient
 from typbook.translator.prompts import SINGLE_POLISH_INSTRUCTIONS
 from typbook.translator.scheduler import translate_book
@@ -55,7 +55,10 @@ class _ConcurrentLLM:
     def chat(self, messages, *, model):
         system, user = (message.content for message in messages)
         stage = "polish" if user.startswith(SINGLE_POLISH_INSTRUCTIONS) else "draft"
-        index = int(user.split("\n原文\n", 1)[1].split("\n", 1)[0])
+        if stage == "polish":
+            index = int(ET.fromstring(user[user.index("<p id="):]).findtext("src"))
+        else:
+            index = int(user.split("\n原文\n", 1)[1])
         if stage in self.warmed and index > 1:
             assert self.warmed[stage].is_set()
         key = stage, index
@@ -244,7 +247,7 @@ def test_translation_parallel_fatal_drains_in_flight_without_dispatching_more(re
     window = Barrier(3, timeout=5)
     fatal_seen = Event()
     starts = []
-    collect = scheduler._collect_batch_responses
+    collect = batch_execution._collect_batch_responses
 
     def observe_fatal(responses):
         result, error = collect(responses)
@@ -252,7 +255,7 @@ def test_translation_parallel_fatal_drains_in_flight_without_dispatching_more(re
             fatal_seen.set()
         return result, error
 
-    monkeypatch.setattr(scheduler, "_collect_batch_responses", observe_fatal)
+    monkeypatch.setattr(batch_execution, "_collect_batch_responses", observe_fatal)
 
     class ParallelLLM:
         def chat(self, messages, *, model):

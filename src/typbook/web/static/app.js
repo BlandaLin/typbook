@@ -31,6 +31,7 @@ const state = {
   bookId: "", epoch: 0, step: 1, preset: "balanced", fmt: "pdf-mono", auditFilter: "all",
   lastUsd: 0, books: [], chapters: [], terms: [], issues: [], selected: new Set(),
   book: null, bookLoading: false, job: null, stream: null, config: null, provider: "", proof: null,
+  estimate: null, glossaryToolsBusy: false,
   auditItems: [], auditRendered: 0, auditLoading: false, exportRunning: false,
 };
 const AUDIT_PAGE_SIZE = 30;
@@ -155,6 +156,10 @@ async function selectBook(id) {
   state.job = null;
   state.chapters = [];
   state.terms = [];
+  state.estimate = null;
+  state.glossaryToolsBusy = false;
+  renderTermCandidates([]);
+  notice("", "glossaryToolStatus");
   state.issues = [];
   setAuditBusy(false);
   state.selected.clear();
@@ -168,6 +173,7 @@ async function selectBook(id) {
   for (const field of ["estParas", "estTokens"]) $(field).textContent = "—";
   setEstimateBusy(Boolean(id));
   $("estimateNote").textContent = "";
+  renderPolishEstimate();
   $("autoSkipNotice").classList.add("hidden");
   toggleMetadataForm(false);
   $("proofEditor").classList.add("hidden");
@@ -291,7 +297,11 @@ function updateButtons() {
   const needsOcr = sourceType === "scanned_pdf" || (sourceType === "ocr" && !state.book.paragraph_count);
   const canTranslate = available && !needsOcr && translatable && !state.changingChapters;
   $("prepBtn").disabled = $("runTranslateBtn").disabled = !canTranslate || running;
-  $("approveAllGlossaryBtn").disabled = !available || running || !state.terms.some(term => !term.approved);
+  $("approveAllGlossaryBtn").disabled = !available || running || !state.terms.some(term => !term.approved && term.term_tgt);
+  all("#scanGlossaryBtn, #importGlossaryBtn, #addCandidatesBtn").forEach(node => {
+    node.disabled = !available || running || state.glossaryToolsBusy;
+  });
+  $("exportGlossaryBtn").disabled = !available;
   const review = $("pauseForGlossary").checked;
   const ready = state.terms.length > 0 &&
     (!review || (state.book?.brief_prepared && state.terms.every(term => term.approved)));
@@ -309,7 +319,10 @@ function updateButtons() {
   $("goStep2Btn").textContent = scopeAction;
   $("cancelJobBtn").classList.toggle("hidden", !running);
   $("concurrencyRange").disabled = running;
-  all("#addTermForm button, .g-approve, .g-edit").forEach(node => { node.disabled = !available || running; });
+  all("#addTermForm button, .g-edit").forEach(node => { node.disabled = !available || running; });
+  all(".g-approve").forEach(node => {
+    node.disabled = !available || running || !node.closest("[data-grow]").querySelector(".g-edit").value.trim();
+  });
   $("requeueSelectedBtn").disabled = !state.selected.size || running;
   $("requeueRuleBtn").disabled = state.auditFilter === "all" || running;
   updateExportControls();
@@ -321,6 +334,15 @@ function setEstimateBusy(busy) {
   $("estimateLoading").classList.toggle("hidden", !busy);
 }
 
+function renderPolishEstimate(result) {
+  const route = result?.polish_route;
+  const warning = result?.polish_warning || "";
+  $("polishRoute").textContent = route ? `润色接口 ${route.provider} · ${route.endpoint} · ${route.model}` : "";
+  $("polishWarning").textContent = warning;
+  $("polishJobWarning").textContent = warning;
+  $("polishJobWarning").classList.toggle("hidden", !warning);
+}
+
 async function updateEstimate() {
   const revision = ++estimateRevision;
   const epoch = state.epoch;
@@ -330,6 +352,9 @@ async function updateEstimate() {
     btn.setAttribute("role", "radio");
     btn.setAttribute("aria-checked", active);
   });
+  $("polishEndnotes").disabled = state.preset !== "literary";
+  state.estimate = null;
+  renderPolishEstimate();
   if (!state.bookId || state.bookLoading) return;
   cancelAnimationFrame(tweenFrame);
   setEstimateBusy(true);
@@ -339,6 +364,7 @@ async function updateEstimate() {
       method: "POST", body: {
         preset: state.preset, chapters: checkedChapters(), retranslate: false, retry_failed: true,
         translate_references: $("translateReferences").checked,
+        polish_endnotes: $("polishEndnotes").checked,
       },
     });
   } catch (error) {
@@ -350,6 +376,8 @@ async function updateEstimate() {
   }
   if (epoch !== state.epoch || revision !== estimateRevision) return;
   const [estimate] = result.estimates;
+  state.estimate = {...estimate, independent_polish: result.polish_route?.independent};
+  renderPolishEstimate(result);
   $("estParas").textContent = `${estimate.paragraphs} 段`;
   const formatTokens = count => count == null ? "—" : `${(count / 1000).toFixed(1)}k`;
   $("estTokens").textContent = `${formatTokens(estimate.input_cache_hit_tokens)} / ${formatTokens(estimate.input_cache_miss_tokens)}`;
@@ -433,7 +461,7 @@ function renderGlossary() {
       <td class="py-2 px-4"><input type="checkbox" aria-label="核准 ${html(g.term_src)}" class="g-approve accent-[var(--primary)] cursor-pointer" ${g.approved ? "checked" : ""} /></td>
       <td class="py-2 px-3 font-mono font-medium">${html(g.term_src)}</td>
       <td class="py-2 px-3"><input type="text" aria-label="${html(g.term_src)} 的定译" value="${html(g.term_tgt)}" class="g-edit w-full px-2 py-1 border border-[var(--border)] bg-[var(--background)] text-xs focus:outline-none focus:border-[var(--primary)] transition-colors" /></td>
-      <td class="py-2 px-4 text-[var(--muted-foreground)] truncate max-w-[170px]" title="${html(g.local_context)}">${html(g.local_context || "—")}</td>
+      <td class="py-2 px-4 text-[var(--muted-foreground)] truncate max-w-[170px]" title="${html(g.local_context || g.note)}">${html(g.local_context || g.note || "—")}</td>
     </tr>`).join("") : `<tr><td class="empty-cell" colspan="4">${glossaryEmptyMessage()}</td></tr>`;
   updateButtons();
 }
@@ -443,6 +471,60 @@ function glossaryEmptyMessage() {
   if (!state.bookId) return "选择书目后可抽取术语";
   if (state.book?.brief_prepared) return "本次未抽取到术语。可手动新增定译，也可继续批翻。";
   return "术语表为空。先抽取术语与风格并核准定译，批翻时可保持人名和专名一致。";
+}
+
+function renderTermCandidates(candidates) {
+  $("termCandidates").classList.toggle("hidden", !candidates.length);
+  $("termCandidates").open = Boolean(candidates.length);
+  $("termCandidateList").innerHTML = candidates.map(term => `
+    <li><strong>${html(term.term_src)}</strong> · ${term.frequency} 次 · ${term.paragraph_count} 段
+      ${term.translated_paragraph_count ? ` · ${term.translated_paragraph_count} 段已译` : ""}
+      <div class="text-[var(--muted-foreground)]">${html(term.context)}</div></li>`).join("");
+}
+
+async function runGlossaryTool(action) {
+  if (state.glossaryToolsBusy) return;
+  const epoch = state.epoch;
+  state.glossaryToolsBusy = true;
+  notice("正在处理词表…", "glossaryToolStatus");
+  updateButtons();
+  try { await action(epoch); }
+  catch (error) { if (epoch === state.epoch) notice(error.message, "glossaryToolStatus"); }
+  finally {
+    if (epoch === state.epoch) {
+      state.glossaryToolsBusy = false;
+      updateButtons();
+    }
+  }
+}
+
+async function scanGlossary(addPending = false) {
+  await runGlossaryTool(async epoch => {
+    const result = await api(bookPath("/glossary/scan"), {
+      method: "POST", body: {add_pending: addPending},
+    });
+    if (epoch !== state.epoch) return;
+    renderTermCandidates(result.candidates);
+    notice(result.candidates.length ? `发现 ${result.candidates.length} 个高频候选词${
+      addPending ? `，新增 ${result.added_count} 条待审术语` : ""}。` : "没有达到频次门槛的未核准词。", "glossaryToolStatus");
+    if (addPending) await loadGlossary();
+  });
+}
+
+async function importGlossary(input) {
+  const file = input.files[0];
+  input.value = "";
+  if (!file) return;
+  await runGlossaryTool(async epoch => {
+    const body = new FormData();
+    body.set("file", file);
+    body.set("approve", $("approveImportedTerms").checked);
+    const result = await api(bookPath("/glossary/import"), {method: "POST", body});
+    if (epoch !== state.epoch) return;
+    renderTermCandidates([]);
+    notice(`已导入 ${result.imported_count} 条术语。`, "glossaryToolStatus");
+    await Promise.all([loadGlossary(), updateEstimate()]);
+  });
 }
 
 async function updateTerm(control) {
@@ -572,8 +654,16 @@ function watchJob(job) {
 
 async function startJob(kind) {
   if (!state.bookId || jobActive()) return;
-  if (kind !== "ocr" && missingTranslationKey()) {
+  const estimate = state.estimate;
+  const needsMain = !estimate || estimate.draft_batches + estimate.prep_requests > 0 ||
+    estimate.polish_batches > 0 && !estimate.independent_polish;
+  if ((kind === "prep" || (kind === "translate" && needsMain)) && missingTranslationKey()) {
     await openSettings("请填写当前服务商的 API 密钥并保存，再继续抽取术语或批翻。", "cfgApiKey");
+    return;
+  }
+  if (kind === "translate" && estimate?.polish_batches && state.config.polish_requires_key &&
+      state.config.polish_api_key_source === "unset") {
+    await openSettings("请填写润色槽位的 API 密钥并保存。", "cfgPolishKey");
     return;
   }
   if (kind === "translate" && $("pauseForGlossary").checked) {
@@ -595,7 +685,7 @@ async function startJob(kind) {
     Object.assign(body, {pages, dpi});
   }
   if (kind === "translate") Object.assign(body, {preset: state.preset, retry_failed: true,
-    require_approved_glossary: $("pauseForGlossary").checked});
+    require_approved_glossary: $("pauseForGlossary").checked, polish_endnotes: $("polishEndnotes").checked});
   if (kind === "ocr") body.retry_failed = true;
   const job = await api(bookPath(`/${kind}`), {method: "POST", body});
   if (epoch !== state.epoch) return;
@@ -970,6 +1060,7 @@ function closeSettings() {
   $("settingsModal").classList.add("hidden");
   $("cfgApiKey").value = "";
   $("cfgOcrKey").value = "";
+  $("cfgPolishKey").value = "";
   document.querySelector("header").inert = false;
   document.querySelector("main").inert = false;
   settingsTrigger?.focus();
@@ -982,6 +1073,13 @@ async function openSettings(message = "", focus = "closeSettingsBtn") {
   renderConnection();
   chooseProvider(config.provider);
   chooseOCR(config.ocr_api_style);
+  $("cfgPolishProvider").value = config.polish_provider || "";
+  $("cfgPolishUrl").value = config.polish_base_url;
+  $("cfgPolishModel").value = config.polish_model;
+  $("cfgPolishReasoning").value = config.polish_reasoning;
+  $("cfgPolishKey").value = "";
+  $("cfgPolishKey").placeholder = config.polish_api_key_source;
+  $("forgetPolishKey").checked = false;
   $("cfgOcrPurpose").value = config.ocr_purpose;
   $("cfgTimeout").value = config.timeout;
   $("cfgTypst").value = config.typst_path;
@@ -1008,7 +1106,18 @@ async function saveSettings() {
     timeout: Number($("cfgTimeout").value), typst_path: $("cfgTypst").value.trim(),
     font_paths: $("cfgFonts").value.split(/\r?\n/).map(value => value.trim()).filter(Boolean),
   };
-  for (const [id, clear, key] of [["cfgApiKey", "forgetKey", "api_key"], ["cfgOcrKey", "forgetOcrKey", "ocr_api_key"]]) {
+  for (const [field, value] of Object.entries({
+    polish_provider: $("cfgPolishProvider").value || null,
+    polish_base_url: $("cfgPolishUrl").value.trim(),
+    polish_model: $("cfgPolishModel").value.trim(),
+    polish_reasoning: $("cfgPolishReasoning").value,
+  })) {
+    if (value !== state.config[field]) body[field] = value;
+  }
+  for (const [id, clear, key] of [
+    ["cfgApiKey", "forgetKey", "api_key"], ["cfgOcrKey", "forgetOcrKey", "ocr_api_key"],
+    ["cfgPolishKey", "forgetPolishKey", "polish_api_key"],
+  ]) {
     if ($(clear).checked) body[key] = null;
     else if ($(id).value.trim()) body[key] = $(id).value.trim();
   }
@@ -1100,6 +1209,7 @@ function bindActions() {
     updateButtons();
     return updateEstimate();
   });
+  handle("polishEndnotes", "change", updateEstimate);
   handle("pauseForGlossary", "change", updateButtons);
   all(".preset-btn").forEach(btn => btn.addEventListener("click", () => {
     state.preset = btn.dataset.preset;
@@ -1124,6 +1234,13 @@ function bindActions() {
   });
   handle("maxCostInput", "input", renderTelemetry);
   handle("glossarySearch", "input", renderGlossary);
+  handle("scanGlossaryBtn", "click", () => scanGlossary());
+  handle("addCandidatesBtn", "click", () => scanGlossary(true));
+  handle("importGlossaryBtn", "click", () => $("glossaryFile").click());
+  handle("glossaryFile", "change", event => importGlossary(event.target));
+  handle("exportGlossaryBtn", "click", () => {
+    window.location.assign(`/api${bookPath("/glossary/export")}?format=${$("glossaryFormat").value}`);
+  });
   handle("glossaryTableBody", "change", event => updateTerm(event.target));
   handle("addTermForm", "submit", async event => {
     event.preventDefault();
@@ -1141,6 +1258,7 @@ function bindActions() {
     if (epoch !== state.epoch) return;
     await loadGlossary();
     if (epoch === state.epoch) all("#glossaryTableBody tr[data-grow]").forEach(stamp);
+    await updateEstimate();
   });
 
   handle("auditFilterBar", "click", event => {

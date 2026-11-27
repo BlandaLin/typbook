@@ -11,6 +11,28 @@ from typbook.domain.models import (
     PresetName,
 )
 
+_POLISH_ROLES = {
+    ParagraphRole.BODY,
+    ParagraphRole.BLOCKQUOTE,
+    ParagraphRole.CALLOUT,
+    ParagraphRole.VERSE,
+    ParagraphRole.HEADING_1,
+    ParagraphRole.HEADING_2,
+    ParagraphRole.HEADING_3,
+    ParagraphRole.HEADING_4,
+    ParagraphRole.CAPTION,
+    ParagraphRole.FOOTNOTE,
+    ParagraphRole.FIGURE,
+    ParagraphRole.TABLE,
+}
+
+
+def can_polish(paragraph, *, polish_endnotes=False):
+    return not paragraph.translation_exempt and (
+        paragraph.role in _POLISH_ROLES
+        or (polish_endnotes and paragraph.role == ParagraphRole.ENDNOTE)
+    )
+
 
 @dataclass
 class ChapterWork:
@@ -32,6 +54,7 @@ def plan_work(
     retry_failed=False,
     retranslate=False,
     translate_references=False,
+    polish_endnotes=False,
 ):
     """Select translatable work for both the scheduler and the offline estimator."""
     selected = None if paragraph_ids is None else set(paragraph_ids)
@@ -65,6 +88,7 @@ def plan_work(
                 p = p.model_copy(update={"status": ParagraphStatus.DRAFTED})
             if p.status == ParagraphStatus.PENDING or (
                 p.status == ParagraphStatus.DRAFTED and preset == PresetName.LITERARY
+                and can_polish(p, polish_endnotes=polish_endnotes)
             ):
                 rows.append(p)
         if rows or (has_selected_content and chapter.needs_title_translation):

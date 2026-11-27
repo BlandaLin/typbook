@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from typbook.domain.errors import TypbookError
 from typbook.http_api import is_loopback
 from typbook.ocr.client import (
     DEEPSEEK_BASE_URL,
@@ -23,7 +24,10 @@ from typbook.ocr.client import (
     MISTRAL_BASE_URL,
     MISTRAL_MODEL,
 )
+from typbook.translator.client import TranslationProvider, polish_vendor_key_env
+from typbook.translator.polish import PolishReasoning
 from typbook.web.book_catalog import BookCatalog
+from typbook.web.translation_settings import translation_routes
 
 Provider = Literal["deepseek", "openai", "anthropic", "gemini", "ollama"]
 OCRStyle = Literal["deepseek-tools", "mistral-ocr", "openai-vision"]
@@ -56,10 +60,11 @@ OCR_PROFILES = {
     "openai-vision": (DEFAULT_BASE_URL, DEFAULT_MODEL, ("SILICONFLOW_API_KEY", "OPENAI_API_KEY")),
 }
 KEY_NAMES = tuple(dict.fromkeys((
-    "TYPBOOK_API_KEY", "TYPBOOK_OCR_API_KEY",
+    "TYPBOOK_API_KEY", "TYPBOOK_OCR_API_KEY", "TYPBOOK_POLISH_API_KEY",
     *(key for item in PROVIDERS.values() for key in item["key_env"]),
     *(key for _, _, names in OCR_PROFILES.values() for key in names),
 )))
+_SECRET_FIELDS = {"api_key": "translation", "ocr_api_key": "ocr", "polish_api_key": "polish"}
 
 
 class Preferences(BaseModel):
@@ -69,6 +74,10 @@ class Preferences(BaseModel):
     base_url: str = Field(default="", max_length=2048)
     fast_model: str = Field(default="", max_length=256)
     smart_model: str = Field(default="", max_length=256)
+    polish_provider: TranslationProvider | None = None
+    polish_base_url: str = Field(default="", max_length=2048)
+    polish_model: str = Field(default="", max_length=256)
+    polish_reasoning: PolishReasoning | None = None
     ocr_api_style: OCRStyle = "deepseek-tools"
     ocr_base_url: str = Field(default="", max_length=2048)
     ocr_model: str = Field(default="", max_length=256)
@@ -81,7 +90,7 @@ class Preferences(BaseModel):
     latin_font: str = Field(default="", max_length=256)
     allow_partial: bool = False
 
-    @field_validator("base_url", "ocr_base_url")
+    @field_validator("base_url", "ocr_base_url", "polish_base_url")
     @classmethod
     def validate_url(cls, value: str) -> str:
         value = value.strip()
@@ -99,6 +108,7 @@ class Preferences(BaseModel):
 class ConfigPatch(Preferences):
     api_key: str | None = Field(default=None, max_length=4096, repr=False)
     ocr_api_key: str | None = Field(default=None, max_length=4096, repr=False)
+    polish_api_key: str | None = Field(default=None, max_length=4096, repr=False)
 
 
 class ConfigStore:
@@ -117,7 +127,10 @@ class ConfigStore:
 
     def preferences(self) -> dict:
         with self._lock:
-            values = self._prefs.model_dump()
+            return self._effective(self._prefs)
+
+    def _effective(self, prefs):
+        values = prefs.model_dump()
         provider = PROVIDERS[values["provider"]]
         ocr_url, ocr_model, _ = OCR_PROFILES[values["ocr_api_style"]]
         for field, default in (
@@ -126,7 +139,33 @@ class ConfigStore:
             ("ocr_model", ocr_model), ("typst_path", shutil.which("typst") or ""),
         ):
             values[field] = values[field] or default
+        for field in ("polish_provider", "polish_base_url", "polish_model", "polish_reasoning"):
+            override = self.environ.get(f"TYPBOOK_{field.upper()}")
+            if not values[field] and override:
+                try:
+                    values[field] = getattr(Preferences.model_validate({field: override}), field)
+                except ValueError:
+                    pass
+        values["polish_reasoning"] = values["polish_reasoning"] or PolishReasoning.LOW
         return values
+
+    @staticmethod
+    def _polish_slot(routes):
+        return "polish", str(routes.polish_endpoint)
+
+    def _polish_key(self, routes):
+        session = self._session.get(self._polish_slot(routes))
+        if session:
+            return session, "session"
+        env = self.environ.get("TYPBOOK_POLISH_API_KEY")
+        if not env and routes.independent_endpoint:
+            vendor = polish_vendor_key_env(routes.polish_provider, routes.polish_endpoint)
+            env = self.environ.get(vendor) if vendor else None
+        return (env, "env") if env else (None, "unset")
+
+    def polish_credential(self, routes):
+        with self._lock:
+            return self._polish_key(routes)[0]
 
     def _slot(self, purpose, provider=None, ocr_api_style=None):
         if purpose == "ocr":
@@ -176,12 +215,24 @@ class ConfigStore:
                         sources[name] = "unset"
                 values[f"{field}_sources"] = sources
                 values[f"{field}_source"] = sources[values[selector]]
+            values.update(polish_api_key_source="unset", polish_requires_key=False)
+            try:
+                routes = translation_routes(values)
+            except TypbookError:
+                pass
+            else:
+                _, values["polish_api_key_source"] = self._polish_key(routes)
+                values["polish_requires_key"] = routes.independent_endpoint and not is_loopback(
+                    routes.polish_endpoint.host,
+                )
+                if self._session.get(self._polish_slot(routes)):
+                    key_sources["TYPBOOK_POLISH_API_KEY"] = "session"
             return {**values, "key_sources": key_sources}
 
     def update(self, patch: ConfigPatch):
         with self._lock:
             incoming = patch.model_dump(exclude_unset=True)
-            secrets = {key: incoming.pop(key) for key in ("api_key", "ocr_api_key") if key in incoming}
+            secrets = {key: incoming.pop(key) for key in _SECRET_FIELDS if key in incoming}
             previous = self._prefs.model_dump()
             if incoming.get("provider", previous["provider"]) != previous["provider"]:
                 for field in ("base_url", "fast_model", "smart_model"):
@@ -189,16 +240,21 @@ class ConfigStore:
             if incoming.get("ocr_api_style", previous["ocr_api_style"]) != previous["ocr_api_style"]:
                 previous.update(ocr_base_url="", ocr_model="")
             updated = Preferences.model_validate(previous | incoming)
-            known = {*self._session.values(), *(key.strip() for key in secrets.values() if key)}
-            # Reject accidental copies of a session key into a non-sensitive input.
+            known = {
+                *self._session.values(), *(key.strip() for key in secrets.values() if key),
+                *(self.environ.get(name) for name in KEY_NAMES),
+            }
             if any(key and key in value for key in known for value in _strings(updated)):
                 raise ValueError("A credential belongs in the API key field")
+            polish_slot = None
+            if "polish_api_key" in secrets:
+                polish_slot = self._polish_slot(translation_routes(self._effective(updated)))
             if incoming:
                 self._write(updated)
             self._prefs = updated
             for field, value in secrets.items():
-                purpose = "ocr" if field == "ocr_api_key" else "translation"
-                slot, _ = self._slot(purpose)
+                purpose = _SECRET_FIELDS[field]
+                slot = polish_slot if purpose == "polish" else self._slot(purpose)[0]
                 if value and value.strip():
                     self._session[slot] = value.strip()
                 else:

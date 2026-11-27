@@ -16,7 +16,7 @@ from typbook.domain.models import (
 )
 from typbook.storage.repository import BookRepository
 from typbook.translator.batcher import batch_prompt, batches, table_prompt
-from typbook.translator.planning import plan_work
+from typbook.translator.planning import can_polish, plan_work
 from typbook.translator.prefix import build_chapter_prefix, translation_prefix
 from typbook.translator.prep import ChapterTitleTask, book_prep_task, chapter_prep_tasks
 from typbook.translator.tables import draft_grid, source_grid, translation_cells
@@ -140,7 +140,9 @@ def price_for(rates, model):
 @dataclass
 class _Budget:
     anthropic_cache: bool = False
-    warm: dict[str, set[bytes]] = field(default_factory=dict)
+    polish_anthropic_cache: bool = False
+    independent_polish: bool = False
+    warm: dict[tuple[bool, str], set[bytes]] = field(default_factory=dict)
     hit: int = 0
     miss: int = 0
     write: int = 0
@@ -161,9 +163,8 @@ class _Budget:
         self.output += output
         self.cost += charge(rate, hit, miss, output, write)
 
-    def system_cache(self, rate, system: bytes) -> tuple[int, int]:
+    def system_cache(self, warm, system: bytes) -> tuple[int, int]:
         """Budget cache writes and reads at the full system block breakpoint."""
-        warm = self.warm.setdefault(rate.model, set())
         size = estimate_tokens(system.decode())
         if system in warm:
             return size, 0
@@ -174,10 +175,10 @@ class _Budget:
         messages = task.messages(prefix) if prefix else task.messages()
         inputs = sum(estimate_tokens(m.content) for m in messages)
         hit = write = 0
+        warm = self.warm.setdefault((False, rate.model), set())
         if self.anthropic_cache:
-            hit, write = self.system_cache(rate, messages[0].content.encode())
+            hit, write = self.system_cache(warm, messages[0].content.encode())
         elif prefix:
-            warm = self.warm.setdefault(rate.model, set())
             hit = estimate_tokens(messages[0].content) if warm else 0
             warm.add(prefix.book_prefix)
         self.prep_requests += 1
@@ -194,12 +195,13 @@ class _Budget:
             output = sum(draft_length(p) for p in group)
             if len(group) > 1:
                 output += sum(estimate_tokens(f'<p id="{p.id}"></p>') for p in group)
-        warm = self.warm.setdefault(rate.model, set())
+        warm = self.warm.setdefault((polish and self.independent_polish, rate.model), set())
         book = estimate_tokens(prefix.book_prefix.decode())
         chapter = estimate_tokens(prefix.chapter_prefix[len(prefix.book_prefix) :].decode())
         write = 0
-        if self.anthropic_cache:
-            hit, write = self.system_cache(rate, prefix.chapter_prefix)
+        anthropic_cache = self.polish_anthropic_cache if polish else self.anthropic_cache
+        if anthropic_cache:
+            hit, write = self.system_cache(warm, prefix.chapter_prefix)
         else:
             hit = (book if warm else 0) + (chapter if prefix.chapter_prefix in warm else 0)
             warm.add(prefix.chapter_prefix)
@@ -252,13 +254,18 @@ def estimate_book(
     max_batch_chars=2400,
     max_batch_items=8,
     anthropic_cache=False,
+    polish_anthropic_cache=None,
+    independent_polish=False,
+    polish_endnotes=False,
 ) -> list[DryRunEstimate]:
     rates = model_rates(pricing)
     book = repository.get_book(book_id)
     terms = repository.approved_terms(book_id)
+    chapter_titles = [c.title_src for c in repository.chapters(book_id)]
+    polish_cache = anthropic_cache if polish_anthropic_cache is None else polish_anthropic_cache
     estimates = []
     for mode in [PresetName(preset)] if preset else PresetName:
-        budget = _Budget(anthropic_cache=anthropic_cache)
+        budget = _Budget(anthropic_cache, polish_cache, independent_polish or anthropic_cache != polish_cache)
         work = plan_work(
             repository,
             book_id,
@@ -268,8 +275,9 @@ def estimate_book(
             retry_failed=retry_failed,
             retranslate=retranslate,
             translate_references=translate_references,
+            polish_endnotes=polish_endnotes,
         )
-        prefix = translation_prefix(book, terms, mode)
+        prefix = translation_prefix(book, terms, mode, chapter_titles)
         prep_options = {"preset": mode, "translate_references": translate_references}
         book_task = book_prep_task(repository, book_id, work, **prep_options)
         if book_task:
@@ -291,9 +299,10 @@ def estimate_book(
                     if p.text_draft or p.role == ParagraphRole.TABLE
                     else p.model_copy(update={"text_draft": "译" * draft_length(p)})
                     for p in target.paragraphs
+                    if can_polish(p, polish_endnotes=polish_endnotes)
                 ]
                 for group in batches(drafts, max_batch_chars, max_batch_items, polish=True):
-                    budget.batch(price_for(rates, slots.smart_model), frozen, group, terms, True)
+                    budget.batch(price_for(rates, slots.effective_polish_model), frozen, group, terms, True)
         estimates.append(
             DryRunEstimate(
                 preset=mode,

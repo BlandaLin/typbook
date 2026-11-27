@@ -3,7 +3,7 @@
 import json
 
 from typbook.domain.errors import StorageError
-from typbook.domain.models import ChapterStats, GlossaryTerm, ParagraphStatus
+from typbook.domain.models import ChapterStats, ParagraphStatus
 
 # Match Python str.strip() for directly inserted captionless figure records.
 _WHITESPACE = "char(9,10,11,12,13,28,29,30,31,32,133,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288)"
@@ -68,48 +68,6 @@ class TranslationRepositoryMixin:
                         ELSE 'pending' END WHERE chapter_id=? AND status='skipped'""",
                         (chapter.id,),
                     )
-
-    def upsert_glossary_terms(self, book_id, terms):
-        with self.atomic():
-            for term in terms:
-                if term.book_id != book_id:
-                    raise StorageError("Term belongs to another book")
-                existing = self.db.execute(
-                    """SELECT id FROM glossary_terms WHERE book_id=?
-                    AND term_src=? AND local_context=?""",
-                    (book_id, term.term_src, term.local_context),
-                ).fetchone()
-                if existing and existing["id"] != term.id:
-                    if self.db.execute(
-                        "SELECT 1 FROM glossary_terms WHERE id=?", (term.id,)
-                    ).fetchone():
-                        raise StorageError("Term ID conflicts with an existing glossary entry")
-                    term = term.model_copy(update={"id": existing["id"]})
-                self.save_term(term)
-
-    def approve_glossary_terms(self, book_id, term_ids=None, approve_all=False):
-        with self.atomic():
-            if approve_all:
-                return self.db.execute(
-                    "UPDATE glossary_terms SET approved=1 WHERE book_id=?", (book_id,)
-                ).rowcount
-            ids = set(term_ids or ())
-            count = self.db.execute(
-                """UPDATE glossary_terms SET approved=1 WHERE book_id=?
-                AND id IN (SELECT value FROM json_each(?))""",
-                (book_id, json.dumps(sorted(ids))),
-            ).rowcount
-            if count != len(ids):
-                raise StorageError("Unknown glossary ID for this book")
-            return count
-
-    def list_glossary_terms(self, book_id, approved_only=False):
-        rows = self.db.execute(
-            """SELECT * FROM glossary_terms WHERE book_id=? AND approved>=?
-            ORDER BY sort_key,term_src,local_context""",
-            (book_id, int(approved_only)),
-        )
-        return [GlossaryTerm(**row) for row in rows]
 
     def _update_one(self, sql, params):
         with self.atomic():

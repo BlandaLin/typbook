@@ -174,6 +174,11 @@
             <label class="flex items-center gap-2 text-xs">
               <input id="translateReferences" type="checkbox" class="accent-[var(--primary)]" /> 翻译参考文献
             </label>
+            <label class="flex items-center gap-2 text-xs">
+              <input id="polishEndnotes" type="checkbox" class="accent-[var(--primary)]" /> 润色尾注（Literary）
+            </label>
+            <p id="polishRoute" class="text-xs text-[var(--muted-foreground)]"></p>
+            <p id="polishWarning" class="text-xs text-[var(--warning)]" role="status"></p>
             <p id="estimateNote" class="text-xs text-[var(--warning)]" role="status"></p>
             <button id="goStep2Btn" class="w-full py-2.5 bg-[var(--primary)] text-[var(--primary-foreground)] text-xs font-semibold tracking-wide hover:opacity-90 cursor-pointer transition-all">
               确认范围并进入翻译台 →
@@ -251,6 +256,7 @@
             </button>
           </div>
         </div>
+        <p id="polishJobWarning" class="hidden glossary-form text-xs text-[var(--warning)]" role="status"></p>
 
         <div class="grid grid-cols-1 lg:grid-cols-12">
           <!-- Left (7/12): Editable Glossary Sheet -->
@@ -268,6 +274,25 @@
               </div>
             </div>
 
+            <div class="glossary-form text-xs">
+              <div class="flex flex-wrap items-center gap-2">
+                <button id="scanGlossaryBtn" class="utility-button" type="button">扫描全书高频词</button>
+                <button id="importGlossaryBtn" class="utility-button" type="button">导入词表 (CSV/JSON)</button>
+                <label><input id="approveImportedTerms" type="checkbox" /> 导入时核准</label>
+                <input id="glossaryFile" type="file" accept=".csv,.json" hidden />
+                <button id="exportGlossaryBtn" class="utility-button" type="button">导出词表</button>
+                <select id="glossaryFormat" aria-label="词表导出格式" class="field">
+                  <option value="csv">CSV</option>
+                  <option value="json">JSON</option>
+                </select>
+              </div>
+              <p id="glossaryToolStatus" class="mt-0.5 text-[var(--muted-foreground)]" role="status"></p>
+            </div>
+            <details id="termCandidates" class="hidden glossary-form text-xs">
+              <summary class="font-medium">全书高频候选词</summary>
+              <button id="addCandidatesBtn" class="utility-button" type="button">加入待审术语</button>
+              <ul id="termCandidateList" class="candidate-list scroll-thin"></ul>
+            </details>
             <details id="styleCard" class="glossary-form text-xs hidden">
               <summary class="font-medium">本书风格卡</summary>
               <dl id="styleCardValues" class="style-card-values mt-0.5"></dl>
@@ -507,6 +532,33 @@
           <label class="text-[var(--muted-foreground)]"><input id="forgetKey" type="checkbox" /> 清除翻译会话密钥</label>
           <div id="providerHint" class="text-[var(--muted-foreground)] border-l-2 border-[var(--primary)] pl-2.5"></div>
         </div>
+
+        <fieldset class="space-y-2 pt-4 border-t border-[var(--border)]">
+          <legend class="font-semibold">独立润色槽位（可选，推荐非同源模型）</legend>
+          <div class="grid grid-cols-2 gap-3">
+            <label class="space-y-1"><span class="config-label">润色协议</span>
+              <select id="cfgPolishProvider" class="field">
+                <option value="">沿用主槽位</option>
+                <option value="auto">自动识别</option>
+                <option value="openai">OpenAI 兼容</option>
+                <option value="anthropic">Anthropic 原生</option>
+              </select>
+            </label>
+            <label class="space-y-1"><span class="config-label">润色推理强度</span>
+              <select id="cfgPolishReasoning" class="field">
+                <option value="off">关闭</option>
+                <option value="low">低</option>
+                <option value="default">模型默认</option>
+              </select>
+            </label>
+            <label class="space-y-1"><span class="config-label">润色 BASE URL</span><input id="cfgPolishUrl" class="field" placeholder="留空自动选择" /></label>
+            <label class="space-y-1"><span class="config-label">润色模型</span><input id="cfgPolishModel" class="field" placeholder="留空沿用 Smart Model" /></label>
+            <label class="space-y-1"><span class="config-label">润色 API KEY（仅本次会话）</span>
+              <input id="cfgPolishKey" type="password" autocomplete="new-password" class="field" />
+            </label>
+          </div>
+          <label class="text-[var(--muted-foreground)]"><input id="forgetPolishKey" type="checkbox" /> 清除润色会话密钥</label>
+        </fieldset>
 
         <div class="space-y-2 pt-4 border-t border-[var(--border)]">
           <div class="font-semibold">2. 扫描件 OCR 协议驱动</div>

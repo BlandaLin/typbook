@@ -2,6 +2,7 @@
 
 import logging
 import os
+import re
 import time
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
@@ -19,6 +20,7 @@ DEFAULT_ANTHROPIC_BASE_URL = "https://api.anthropic.com"
 _CHAT_PATH = b"/chat/completions"
 _MESSAGES_PATH = b"/v1/messages"
 _FATAL_STATUSES = {401, 403, 404}
+_OPENAI_REASONING_MODEL = re.compile(r"(?:o[134]|gpt-[56])(?:[.-]|$)", re.IGNORECASE)
 _LOG = logging.getLogger(__name__)
 
 
@@ -51,7 +53,7 @@ def _chat_endpoint(base_url: str) -> httpx.URL:
     path = url.raw_path.rstrip(b"/")
     if path.endswith(_CHAT_PATH):
         return url.copy_with(raw_path=path)
-    if not path and is_loopback(url.host):
+    if not path and (is_loopback(url.host) or url.host == "api.openai.com"):
         path = b"/v1"
     return url.copy_with(raw_path=path + _CHAT_PATH)
 
@@ -73,19 +75,60 @@ class TranslationProvider(StrEnum):
 
 def resolve_route(
     *, provider=TranslationProvider.AUTO, base_url=None, fast_model="", smart_model="",
+    use_env_base_url=True,
 ) -> tuple[TranslationProvider, httpx.URL]:
     provider = TranslationProvider(provider)
-    custom_url = base_url or os.getenv("TYPBOOK_BASE_URL")
+    custom_url = base_url or (os.getenv("TYPBOOK_BASE_URL") if use_env_base_url else None)
     if provider == TranslationProvider.AUTO:
         if custom_url:
-            host = _http_base_url(custom_url).host.lower().rstrip(".")
-            use_anthropic = host == "anthropic.com" or host.endswith(".anthropic.com")
+            url = _http_base_url(custom_url)
+            host = url.host.lower().rstrip(".")
+            use_anthropic = (
+                host == "anthropic.com" or host.endswith(".anthropic.com")
+                or url.raw_path.endswith(_MESSAGES_PATH)
+            )
         else:
             use_anthropic = any(m.lower().startswith("claude-") for m in (fast_model, smart_model))
         provider = TranslationProvider.ANTHROPIC if use_anthropic else TranslationProvider.OPENAI
     if provider == TranslationProvider.ANTHROPIC:
         return provider, anthropic_endpoint(custom_url or DEFAULT_ANTHROPIC_BASE_URL)
     return provider, _chat_endpoint(custom_url or DEFAULT_BASE_URL)
+
+
+def polish_vendor_key_env(provider, endpoint) -> str | None:
+    if endpoint.scheme != "https" or endpoint.port is not None:
+        return None
+    return {
+        ("anthropic", "api.anthropic.com"): "ANTHROPIC_API_KEY",
+        ("openai", "api.openai.com"): "OPENAI_API_KEY",
+        ("openai", "api.deepseek.com"): "DEEPSEEK_API_KEY",
+    }.get((provider, endpoint.host))
+
+
+def openai_reasoning_model(model):
+    return bool(_OPENAI_REASONING_MODEL.match(model))
+
+
+def _reasoning_effort(endpoint, model, reasoning):
+    # Model names on an OpenAI-compatible proxy do not establish its capabilities.
+    if (
+        reasoning == "default"
+        or endpoint.scheme != "https"
+        or endpoint.host != "api.openai.com"
+        or endpoint.port is not None
+        or endpoint.path != "/v1/chat/completions"
+        or not openai_reasoning_model(model)
+    ):
+        return None
+    name = model.lower()
+    if name.startswith(("o1-mini", "o1-preview")) or "-pro" in name or "-chat" in name:
+        return None
+    if reasoning == "off":
+        if name.startswith(("gpt-5.1", "gpt-5.2", "gpt-5.3", "gpt-5.4")):
+            return "none"
+        if name == "gpt-5" or name.startswith("gpt-5-"):
+            return "minimal"
+    return "low"
 
 
 @dataclass(frozen=True)
@@ -123,6 +166,7 @@ class ChatHTTPClient:
         key_env,
         key_header,
         headers,
+        key_hint,
         transport,
         timeout,
         sleep,
@@ -142,7 +186,7 @@ class ChatHTTPClient:
         if not key or not key.strip():
             key = None
         if not key and not local:
-            raise TypbookError("Specify --api-key or configure TYPBOOK_API_KEY")
+            raise TypbookError(key_hint)
         if key and (not key.isascii() or any(c.isspace() or not c.isprintable() for c in key)):
             raise TypbookError("Chat API key must be an ASCII token without spaces")
         self.redactor = Redactor(key)
@@ -204,26 +248,44 @@ class OpenAICompatibleClient(ChatHTTPClient):
         timeout: float = 120.0,
         sleep=time.sleep,
         concurrency: int = 3,
+        use_main_key_env: bool = True,
     ):
+        endpoint = _chat_endpoint(base_url or (
+            os.getenv("TYPBOOK_BASE_URL") if use_main_key_env else None
+        ) or DEFAULT_BASE_URL)
+        native_key = polish_vendor_key_env(TranslationProvider.OPENAI, endpoint)
         super().__init__(
-            endpoint=_chat_endpoint(base_url or os.getenv("TYPBOOK_BASE_URL") or DEFAULT_BASE_URL),
+            endpoint=endpoint,
             api_key=api_key,
-            key_env=("TYPBOOK_API_KEY", "DEEPSEEK_API_KEY", "OPENAI_API_KEY"),
+            key_env=("TYPBOOK_API_KEY", "DEEPSEEK_API_KEY", "OPENAI_API_KEY") if use_main_key_env
+            else ((native_key,) if native_key else ()),
             key_header=lambda key: {"Authorization": f"Bearer {key}"},
             headers={},
+            key_hint="Specify --api-key or configure TYPBOOK_API_KEY" if use_main_key_env
+            else "Specify --polish-api-key or configure TYPBOOK_POLISH_API_KEY",
             transport=transport,
             timeout=timeout,
             sleep=sleep,
             concurrency=concurrency,
+            abort_on_fatal=True,
         )
         self.temperature = temperature
 
     def chat(self, messages: Sequence[ChatMessage], *, model: str) -> LLMResponse:
+        return self._chat(messages, model, "default")
+
+    def chat_polish(self, messages: Sequence[ChatMessage], *, model: str, reasoning) -> LLMResponse:
+        return self._chat(messages, model, reasoning)
+
+    def _chat(self, messages, model, reasoning):
         payload = {"model": model, "messages": [asdict(message) for message in messages]}
+        effort = _reasoning_effort(self.endpoint, model, reasoning)
+        if effort is not None:
+            payload["reasoning_effort"] = effort
         if (
             self.temperature is not None
             and "reasoner" not in model.lower()
-            and not model.lower().startswith(("o1", "o3", "o4"))
+            and not openai_reasoning_model(model)
         ):
             payload["temperature"] = self.temperature
         return self._decode(self.post_chat(payload), model)

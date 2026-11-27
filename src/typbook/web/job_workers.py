@@ -22,10 +22,11 @@ from typbook.parser.markdown_parser import MarkdownBookParser, clean_grounding, 
 from typbook.storage.db import connect
 from typbook.storage.repository import BookRepository
 from typbook.translator.anthropic_client import AnthropicClient
-from typbook.translator.client import OpenAICompatibleClient
+from typbook.translator.client import OpenAICompatibleClient, TranslationProvider
 from typbook.translator.pricing import estimate_book
 from typbook.translator.scheduler import prepare_book, translate_book
 from typbook.web.jobs import JobError, JobFailure
+from typbook.web.translation_settings import translation_routes
 
 
 def _local_endpoint(url):
@@ -54,6 +55,17 @@ def make_translation_client(config, preferences, concurrency):
     )
 
 
+def make_polish_client(routes, key, preferences, concurrency):
+    endpoint = routes.polish_endpoint
+    if not is_loopback(endpoint.host) and not key:
+        raise JobFailure(JobError("credential_unset", "Set the polish API key in system configuration."))
+    client_type = AnthropicClient if routes.polish_provider == TranslationProvider.ANTHROPIC else OpenAICompatibleClient
+    return client_type(
+        base_url=str(endpoint), api_key=key, concurrency=concurrency,
+        timeout=preferences["timeout"], use_main_key_env=False,
+    )
+
+
 def _ocr_configuration(preferences, purpose):
     return resolve_ocr_config(
         api_style=preferences.get("ocr_api_style"), base_url=preferences.get("ocr_base_url"),
@@ -78,14 +90,26 @@ class _JobChat:
         self.client = None
         self.lock = Lock()
 
-    def chat(self, messages, *, model):
+    def _connection(self):
         with self.lock:
             if self.client is None:
                 client = self.factory()
                 manager = client if hasattr(client, "__enter__") else nullcontext(client)
                 self.client = self.lifetime.enter_context(manager)
+            return self.client
+
+    def chat(self, messages, *, model):
+        client = self._connection()
         with self.job.activity():
-            return self.client.chat(messages, model=model)
+            return client.chat(messages, model=model)
+
+    def chat_polish(self, messages, *, model, reasoning):
+        client = self._connection()
+        with self.job.activity():
+            chat_polish = getattr(client, "chat_polish", None)
+            if chat_polish is not None:
+                return chat_polish(messages, model=model, reasoning=reasoning)
+            return client.chat(messages, model=model)
 
 
 def _provider_failure(fatal, stage):
@@ -113,7 +137,10 @@ def run_translation(job, db_path, record_id, config, preferences, options):
     fast_model, smart_model = preferences["fast_model"], preferences["smart_model"]
     if not fast_model and not smart_model:
         raise JobFailure(JobError("model_unset", "Set a model name in system configuration."))
-    slots = ModelSlotConfig(fast_model=fast_model or smart_model, smart_model=smart_model or fast_model)
+    slots = ModelSlotConfig(
+        fast_model=fast_model or smart_model, smart_model=smart_model or fast_model,
+        polish_model=preferences["polish_model"] or None,
+    )
     scope = {
         "slots": slots,
         "chapter_seq_indices": options.chapters,
@@ -121,6 +148,7 @@ def run_translation(job, db_path, record_id, config, preferences, options):
         "translate_references": options.translate_references,
     }
     translating = job.kind == "translate"
+    polish = {}
     with connect(db_path) as db, ExitStack() as lifetime:
         repo = BookRepository(db)
         client = _JobChat(
@@ -131,10 +159,20 @@ def run_translation(job, db_path, record_id, config, preferences, options):
                 _review_required(repo, record_id)
             scope.update(
                 preset=options.preset, retry_failed=options.retry_failed, retranslate=options.retranslate,
+                polish_endnotes=options.polish_endnotes,
             )
+            routes = translation_routes(preferences, polish_model=slots.effective_polish_model)
+            polish_key = config.polish_credential(routes)
+            independent = routes.independent_endpoint or polish_key is not None
+            polish_client = None
+            if independent:
+                polish_client = _JobChat(job, lifetime, lambda: make_polish_client(
+                    routes, polish_key, preferences, job.concurrency,
+                ))
+            polish = {"polish_client": polish_client, "polish_reasoning": preferences["polish_reasoning"]}
             try:
                 estimate, = estimate_book(
-                    repo, record_id, **scope, anthropic_cache=preferences["provider"] == "anthropic",
+                    repo, record_id, **scope, **routes.estimate_options(independent_polish=independent),
                 )
             except StorageError:
                 raise JobFailure(JobError(
@@ -155,7 +193,7 @@ def run_translation(job, db_path, record_id, config, preferences, options):
 
         operation = translate_book if translating else prepare_book
         result = operation(
-            repo, record_id, client, **scope, cancel=job.cancel, progress=progress,
+            repo, record_id, client, **scope, **polish, cancel=job.cancel, progress=progress,
             max_cost_usd=options.max_cost_usd, auto_approve_glossary=options.auto_approve_glossary,
         )
         interrupted = result.fatal_error or result.budget_reached or job.cancel.is_set()
