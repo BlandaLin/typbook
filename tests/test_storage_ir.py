@@ -54,7 +54,8 @@ def test_init_is_idempotent_and_enforces_constraints(db_path, repo, book):
     assert len(repo.paragraphs("c1")) == 2
 
 
-def test_reference_role_migrates_on_writable_open(tmp_path):
+@pytest.mark.parametrize("role", [ParagraphRole.REFERENCE, ParagraphRole.DIVIDER])
+def test_paragraph_role_migrates_on_writable_open(tmp_path, role):
     path = tmp_path / "legacy.db"
     schema = files("typbook.storage").joinpath("schema.sql").read_text(encoding="utf-8")
     legacy = ParagraphRecord(
@@ -62,7 +63,7 @@ def test_reference_role_migrates_on_writable_open(tmp_path):
         page_end=2, bboxes_json='[{"page":2}]', note_refs_json='[{"label":"1","offset":9}]',
     )
     with connect(path, create=True) as db:
-        db.executescript(schema.replace(",'reference'", ""))
+        db.executescript(schema.replace(f",'{role.value}'", ""))
         repo = BookRepository(db)
         repo.create_book(BookRecord(id="b", title="Legacy"))
         repo.add_chapters([ChapterRecord(id="c", book_id="b", position=1)])
@@ -79,17 +80,17 @@ def test_reference_role_migrates_on_writable_open(tmp_path):
         """)
 
     with connect(path, read_only=True) as db:
-        assert "'reference'" not in db.execute(
+        assert f"'{role.value}'" not in db.execute(
             "SELECT sql FROM sqlite_master WHERE name='paragraphs'"
         ).fetchone()[0]
         assert BookRepository(db).paragraphs("c") == [saved]
 
-    ref = ParagraphRecord(chapter_id="c", position=2, source_text="Lee. Collected Essays.",
-                          role=ParagraphRole.REFERENCE)
+    source_text = "* * *" if role == ParagraphRole.DIVIDER else "Lee. Collected Essays."
+    inserted = ParagraphRecord(chapter_id="c", position=2, source_text=source_text, role=role)
     with connect(path) as db:
         repo = BookRepository(db)
-        repo.add_paragraphs([ref])
-        assert repo.paragraphs("c") == [saved, ref]
+        repo.add_paragraphs([inserted])
+        assert repo.paragraphs("c") == [saved, inserted]
         assert db.execute("PRAGMA foreign_keys").fetchone()[0] == 1
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
         assert db.execute("SELECT paragraph_id FROM paragraph_links").fetchone()[0] == legacy.id
@@ -99,7 +100,7 @@ def test_reference_role_migrates_on_writable_open(tmp_path):
         }
 
     with connect(path) as db:
-        assert BookRepository(db).paragraphs("c") == [saved, ref]
+        assert BookRepository(db).paragraphs("c") == [saved, inserted]
         with db:
             db.execute("DELETE FROM chapters WHERE id='c'")
         assert db.execute("SELECT count(*) FROM paragraphs").fetchone()[0] == 0

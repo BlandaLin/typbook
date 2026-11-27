@@ -206,12 +206,14 @@ class BookRepository(OCRRepositoryMixin, TranslationRepositoryMixin):
     def approved_terms(self, book_id: str) -> list[GlossaryTerm]:
         return self.list_glossary_terms(book_id, approved_only=True)
 
-    def status_counts(self, book_id: str) -> dict[ParagraphStatus, int]:
+    def status_counts(
+        self, book_id: str, *, include_dividers: bool = True,
+    ) -> dict[ParagraphStatus, int]:
         counts = dict.fromkeys(ParagraphStatus, 0)
         for status, count in self.db.execute(
             """SELECT p.status,count(*) FROM paragraphs p JOIN chapters c ON c.id=p.chapter_id
-               WHERE c.book_id=? GROUP BY p.status""",
-            (book_id,),
+               WHERE c.book_id=? AND (? OR p.role<>'divider') GROUP BY p.status""",
+            (book_id, include_dividers),
         ):
             counts[ParagraphStatus(status)] = count
         return counts

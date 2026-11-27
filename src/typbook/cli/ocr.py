@@ -5,7 +5,13 @@ from typing import Annotated
 import typer
 from rich.progress import Progress
 
-from typbook.cli.common import cli_errors, page_range
+from typbook.cli.common import (
+    DatabaseArgument,
+    DatabaseOption,
+    cli_errors,
+    destination_database,
+    page_range,
+)
 from typbook.domain.models import BookRecord
 from typbook.ocr.client import OpenAIVisionOCRClient, PromptStyle
 from typbook.ocr.runner import (
@@ -45,7 +51,8 @@ def _clean_page(raw: str, page_num: int, book: BookRecord) -> str:
 
 def ocr(
     pdf_path: Annotated[Path, typer.Argument(help="Scanned PDF input.")],
-    db: Annotated[Path, typer.Option(help="Destination SQLite database.")],
+    db_path: DatabaseArgument = None,
+    db: DatabaseOption = None,
     pages: Annotated[str | None, typer.Option(help="Inclusive pages, e.g. 1-20.")] = None,
     model: Annotated[str | None, typer.Option(help="Default model is deepseek-ai/DeepSeek-OCR.")] = None,
     base_url: Annotated[str | None, typer.Option(help="OpenAI-compatible API base URL.")] = None,
@@ -72,6 +79,7 @@ def ocr(
 ) -> None:
     """OCR a PDF page by page, then import completed pages into SQLite."""
     with cli_errors():
+        db = destination_database(db_path, db)
         if _same_file(pdf_path, db):
             raise ValueError("Choose distinct PDF and database paths.")
         if not dry_run and export_md is not None:

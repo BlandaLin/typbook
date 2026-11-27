@@ -102,7 +102,7 @@ def test_heading_footnote_blockquote_captions_and_other_markdown_boundaries():
     assert [chapter.title for chapter in parsed.chapters] == ["Body", "A chapter", "Last chapter"]
     assert [p.role for p in parsed.paragraphs] == [
         "body", "heading_2", "heading_3", "heading_4", "blockquote", "footnote",
-        "caption", "caption", "body", "caption", "body", "body", "body", "body", "body",
+        "caption", "caption", "body", "caption", "body", "body", "body", "divider", "body",
         "heading_2", "body",
     ]
     assert [p.source_text for p in parsed.paragraphs[10:15]] == [
@@ -141,7 +141,10 @@ def test_notes_are_classified_before_unescaping_non_code_text():
     ]
 
 
-@pytest.mark.parametrize("heading", ["References", "Bibliography", "Works Cited", "参考文献"])
+@pytest.mark.parametrize("heading", [
+    "References", "Bibliography", "Works Cited", "参考文献", "Selected bibliography",
+    "BIBLIOGRAPHY OF WORKS CITED", "Further Reading",
+])
 def test_markdown_reference_entries_keep_their_role_across_page_anchors(heading):
     markdown = (
         "<!-- typbook:page 1 -->\n# Chapter\n\nA printed statement.[^12]\n\n"
@@ -166,6 +169,15 @@ def test_markdown_reference_entries_keep_their_role_across_page_anchors(heading)
     ]
     partial = PARSER.parse_text(markdown, book=parsed.book, pages=(2, 2))
     assert [p.role for p in partial.paragraphs[:3]] == ["reference", "reference", "footnote"]
+
+
+def test_markdown_dividers_are_standalone_and_do_not_match_symbol_prefixes():
+    dividers = ["* * *", "***", "---", "— — —", "• • •", "___"]
+    prose = ["***emphasis***", "---prefix", "A * * * fragment", "```\n---\n```"]
+    parsed = parse_markdown("\n\n".join(dividers + prose))
+    assert [(p.role, p.source_text) for p in parsed.paragraphs] == (
+        [("divider", text) for text in dividers] + [("body", text) for text in prose]
+    )
 
 
 @pytest.mark.parametrize("next_heading", ["## A new chapter", "### Notes", "### Endnotes"])

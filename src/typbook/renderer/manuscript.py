@@ -121,10 +121,11 @@ def _note(text: TextPair, ordinal: int) -> Note:
     )
 
 
-def _reference_keys(row: ParagraphRecord):
+def _reference_keys(row: ParagraphRecord, *, preserve_inline: bool = False):
     refs = json.loads(row.note_refs_json)
     if not isinstance(refs, list):
-        return
+        refs = []
+    indexed = set()
     for ref in refs:
         if not isinstance(ref, dict) or not ref.get("resolved", True):
             continue
@@ -135,13 +136,19 @@ def _reference_keys(row: ParagraphRecord):
         if isinstance(offset, int) and 0 <= offset <= len(row.source_text):
             # The text already contains this anchor. Keep its printed note at its IR position.
             marker = INLINE_NOTE.match(row.source_text, offset)
-            if marker and marker[1] == label:
+            if marker and marker[1] == label and not preserve_inline:
                 continue
+            if preserve_inline:
+                indexed.add((label, offset))
             yield (page, label), offset
+    if preserve_inline:
+        for marker in INLINE_NOTE.finditer(row.source_text):
+            if (marker[1], marker.start()) not in indexed:
+                yield (row.page_start, marker[1]), marker.start()
 
 
 def _title_key(text: str) -> tuple[str, str]:
-    text = normalize("NFKC", text).casefold().strip()
+    text = normalize("NFKC", INLINE_NOTE.sub("", text)).casefold().strip()
     number = ""
     if match := _CHAPTER_NUMBER.match(text):
         number = match[1] or match[2]
@@ -152,20 +159,28 @@ def _title_key(text: str) -> tuple[str, str]:
 def _opening_duplicates(title: str, rows: list[ParagraphRecord]) -> set[str]:
     number, key = _title_key(title)
     duplicates, number_rows = set(), []
-    for row in rows[:2]:
+    for row in rows:
         row_number, row_key = _title_key(row.source_text)
         if row_number and not row_key:
             if number == row_number:
                 duplicates.add(row.id)
             elif not number:
                 number_rows.append(row.id)
+            else:
+                break
             continue
-        if (not key or not row_key or row.role not in {ParagraphRole.HEADING_1, ParagraphRole.HEADING_2}
+        if (not key or not row_key or not row.role.startswith("heading_")
                 or (number and row_number and number != row_number)):
-            continue
-        if row_key in key or (min(len(key), len(row_key)) >= 6
-                              and SequenceMatcher(None, row_key, key).ratio() >= 0.86):
-            duplicates.add(row.id)
+            break
+        # Lower-level headings often introduce distinct subsections at chapter openings.
+        overlap = row_key in key and (
+            row.role in {ParagraphRole.HEADING_1, ParagraphRole.HEADING_2}
+            or len(row_key) >= 0.75 * len(key)
+        )
+        if not overlap and (min(len(key), len(row_key)) < 6
+                            or SequenceMatcher(None, row_key, key).ratio() < 0.86):
+            break
+        duplicates.add(row.id)
     if duplicates:
         duplicates.update(number_rows)
     return duplicates
@@ -173,6 +188,7 @@ def _opening_duplicates(title: str, rows: list[ParagraphRecord]) -> set[str]:
 
 def _assemble_chapter(
     title_src: str, title_tgt: str, index: int, rows: list[tuple[ParagraphRecord, TextPair]],
+    duplicates: set[str],
 ) -> Chapter:
     # Match a page note only to an unambiguous source anchor on its original page.
     # Otherwise keep the note at its IR position and retain any original markers.
@@ -188,30 +204,46 @@ def _assemble_chapter(
             notes_by_key[row.page_start, note.label].append(row.id)
         elif row.role == ParagraphRole.ENDNOTE:
             endnotes.append(_note(text, len(endnotes) + 1))
-        else:
-            for key, offset in _reference_keys(row):
+        elif row.role != ParagraphRole.DIVIDER:
+            for key, offset in _reference_keys(row, preserve_inline=row.id in duplicates):
                 refs_by_key[key].append((row.id, offset))
 
     for key, positions in refs_by_key.items():
         candidates = notes_by_key[key]
         note = None
-        if len(candidates) == len(positions) == 1:
+        # A note inside the chapter heading would be repeated in Typst's table of contents.
+        if len(candidates) == len(positions) == 1 and positions[0][0] not in duplicates:
             note = footnotes.pop(candidates[0])
         for host_id, offset in positions:
             references[host_id].append(Reference(offset, key[1], note))
 
-    paragraphs = []
+    paragraphs, opening_refs = [], []
     for row, text in rows:
         if row.role == ParagraphRole.ENDNOTE:
             continue
         if row.role == ParagraphRole.FOOTNOTE and row.id not in footnotes:
             continue
         refs = tuple(sorted(references[row.id], key=lambda r: r.offset))
+        if row.id in duplicates:
+            opening_refs.extend(refs)
+            continue
         paragraphs.append(Passage(row.role, text, refs, footnotes.get(row.id)))
 
     # Native PDF outlines commonly repeat the first printed heading as chapter metadata.
     display_name = title_src or f"第 {index} 章"
-    title = Passage(ParagraphRole.HEADING_1, TextPair(display_name, title_tgt or display_name))
+    if opening_refs:
+        # A bookmark need not carry the printed title's note anchors or its exact punctuation.
+        labels = {ref.label for ref in opening_refs}
+
+        def remove_preserved(match: re.Match[str]) -> str:
+            return "" if match[1] in labels else match[0]
+
+        display_name = INLINE_NOTE.sub(remove_preserved, display_name)
+        title_tgt = INLINE_NOTE.sub(remove_preserved, title_tgt)
+    title = Passage(
+        ParagraphRole.HEADING_1, TextPair(display_name, title_tgt or display_name),
+        tuple(replace(ref, offset=len(display_name)) for ref in opening_refs),
+    )
     if not title_src and paragraphs and paragraphs[0].role == ParagraphRole.HEADING_1:
         heading = paragraphs.pop(0)
         title = replace(heading, text=TextPair(heading.text.source, title_tgt or heading.text.target))
@@ -236,21 +268,23 @@ def read_manuscript(
         duplicates = _opening_duplicates(chapter.title, selected_rows)
         rows = []
         for row in selected_rows:
+            if row.role == ParagraphRole.DIVIDER:
+                rows.append((row, TextPair(row.source_text, row.source_text)))
+                continue
             target = ""
             if not source_only:
                 versions = (row.text_final, row.text_polished, row.text_draft)
                 target = next((v for v in versions if v.strip()), "")
                 if target:
                     translated += 1
-            if row.id in duplicates:
-                continue
-            if not source_only and not target and row.role != ParagraphRole.REFERENCE:
+            if (not source_only and not target and row.role != ParagraphRole.REFERENCE
+                    and row.id not in duplicates):
                 fallback += 1
                 first_missing = first_missing or row.id
             rows.append((row, TextPair(row.source_text, target or row.source_text)))
         if selected_rows:
             title_tgt = "" if source_only else chapter.title_tgt.strip()
-            chapters.append(_assemble_chapter(chapter.title.strip(), title_tgt, index, rows))
+            chapters.append(_assemble_chapter(chapter.title.strip(), title_tgt, index, rows, duplicates))
     if fallback and not allow_partial:
         raise RenderError(
             f"{fallback} untranslated paragraph(s) (first: {first_missing}). "

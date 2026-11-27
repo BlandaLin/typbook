@@ -327,14 +327,16 @@ def test_continuation_requires_adjacent_physical_pages(tmp_path, blank, joined):
         assert [(p.page_start, p.page_end) for p in parsed.paragraphs] == [(1, 1), (3, 3)]
 
 
-@pytest.mark.parametrize(("tail", "x", "joined"), [
-    ("The sentence has more than six words", 40, True),
-    ("The sentence has more than six words.", 40, False),
-    ("Too short", 40, False),
-    ("The sentence has more than six words", 48, False),
+@pytest.mark.parametrize(("tail", "x", "head", "joined"), [
+    ("The sentence has more than six words", 40, "Then it continues.", True),
+    ("The sentence has more than six words.", 40, "continues here.", False),
+    ("Too short", 40, "A separate paragraph.", False),
+    ("The sentence has more than six words", 48, "An indented paragraph.", False),
+    ("Too short", 40, "continues here.", True),
+    ("The sentence has more than six words", 48, "continues here.", True),
 ])
-def test_continuation_requires_length_open_sentence_and_left_edge(tmp_path, tail, x, joined):
-    source = pdf(tmp_path, [[(40, 490, tail, 12)], [(x, 100, "continues here.", 12),
+def test_continuation_uses_geometry_or_fragment_start(tmp_path, tail, x, head, joined):
+    source = pdf(tmp_path, [[(40, 490, tail, 12)], [(x, 100, head, 12),
                                                     (40, 320, "Other paragraph.", 12)]])
     assert PARSER.parse(source).diagnostics.cross_page_merges == int(joined)
 
@@ -700,3 +702,161 @@ def test_scope_uses_book_wide_furniture_and_body_size(tmp_path):
     log, = parsed.clean_logs
     assert log.page == 1 and json.loads(log.evidence_json)["pages"] == [1, 2]
     assert len(parsed.diagnostics.pages) == 1 and parsed.diagnostics.total_pages == 2
+
+
+def test_physical_block_tail_stays_with_paragraph_across_page(tmp_path):
+    opening = "The first line of the paragraph ends with a name."
+    tail = "The author also described the view from"
+    continuation = "Mount Pleasant and the edge of the harbor."
+    source = pdf(tmp_path, [
+        [(40, 542, opening, 12), (40, 557, tail, 12)],
+        [(40, 100, continuation, 12)],
+    ])
+    with fitz.open(source) as doc:
+        block, = doc[0].get_text("dict")["blocks"]
+        assert len(block["lines"]) == 2
+        assert block["lines"][0]["bbox"][1] < 540 < block["lines"][1]["bbox"][1]
+    paragraph, = PARSER.parse(source).paragraphs
+    assert paragraph.source_text == f"{opening} {tail} {continuation}"
+    assert (paragraph.page_start, paragraph.page_end, paragraph.continues_from_prev) == (1, 2, True)
+
+
+def test_period_fragment_rejoins_at_indent_and_keeps_note_offsets(tmp_path):
+    left = "The first sentence has no period yet"
+    right = ". As discussed before, this is the next one."
+    marker_left = 40 + fitz.get_text_length(left, fontsize=12)
+    marker_right = 48 + fitz.get_text_length(right, fontsize=12)
+    parsed = PARSER.parse(pdf(tmp_path, [
+        [(40, 490, left, 12), (marker_left, 486, "1", 7)],
+        [(48, 100, right, 12), (marker_right, 96, "2", 7),
+         (40, 230, "A separate passage at the body margin.", 12)],
+    ]))
+    joined, separate = parsed.paragraphs
+    assert joined.source_text == f"{left}[^1]{right}[^2]"
+    assert (joined.page_start, joined.page_end, joined.continues_from_prev) == (1, 2, True)
+    assert [r["offset"] for r in refs(joined)] == [joined.source_text.index(f"[^{n}]") for n in (1, 2)]
+    assert separate.source_text == "A separate passage at the body margin."
+
+
+def test_fullwidth_period_fragment_rejoins_without_whitespace(tmp_path):
+    parsed = PARSER.parse(pdf(tmp_path, [
+        [(40, 490, "前段尚未结束", 12, "china-s")],
+        [(40, 100, "。正如史料所示。", 12, "china-s")],
+    ]))
+    paragraph, = parsed.paragraphs
+    assert paragraph.source_text == "前段尚未结束。正如史料所示。"
+    assert (paragraph.page_start, paragraph.page_end, paragraph.continues_from_prev) == (1, 2, True)
+
+
+def test_indented_blockquote_continues_across_page(tmp_path):
+    body = "This wide prose paragraph establishes the left and the right body margins."
+    opening = "The following words form a quotation"
+    tail = "that was printed at the bottom of the page"
+    head = "When the quotation resumes on the new page it"
+    end = "is still set away from the body margins."
+    parsed = PARSER.parse(pdf(tmp_path, [
+        [(40, 110, body, 12), (40, 125, body, 12), (65, 495, opening, 11), (65, 509, tail, 11)],
+        [(65, 100, head, 11), (65, 114, end, 11), (40, 280, body, 12), (40, 295, body, 12)],
+    ]))
+    quote, = [p for p in parsed.paragraphs if p.role == "blockquote"]
+    assert quote.source_text == f"{opening} {tail} {head} {end}"
+    assert (quote.page_start, quote.page_end, quote.continues_from_prev) == (1, 2, True)
+
+
+@pytest.mark.parametrize("contributors", [False, True])
+def test_part_outline_matches_wrapped_headings_and_preserves_contributed_collections(tmp_path, contributors):
+    first = "Chapter 1: Origins of a Community"
+    second = "Chapter 2: Later Developments"
+    part = "Part One: Early History, 1910–1914"
+    parsed = PARSER.parse(pdf(tmp_path, [
+        [(150, 95, "PART ONE", 17), (135, 124, "EARLY HISTORY,", 17),
+         (155, 150, "1910\x961914", 17)],
+        [(40, 90, "CHAPTER 1", 17), (40, 120, "Origins of a Community", 17),
+         (40, 190, "Narrative before the first chapter ends.", 12)],
+        [(40, 90, "CHAPTER 2", 17), (40, 120, "Later Developments", 17),
+         (40, 190, "Narrative at the start of the second chapter.", 12)],
+    ], toc=[[1, part, 1], [2, first + (" (Morgan)" if contributors else ""), 2],
+            [2, second + (" (Cheng)" if contributors else ""), 3]]))
+    assert [c.title for c in parsed.chapters] == ([part] if contributors else [part, first, second])
+    part_heading, = [p for p in parsed.paragraphs if p.page_start == 1]
+    assert (part_heading.role, part_heading.source_text) == ("heading_1", "PART ONE EARLY HISTORY, 1910–1914")
+    if not contributors:
+        assert [(p.role, p.source_text) for p in parsed.paragraphs if p.role == "heading_2"] == [
+            ("heading_2", "CHAPTER 1 Origins of a Community"),
+            ("heading_2", "CHAPTER 2 Later Developments"),
+        ]
+
+
+def test_unbookmarked_same_level_heading_fragments_join(tmp_path):
+    parsed = PARSER.parse(pdf(tmp_path, [[
+        (40, 100, "Book title", 30), (40, 160, "This book begins with a short narrative.", 12),
+        (40, 220, "Large section", 25), (40, 260, "A second narrative paragraph.", 12),
+        (40, 310, "Medium section", 20), (40, 350, "A third narrative paragraph.", 12),
+        (160, 400, "PART ONE", 17), (160, 433, "EARLY HISTORY", 17),
+        (160, 465, "1910\x961914", 17), (40, 525, "A fourth narrative paragraph.", 12),
+    ]]))
+    heading, = [p for p in parsed.paragraphs if p.role == "heading_4"]
+    assert heading.source_text == "PART ONE EARLY HISTORY 1910–1914"
+
+
+def test_bibliography_variant_keeps_nested_sections_and_divider(tmp_path):
+    parsed = PARSER.parse(pdf(tmp_path, [[
+        (40, 90, "BIBLIOGRAPHY OF WORKS CITED", 18), (40, 135, "Books", 14),
+        (40, 175, "Jones, A. 1910. An Early Account.", 12), (185, 207, "* * *", 12),
+        (40, 239, "Smith, J. 1914. A Later Account.", 12),
+    ]], toc=[[1, "Bibliography of Works Cited", 1], [2, "Books", 1]]))
+    assert [(p.role, p.source_text) for p in parsed.paragraphs] == [
+        ("heading_1", "BIBLIOGRAPHY OF WORKS CITED"), ("heading_2", "Books"),
+        ("reference", "Jones, A. 1910. An Early Account."), ("divider", "* * *"),
+        ("reference", "Smith, J. 1914. A Later Account."),
+    ]
+
+
+@pytest.mark.parametrize("first_line_y", [180, 191])
+def test_endnotes_join_standalone_labels_and_hanging_lines(tmp_path, first_line_y):
+    parsed = PARSER.parse(pdf(tmp_path, [[
+        (40, 100, "NOTES", 18), (40, 180, "1", 8),
+        (66, first_line_y, "A detailed account includes more than one sentence.", 10),
+        (66, first_line_y + 13, "(n.p., [1910]), from a contemporary account.", 10, "heit"),
+        (40, first_line_y + 26, "2 A separate note begins on this line.", 10),
+    ]]))
+    assert [(p.role, p.source_text) for p in parsed.paragraphs] == [
+        ("heading_1", "NOTES"),
+        ("endnote", "1 A detailed account includes more than one sentence. (n.p., [1910]), from a contemporary account."),
+        ("endnote", "2 A separate note begins on this line."),
+    ]
+
+
+def test_endnote_hanging_continuation_keeps_page_span(tmp_path):
+    parsed = PARSER.parse(pdf(tmp_path, [
+        [(40, 100, "NOTES", 18), (40, 490, "1 A citation is the first sentence.", 10),
+         (65, 503, "A second sentence gives more detail in the endnote.", 10)],
+        [(65, 105, "A final sentence continues at the hanging margin.", 10),
+         (40, 118, "2 The next note.", 10)],
+    ]))
+    _, note, following = parsed.paragraphs
+    assert (note.role, note.page_start, note.page_end, note.continues_from_prev) == ("endnote", 1, 2, True)
+    assert note.source_text.endswith("A final sentence continues at the hanging margin.")
+    assert (following.role, following.source_text) == ("endnote", "2 The next note.")
+
+
+def test_reference_heading_variant_does_not_open_region_at_prose_prefix(tmp_path):
+    parsed = PARSER.parse(pdf(tmp_path, [[
+        (40, 105, "This first line ends the sentence.", 12),
+        (40, 205, "references to a related series of events. According to witnesses", 12),
+        (40, 305, "This remains a paragraph of the main text.", 12),
+    ]]))
+    assert [p.role for p in parsed.paragraphs] == ["body", "body", "body"]
+
+
+def test_fragment_repair_preserves_index_entries_with_lowercase_labels(tmp_path):
+    parsed = PARSER.parse(pdf(tmp_path, [
+        [(40, 100, "Index", 18), (40, 220, "Agriculture and local policy 12, 14, 22", 12),
+         (40, 255, "bread 19, 20", 12), (40, 490, "Education and work 23, 25, 28, 32", 12)],
+        [(40, 105, "industry 38, 50", 12), (40, 230, "land use 52, 58", 12)],
+    ]))
+    assert [p.source_text for p in parsed.paragraphs] == [
+        "Index", "Agriculture and local policy 12, 14, 22", "bread 19, 20",
+        "Education and work 23, 25, 28, 32", "industry 38, 50", "land use 52, 58",
+    ]
+    assert parsed.diagnostics.cross_page_merges == 0

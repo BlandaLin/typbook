@@ -26,6 +26,7 @@ def chapter_samples(repo, chapter_id, *, translate_references=False):
     rows = [
         p for p in repo.paragraphs(chapter_id)
         if p.status != ParagraphStatus.SKIPPED
+        and p.role != ParagraphRole.DIVIDER
         and (translate_references or p.role != ParagraphRole.REFERENCE)
     ]
     if not rows:

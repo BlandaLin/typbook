@@ -7,9 +7,10 @@ from typbook.domain.models import ChapterStats, GlossaryTerm, ParagraphStatus
 
 
 class TranslationRepositoryMixin:
-    def list_chapter_stats(self, book_id):
+    def list_chapter_stats(self, book_id, *, include_dividers=True):
+        role_filter = "" if include_dividers else " AND p.role<>'divider'"
         counts = ", ".join(
-            f"count(CASE WHEN p.status='{s.value}' THEN 1 END) AS {s.value}"
+            f"count(CASE WHEN p.status='{s.value}'{role_filter} THEN 1 END) AS {s.value}"
             for s in ParagraphStatus
         )
         rows = self.db.execute(
@@ -161,7 +162,7 @@ class TranslationRepositoryMixin:
                 """UPDATE paragraphs SET status=CASE WHEN text_draft<>'' THEN 'drafted'
                 ELSE 'pending' END, error_message='' WHERE chapter_id IN (SELECT value FROM json_each(?))
                 AND (? IS NULL OR id IN (SELECT value FROM json_each(?)))
-                AND role <> coalesce(?, '')
+                AND role <> 'divider' AND role <> coalesce(?, '')
                 AND ((status='pending' AND text_draft<>'') OR (status='failed' AND ?))""",
                 (json.dumps([c.id for c in chapters]), ids, ids, exclude_role, retry_failed),
             ).rowcount

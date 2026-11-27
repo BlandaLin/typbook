@@ -62,6 +62,8 @@ def _body(passage: Passage, mode: str) -> str:
 
 
 def _role(passage: Passage, mode: str) -> str:
+    if passage.role == ParagraphRole.DIVIDER:
+        return "#scene-divider()"
     if passage.role == ParagraphRole.FOOTNOTE:
         text = passage.detached_note.labeled_text if passage.detached_note else passage.text
         return f"#note-block[{_pair(text, mode)}]"

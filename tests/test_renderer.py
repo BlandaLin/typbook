@@ -97,7 +97,7 @@ def test_publication_template_spacing_and_type():
     assert "inset: (bottom: room), body)" in template and "v(-room)" in template
     for level, above, below in [
         (1, "0pt", "18pt"), (2, "1.4em", "0.8em"),
-        (3, "1.2em", "0.6em"), (4, "1em", "0.5em"),
+        (3, "1.2em", "0.6em"), (4, "1em", "0.7em"),
     ]:
         assert (
             f"show heading.where(level: {level}): "
@@ -106,6 +106,60 @@ def test_publication_template_spacing_and_type():
     assert "columns: (20pt, 1fr)" in template and "align: (right, left)" in template
     assert "set text(size: 8pt, fill: luma(50))" in template
     assert "set text(size: 9pt, fill: luma(40))" in template
+    assert '#let scene-divider() = block(width: 100%, above: 0.9em, below: 0.9em' in template
+    assert 'align(center, text(fill: luma(120), "*  *  *"))' in template
+
+
+@pytest.mark.parametrize(("format", "mode", "marker"), [
+    ("typst", "monolingual", "#scene-divider()"),
+    ("typst", "bilingual", "#scene-divider()"),
+    ("markdown", "bilingual", "---"),
+    ("markdown", "source", "---"),
+])
+def test_scene_dividers_export_without_translation(repo, tmp_path, format, mode, marker):
+    book = repo.create_book(BookRecord(title="Original book"))
+    chapter = ChapterRecord(book_id=book.id, position=1, title="A scene", title_tgt="片段")
+    repo.add_chapters([chapter])
+    repo.add_paragraphs([
+        ParagraphRecord(chapter_id=chapter.id, position=1, role="divider", source_text="* * *"),
+        ParagraphRecord(chapter_id=chapter.id, position=2, source_text="The river rose.",
+                        text_final="江水上涨。", status="drafted"),
+        ParagraphRecord(chapter_id=chapter.id, position=3, role="divider", source_text="• • •",
+                        text_final="过期分隔符", status="drafted"),
+    ])
+    output = tmp_path / f"scene.{format}"
+    result = TypstRenderer().render(repo, book.id, output, format=format, mode=mode)
+    text = output.read_text(encoding="utf-8")
+    assert text.splitlines().count(marker) == 2
+    assert "过期分隔符" not in text
+    assert result.fallback_count == 0
+    assert result.translated_count == (0 if mode == "source" else 1)
+
+
+def test_typst_omits_overlapping_opening_title_and_keeps_its_note(repo, tmp_path):
+    book = repo.create_book(BookRecord(title="Original book"))
+    chapter = ChapterRecord(book_id=book.id, position=1, title="Chapter 1: Along the River, 1900–1910",
+                            title_tgt="第一章 沿河")
+    repo.add_chapters([chapter])
+    rows = [
+        ("heading_4", "CHAPTER 1\nAlong the River\n1900-1910[^*]", "重复章名"),
+        ("heading_4", "The River", "河谷"),
+        ("body", "The river rose.", "江水上涨。"),
+        ("footnote", "* Printed title note.", "刊印说明。"),
+    ]
+    repo.add_paragraphs([
+        ParagraphRecord(chapter_id=chapter.id, position=i, role=role, source_text=source,
+                        text_final=target, status="drafted", page_start=1)
+        for i, (role, source, target) in enumerate(rows, 1)
+    ])
+    output = tmp_path / "titles.typ"
+    TypstRenderer().render(repo, book.id, output, format="typst")
+    text = output.read_text(encoding="utf-8")
+    assert "重复章名" not in text
+    assert r"#chapter([第一章 沿河#noteref[\*];], short-title: [第一章 沿河])" in text
+    assert r"#note-block[\* 刊印说明。]" in text and "#fn[" not in text
+    assert text.count("刊印说明。") == 1
+    assert "#heading(level: 4)[河谷]\n\n江水上涨。" in text
 
 
 @pytest.mark.parametrize("options", [[], ["--toc"], ["--latin-font", "Source Serif 4"]])
@@ -280,6 +334,22 @@ def test_markdown_preserves_inline_notes_and_bibliography(repo, print_edition, t
             (chapter,) = imported.chapters(book.id)
             (reference,) = [p for p in imported.paragraphs(chapter.id) if p.role == "reference"]
             assert reference.source_text == "Lin, Q. The Echo. River Press."
+
+
+def test_source_markdown_keeps_the_existing_bibliography_title(repo, book, tmp_path):
+    repo.add_paragraphs([
+        ParagraphRecord(
+            chapter_id="c1", position=3, role="heading_2", source_text="Bibliography of Works Cited",
+        ),
+        ParagraphRecord(
+            chapter_id="c1", position=4, role="reference", source_text="Park, T. Survey.",
+        ),
+    ])
+    output = tmp_path / "source.md"
+    TypstRenderer().render(repo, book.id, output, format="markdown", mode="source")
+    markdown = output.read_text(encoding="utf-8")
+    assert "## Bibliography of Works Cited\n\nPark, T. Survey." in markdown
+    assert "## References" not in markdown
 
 
 def test_source_markdown_keeps_canonical_note_definitions(repo, book, tmp_path):

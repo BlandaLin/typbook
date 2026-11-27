@@ -110,6 +110,26 @@ def test_epub_container_package_and_navigation(repo, epub_book, tmp_path):
             assert css_href == ("styles/book.css" if name.endswith("nav.xhtml") else "../styles/book.css")
 
 
+def test_epub_scene_divider_is_valid_xhtml_and_needs_no_translation(repo, epub_book, tmp_path):
+    first, _ = repo.chapters(epub_book)
+    repo.add_paragraphs([ParagraphRecord(
+        chapter_id=first.id, position=11, role="divider", source_text="— — —",
+    )])
+    output = tmp_path / "scene.epub"
+    result = TypstRenderer().render(
+        repo, epub_book, output, format="epub", mode="bilingual", chapter_seq_indices={1},
+    )
+    assert result.fallback_count == 0
+    with ZipFile(output) as archive:
+        root = ET.fromstring(archive.read("OEBPS/text/ch001.xhtml"))
+        css = archive.read("OEBPS/styles/book.css").decode()
+    divider, = root.findall('x:body/x:p[@class="scene-divider"]', NS)
+    assert divider.attrib == {"class": "scene-divider", "aria-hidden": "true"}
+    assert divider.text == "* * *" and "— — —" not in "".join(root.itertext())
+    style = re.search(r"\.scene-divider\s*\{([^}]+)\}", css)
+    assert style and all(rule in style[1] for rule in ("margin: .9em 0", "text-align: center", "text-indent: 0"))
+
+
 @pytest.mark.parametrize("mode", ["monolingual", "bilingual"])
 def test_epub_native_footnotes_and_bibliography(repo, epub_book, tmp_path, mode):
     output = tmp_path / "edition.epub"

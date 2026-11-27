@@ -50,6 +50,7 @@ h3 { font-size: 1.15em; margin: 1.2em 0 .5em; }
 h4 { font-size: 1em; margin: 1em 0 .5em; }
 blockquote { margin: 1em 0 1em 1em; padding-left: 1em; border-left: 1px solid #999; }
 .caption { font-size: .9em; text-align: center; text-indent: 0; }
+.scene-divider { margin: .9em 0; text-align: center; text-indent: 0; color: #787878; }
 .bilingual-src { color: #646464; font-size: .92em; }
 .bib-entry { padding-left: 2em; text-indent: -2em; }
 .titlepage { margin: 20% 0 0; text-align: center; }
@@ -160,9 +161,11 @@ class _ChapterXhtml:
         return f'<p class="bilingual-src{style}" xml:lang="{lang}" lang="{lang}">{text}</p>'
 
     def _passage(self, passage: Passage) -> str:
+        role = passage.role
+        if role == ParagraphRole.DIVIDER:
+            return '<p class="scene-divider" aria-hidden="true">* * *</p>'
         same_text = passage.text.source == passage.text.target
         text = self._source(passage) if same_text else self._target(passage)
-        role = passage.role
         style = {ParagraphRole.REFERENCE: "bib-entry", ParagraphRole.CAPTION: "caption"}.get(role, "")
         tag = f"h{role[-1]}" if role.startswith("heading_") else "p"
         class_attr = f' class="{style}"' if style else ""

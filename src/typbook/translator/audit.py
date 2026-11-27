@@ -62,12 +62,15 @@ _LINK = re.compile(
     r"""(?![A-Z0-9-])(?:[/?#][A-Z0-9._~:/?#@!$&*+,;=%-]*)?""",
     re.IGNORECASE | re.ASCII,
 )
-_FOREIGN_ASIDE = re.compile(
+_FOREIGN_BRACKET_ASIDE = re.compile(
     r"""（(?:[^（）]|（[^（）]*）)*）|\((?:[^()]|\([^()]*\))*\)"""
     r"""|\[[^\[\]]*\]|［[^［］]*］|【[^【】]*】"""
-    r"""|《[^《》]*》|“[^“”]*”|‘[^‘’]*’|「[^「」]*」|『[^『』]*』"""
+)
+_FOREIGN_QUOTE = re.compile(
+    r"""《[^《》]*》|“[^“”]*”|‘[^‘’]*’|「[^「」]*」|『[^『』]*』"""
     r"""|"[^"\n]*"|(?<![A-Za-z])'[^'\n]*'(?![A-Za-z])"""
 )
+_ASIDE_LABEL = re.compile(r"^.\s*(?:原文|英文)\s*[：:]\s*")
 _ACRONYM = re.compile(rf"(?<![{_LATIN}0-9_])[A-Z]{{2,}}[0-9]*(?:\([a-z]+\))?(?![{_LATIN}0-9_])")
 _ENGLISH_RUN = re.compile(
     rf"(?<![{_LATIN}0-9_'’-])(?:[A-Za-z][a-z]+|[aAI])"
@@ -93,7 +96,7 @@ def _term_pattern(term: str) -> re.Pattern[str]:
 
 
 def _mask_aside(match: re.Match[str]) -> str:
-    aside = re.sub(r"^.(?:原文|英文)\s*[：:]\s*", "", match[0])
+    aside = _ASIDE_LABEL.sub("", match[0])
     return _MASK if _LATIN_WORD.search(aside) and not _CJK.search(aside) else match[0]
 
 
@@ -101,7 +104,13 @@ def _english_leak(
     source: str, target: str, approved: list[re.Pattern[str]]
 ) -> tuple[AuditSeverity, str] | None:
     visible = _NOTE_REF.sub(_MASK, _LINK.sub(_MASK, target))
-    visible = _FOREIGN_ASIDE.sub(_mask_aside, visible)
+    # Mask brackets before quotes. Repeat when masking exposes an enclosing aside.
+    while True:
+        masked = _FOREIGN_BRACKET_ASIDE.sub(_mask_aside, visible)
+        masked = _FOREIGN_QUOTE.sub(_mask_aside, masked)
+        if masked == visible:
+            break
+        visible = masked
     words = _LATIN_WORD.findall(visible)
     if not words:
         return None
@@ -212,7 +221,7 @@ def audit_book(
         pattern = _term_pattern(term.term_src)
         if term.term_src.isascii():
             approved.append(pattern)
-        if not term.local_context.strip():
+        if not term.local_context.strip() and len(term.term_src.split()) < 4:
             glossary.append((pattern, term.term_src, term.term_tgt))
 
     issues = []
@@ -239,7 +248,7 @@ def audit_book(
             check(seq, None, chapter.title, chapter.title_tgt)
         for row in active:
             if (
-                row.role != ParagraphRole.REFERENCE
+                row.role not in (ParagraphRole.REFERENCE, ParagraphRole.DIVIDER)
                 and row.status in (ParagraphStatus.DRAFTED, ParagraphStatus.POLISHED)
                 and row.text_final.strip()
             ):

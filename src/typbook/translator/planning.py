@@ -33,6 +33,7 @@ def plan_work(
     retranslate=False,
     translate_references=False,
 ):
+    """Select translatable work for both the scheduler and the offline estimator."""
     selected = None if paragraph_ids is None else set(paragraph_ids)
     if selected is not None:
         known = set(repo.ordered_paragraph_ids(book_id))
@@ -46,6 +47,7 @@ def plan_work(
             if (
                 (selected is not None and p.id not in selected)
                 or p.status == ParagraphStatus.SKIPPED
+                or p.role == ParagraphRole.DIVIDER
                 or (not translate_references and p.role == ParagraphRole.REFERENCE)
             ):
                 continue

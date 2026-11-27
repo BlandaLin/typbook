@@ -46,6 +46,10 @@ def _paragraphs_schema(db: sqlite3.Connection) -> str:
     return row["sql"] if row else ""
 
 
+def _paragraphs_need_rebuild(schema: str) -> bool:
+    return bool(schema) and ("'reference'" not in schema or "'divider'" not in schema)
+
+
 def _needs_migration(db: sqlite3.Connection) -> bool:
     schema = _paragraphs_schema(db)
     if not schema:
@@ -55,7 +59,7 @@ def _needs_migration(db: sqlite3.Connection) -> bool:
     books = {row["name"] for row in db.execute("PRAGMA table_info(books)")}
     chapters = {row["name"] for row in db.execute("PRAGMA table_info(chapters)")}
     return (
-        "'reference'" not in schema
+        _paragraphs_need_rebuild(schema)
         or not {"text_final", "text_draft", "text_polished", "error_message"} <= paragraphs
         or "reasoning_tokens" not in runs
         or not {"brief_prepared", "ocr_ingest_sha256"} <= books
@@ -108,12 +112,12 @@ def _migrate(db: sqlite3.Connection) -> None:
             db.execute("ALTER TABLE clean_audit_logs ADD COLUMN evidence_json TEXT NOT NULL DEFAULT '{}'")
 
         # executescript() implicitly commits. Keep DDL and row migration in one transaction.
-        schema = _paragraphs_schema(db)
+        rebuild = _paragraphs_need_rebuild(_paragraphs_schema(db))
         statement = ""
         for line in sql.splitlines(keepends=True):
             statement += line
             if sqlite3.complete_statement(statement):
-                if schema and "'reference'" not in schema and statement.lstrip().startswith(
+                if rebuild and statement.lstrip().startswith(
                     "CREATE TABLE IF NOT EXISTS paragraphs ("
                 ):
                     _rebuild_paragraphs(db, statement)

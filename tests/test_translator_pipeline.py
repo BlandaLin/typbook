@@ -545,6 +545,36 @@ def test_references_skip_even_in_preparation_samples(repo, book):
     assert repo.paragraphs("c1")[-1].status == "pending"
 
 
+def test_divider_consumes_no_requests_or_preparation_tokens(repo, book):
+    repo.update_book_profile(book.id, BookProfile())
+    repo.update_chapter_summary("c1", "")
+    options = {"preset": "literary", "translate_references": True}
+    baseline = estimate_book(repo, book.id, **options)
+    divider = ParagraphRecord(
+        id="scene-break", chapter_id="c1", position=3, role="divider", source_text="* * *",
+    )
+    repo.add_paragraphs([divider])
+    assert estimate_book(repo, book.id, **options) == baseline
+    assert divider.id not in {
+        sample["id"] for sample in book_samples(repo, book.id, translate_references=True)
+    }
+
+    fake = Fake()
+    result = translate_book(repo, book.id, fake, **options)
+    assert result.requests == baseline[0].requests
+    assert all(divider.id not in call[3] for call in fake.calls)
+    assert repo.paragraphs("c1")[-1] == divider
+
+    with repo.atomic():
+        repo.db.execute("UPDATE chapters SET title='Untranslated chapter title' WHERE id='c1'")
+    fake = Fake()
+    scope = {"paragraph_ids": [divider.id], "retranslate": True}
+    (estimate,) = estimate_book(repo, book.id, **options, **scope)
+    result = translate_book(repo, book.id, fake, **options, **scope)
+    assert estimate.requests == estimate.total_tokens == estimate.cost_usd == result.requests == 0
+    assert not fake.calls and repo.paragraphs("c1")[-1] == divider
+
+
 def test_reference_translation_flag_reaches_estimate_and_execution(
     repo, db_path, book, monkeypatch
 ):

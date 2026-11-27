@@ -13,7 +13,7 @@ import typer
 from pydantic import TypeAdapter
 from rich.console import Console
 from rich.progress import Progress
-from rich.table import Table
+from rich.table import Column, Table
 from rich.text import Text
 
 from typbook.domain.errors import TypbookError
@@ -109,26 +109,31 @@ def selected_chapter_indices(
 
 
 def chapters(db_path: Path, book: BookOption = None):
-    """List chapter numbers, page spans, sizes and translation states."""
+    """List chapter numbers, page spans, global paragraph IDs and translation states."""
     with selected_book(db_path, book) as (repo, record):
         table = Table(
             "#",
             "Title",
             "Pages",
             "Paras",
+            Column("Para IDs", no_wrap=True),
             "Chars",
             *(s.value for s in ParagraphStatus),
             title=Text(record.title),
         )
-        for c in repo.list_chapter_stats(record.id):
+        offset = 0
+        for c in repo.list_chapter_stats(record.id, include_dividers=False):
+            end = offset + c.paragraph_count
             table.add_row(
                 str(c.seq_index),
                 Text(c.title_src),
                 f"{c.page_start or '–'}–{c.page_end or '–'}",
                 str(c.paragraph_count),
+                f"{offset + 1}–{end}" if c.paragraph_count else "-",
                 str(c.char_count),
                 *(str(getattr(c, s.value)) for s in ParagraphStatus),
             )
+            offset = end
         console.print(table)
 
 
@@ -262,12 +267,23 @@ def audit(
         typer.echo(f"Requeued {len(reset_ids)} paragraphs.")
 
 
+def _paragraph_selection_help(db_path: Path, book: str | None) -> None:
+    command = f'typbook chapters "{db_path}"'
+    if book is not None:
+        command += f' --book "{book}"'
+    console.print(Text(
+        "The --paragraphs option uses global 1-based paragraph IDs.\n"
+        f"Check the Para IDs column with this command.\n{command}",
+        style="yellow",
+    ), soft_wrap=True)
+
+
 def translate(
     db_path: Path,
     preset: PresetName = PresetName.BALANCED,
     chapters: ChapterSelection = None,
     paragraphs: Annotated[
-        str | None, typer.Option(help="Paragraph IDs or 1-based book positions.")
+        str | None, typer.Option(help="Global 1-based paragraph IDs, ranges, or stored record IDs.")
     ] = None,
     fast_model: FastModelOption = None,
     smart_model: SmartModelOption = None,
@@ -296,7 +312,11 @@ def translate(
         seq = selected_chapter_indices(repo, record.id, chapters)
         ids = None
         if paragraphs is not None:
-            ids = _select(paragraphs, repo.ordered_paragraph_ids(record.id), literal_ids=True)
+            try:
+                ids = _select(paragraphs, repo.ordered_paragraph_ids(record.id), literal_ids=True)
+            except ValueError:
+                _paragraph_selection_help(db_path, book)
+                raise
         rates = None
         if pricing:
             rates = {
@@ -314,13 +334,18 @@ def translate(
             "pricing": rates,
         }
         (estimate,) = estimate_book(repo, record.id, **options)
+        empty_paragraph_scope = paragraphs is not None and not estimate.requests
+        if empty_paragraph_scope:
+            console.print(Text("No pending work matches the selected paragraph IDs.", style="yellow"))
+            _paragraph_selection_help(db_path, book)
         if dry_run:
-            typer.echo(
-                f"{preset.value} | prep {estimate.prep_requests} | draft batches {estimate.draft_batches}"
-                f" | polish batches {estimate.polish_batches} | requests {estimate.requests}"
-                f" | input hit/miss {estimate.input_cache_hit_tokens}/{estimate.input_cache_miss_tokens}"
-                f" | output {estimate.output_tokens} | estimated USD {estimate.cost_usd:.9f}"
-            )
+            if not empty_paragraph_scope:
+                typer.echo(
+                    f"{preset.value} | prep {estimate.prep_requests} | draft batches {estimate.draft_batches}"
+                    f" | polish batches {estimate.polish_batches} | requests {estimate.requests}"
+                    f" | input hit/miss {estimate.input_cache_hit_tokens}/{estimate.input_cache_miss_tokens}"
+                    f" | output {estimate.output_tokens} | estimated USD {estimate.cost_usd:.9f}"
+                )
             if max_cost_usd is not None:
                 typer.echo(f"Run budget USD {Decimal(str(max_cost_usd))}")
             return
@@ -336,7 +361,8 @@ def translate(
                     retry_failed=True,
                     exclude_role=None if translate_references else ParagraphRole.REFERENCE,
                 )
-            typer.echo("No pending work in this scope.")
+            if not empty_paragraph_scope:
+                typer.echo("No pending work in this scope.")
             return
         with (
             OpenAICompatibleClient(

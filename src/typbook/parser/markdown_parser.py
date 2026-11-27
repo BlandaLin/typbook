@@ -8,10 +8,11 @@ from pathlib import Path
 from string import punctuation
 
 from typbook.domain.errors import TypbookError
+from typbook.domain.headings import is_reference_heading
 from typbook.domain.models import BookRecord, ChapterRecord, CleanAuditRecord, ParagraphRecord
 from typbook.domain.models import ParagraphRole as Role
 from typbook.parser.base import BookParser, PageDiagnostics, ParseDiagnostics, ParseResult
-from typbook.parser.text import REFERENCE_HEADINGS, cjk, join_text
+from typbook.parser.text import DIVIDER, cjk, join_text
 
 ANCHOR = re.compile(r"^[ \t]*<!--[ \t]*typbook:page[ \t]+([1-9][0-9]*)[ \t]*-->[ \t]*$")
 FENCE = re.compile(r"^[ \t]*(`{3,})([^`]*)$")
@@ -27,7 +28,6 @@ CAPTION = re.compile(
 )
 LIST = re.compile(r"^[ \t]*(?:[-+*]|\d{1,9}[.)])[ \t]+")
 IMAGE = re.compile(r"^[ \t]*!\[[^\]]*\](?:\(.*\)|\[[^\]]*\])[ \t]*$")
-RULE = re.compile(r"^[ \t]*(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$")
 TABLE_RULE = re.compile(r"^[ \t]*\|?[ \t]*:?-+:?(?:[ \t]*\|[ \t]*:?-+:?)+[ \t]*\|?[ \t]*$")
 CLOSERS = "\"'”’»）)」』】]》〉"
 STOP = re.compile(rf"[.!?。！？:：…][{re.escape(CLOSERS)}]*(?:\[\^[^\]]+\])*$")
@@ -160,7 +160,7 @@ def _kind(line: str) -> str:
     stripped = line.lstrip()
     for pattern, kind in (
         (FENCE, "code"), (HEADING, "heading"), (QUOTE, "quote"), (FOOTNOTE, "note"),
-        (RULE, "literal"), (LIST, "list"), (IMAGE, "image"), (CAPTION, "caption"),
+        (DIVIDER, "divider"), (LIST, "list"), (IMAGE, "image"), (CAPTION, "caption"),
     ):
         if pattern.match(stripped):
             return kind
@@ -232,8 +232,8 @@ def _blocks(lines: list[str]):
             while i < len(lines) and "|" in lines[i] and _kind(lines[i]) in {"table", "prose"}:
                 i += 1
             yield _text_block("\n".join(lines[start:i]))
-        elif kind in {"image", "literal"}:
-            yield _text_block(line)
+        elif kind in {"image", "divider"}:
+            yield _text_block(line, Role.DIVIDER if kind == "divider" else Role.BODY)
         else:
             role = Role.CAPTION if kind == "caption" or after_image else Role.BODY
             text = line.strip()
@@ -271,7 +271,7 @@ def _batches(pages):
             if block.role in HEADINGS:
                 level = 1 + HEADINGS.index(block.role)
                 name = " ".join(block.text.casefold().split())
-                if name in REFERENCE_HEADINGS:
+                if is_reference_heading(name):
                     reference_level = level
                 elif reference_level is not None and (
                     level <= max(reference_level, 2) or name in {"index", "notes", "endnotes", "end notes"}

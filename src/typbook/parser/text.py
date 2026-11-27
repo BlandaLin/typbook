@@ -11,7 +11,7 @@ MARKER = re.compile(r"(?:[0-9]{1,3}|[*†‡§])")
 NOTE_LABEL_PATTERN = r"(?:\[(\d+)\]|(\d+)[.)]?|[*†‡§])"
 NOTE_LABEL = re.compile(NOTE_LABEL_PATTERN)
 NOTE = re.compile(rf"^{NOTE_LABEL_PATTERN}\s+(?=\S)")
-REFERENCE_HEADINGS = {"references", "bibliography", "works cited", "参考文献"}
+DIVIDER = re.compile(r"\A\s*([*_\-–—•·])(?:\s*\1){2,}\s*\Z")
 
 
 @dataclass(frozen=True)

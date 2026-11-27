@@ -1,5 +1,7 @@
 import re
 from contextlib import contextmanager
+from pathlib import Path
+from typing import Annotated
 
 import typer
 from rich.console import Console
@@ -8,6 +10,8 @@ from rich.text import Text
 from typbook.domain.errors import TypbookError
 
 errors = Console(stderr=True)
+DatabaseArgument = Annotated[Path | None, typer.Argument(help="Destination SQLite database.")]
+DatabaseOption = Annotated[Path | None, typer.Option("--db", help="Destination SQLite database.")]
 
 
 @contextmanager
@@ -17,6 +21,20 @@ def cli_errors():
     except (TypbookError, OSError, ValueError) as exc:
         errors.print(Text(f"typbook: {exc}", style="red"))
         raise typer.Exit(1) from exc
+
+
+def destination_database(db_path: Path | None, db: Path | None) -> Path:
+    if db_path is None:
+        if db is None:
+            raise typer.BadParameter(
+                "Provide the destination database as DB_PATH or --db.", param_hint="DB_PATH/--db"
+            )
+        return db
+    if db is not None and db_path.resolve() != db.resolve():
+        raise typer.BadParameter(
+            "DB_PATH and --db point to different paths.", param_hint="DB_PATH/--db"
+        )
+    return db_path
 
 
 def page_range(value: str | None) -> tuple[int, int] | None:

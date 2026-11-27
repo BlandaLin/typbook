@@ -61,6 +61,29 @@ def test_english_leak_exemptions(repo, book):
     assert not audit_book(repo, book.id).issues
 
 
+def test_academic_originals_leave_unparenthesized_english_visible(repo, book):
+    add_rows(repo, [
+        ("transliteration", "The good lads", "好小伙子们［rebiata］"),
+        ("name", "Lenin", "列宁（Lenin）"),
+        ("nested", "The workers", "工人【workers【 原文： workers 】】出场。"),
+        ("mixed", "A disagreement", "只要 bogdanov 的思想分歧"),
+    ])
+    report = audit_book(repo, book.id)
+    assert flags(report) == {("mixed", "untranslated_or_english_leak", "medium")}
+    assert "bogdanov" in report.issues[0].detail
+
+
+def test_english_leak_inside_chinese_quotes(repo, book):
+    add_rows(repo, [
+        ("transliteration", "The good lads", "“虽然缺乏政治成熟度的好小伙子们［rebiata］”"),
+        ("name", "He mentioned Lenin's views", "“他提到列宁（Lenin）的观点”"),
+        ("mixed", "A disagreement", "“只要 bogdanov 的思想分歧不构成威胁”"),
+    ])
+    report = audit_book(repo, book.id)
+    assert flags(report) == {("mixed", "untranslated_or_english_leak", "medium")}
+    assert report.issues[0].detail == "English text in translation (bogdanov)"
+
+
 @pytest.mark.parametrize(("language", "expected"), [("ja-JP", True), ("ko_KR", True), ("en", False)])
 def test_english_leak_depends_on_target_language(repo, language, expected):
     book = repo.create_book(BookRecord(title="Another book", target_language=language))
@@ -114,6 +137,8 @@ def test_global_glossary_drift_in_paragraphs_and_chapter_titles(repo, book):
         ("soviets", "苏维埃", True, ""), ("assembly", "议会", True, ""),
         ("state", "国家", True, ""), ("estate", "庄园", False, ""),
         ("land", "土地", True, "agriculture"),
+        ("central committee", "中央委员会", True, ""),
+        ("the right to strike", "罢工的权利", True, ""),
     ]:
         repo.save_term(GlossaryTerm(
             book_id=book.id, term_src=term, term_tgt=target, approved=approved, local_context=context,
@@ -121,6 +146,8 @@ def test_global_glossary_drift_in_paragraphs_and_chapter_titles(repo, book):
     add_rows(repo, [
         ("drift", "The SOVIETS took the estate and land.", "苏俄收归地产。"),
         ("kept", "The Soviets met.", "苏维埃开会了。"),
+        ("descriptive", "The Central Committee recognized the right to strike.",
+         "中央委员会承认工人可以罢工。"),
     ])
     report = audit_book(repo, book.id)
     assert len(report.issues) == 2
@@ -144,6 +171,7 @@ def test_audit_respects_chapter_order_status_role_and_read_only_connection(repo,
             ("pending", "雨停了。", "pending", "body"),
             ("skipped", "雨停了。", "skipped", "body"),
             ("reference", "雨停了。", "drafted", "reference"),
+            ("divider", "雨停了。", "drafted", "divider"),
             ("failed", "雨停了。", "failed", "body"),
         ], 10)
     )

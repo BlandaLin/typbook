@@ -45,7 +45,7 @@
   show heading.where(level: 3): set text(size: 14pt)
   show heading.where(level: 3): it => keep-heading(it.body, above: 1.2em, below: 0.6em)
   show heading.where(level: 4): set text(size: 12pt)
-  show heading.where(level: 4): it => keep-heading(it.body, above: 1em, below: 0.5em)
+  show heading.where(level: 4): it => keep-heading(it.body, above: 1em, below: 0.7em)
   show quote.where(block: true): it => {
     set text(font: kai)
     set par(first-line-indent: 0pt, leading: leading)
@@ -125,6 +125,11 @@
   set text(size: 10pt)
   set par(first-line-indent: 0pt, justify: false)
   body
+})
+
+#let scene-divider() = block(width: 100%, above: 0.9em, below: 0.9em, {
+  set par(first-line-indent: 0pt, justify: false)
+  align(center, text(fill: luma(120), "*  *  *"))
 })
 
 #let page-note(body, sequence, pattern) = {

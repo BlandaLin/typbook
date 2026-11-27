@@ -10,7 +10,14 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from typbook.cli.common import cli_errors, errors, page_range
+from typbook.cli.common import (
+    DatabaseArgument,
+    DatabaseOption,
+    cli_errors,
+    destination_database,
+    errors,
+    page_range,
+)
 from typbook.cli.ocr import ocr
 from typbook.cli.translation import (
     BookOption,
@@ -63,7 +70,7 @@ def status(db_path: Path) -> None:
             console.print("No books in the database.")
         for book in books:
             table = Table("Metric", "Recorded", title=Text(book.title), title_justify="left")
-            for state, count in repo.status_counts(book.id).items():
+            for state, count in repo.status_counts(book.id, include_dividers=False).items():
                 table.add_row(state.value, str(count))
             usage = repo.usage(book.id)
             table.add_row("Approved terms", str(len(repo.approved_terms(book.id))))
@@ -143,7 +150,8 @@ def estimate(
 @app.command(no_args_is_help=True)
 def parse(
     input_path: Path,
-    db: Annotated[Path, typer.Option(help="Destination SQLite database.")],
+    db_path: DatabaseArgument = None,
+    db: DatabaseOption = None,
     pages: Annotated[str | None, typer.Option(help="Inclusive physical or marked page range, e.g. 1-30.")] = None,
     title: str | None = None,
     author: str | None = None,
@@ -155,6 +163,7 @@ def parse(
     """Import a text-layer PDF or a UTF-8 Markdown book into SQLite."""
     start = perf_counter()
     with cli_errors():
+        db = destination_database(db_path, db)
         scope = page_range(pages)
         suffix = input_path.suffix.lower()
         if suffix == ".pdf":

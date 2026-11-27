@@ -4,6 +4,7 @@ import re
 from functools import partial
 from html import escape
 
+from typbook.domain.headings import is_reference_heading
 from typbook.domain.models import ParagraphRole
 from typbook.renderer.manuscript import (
     INLINE_NOTE,
@@ -19,7 +20,6 @@ _INLINE = str.maketrans({ch: "\\" + ch for ch in r"\`*_[]$|~"})
 _SOURCE_INLINE = _INLINE | str.maketrans({ch: "\\" + ch for ch in "<>&"})
 _BLOCK_START = re.compile(r"^(\s*)([#>+=-]|\d+([.)])(?=\s))", re.MULTILINE)
 _NOTE_DEFINITION = re.compile(r"^\[\^[^\]\n]+\]:[ \t]*")
-_BIBLIOGRAPHY_TITLES = {"references", "bibliography", "works cited", "参考文献"}
 
 
 def _plain(text: str, *, source_only: bool = False) -> str:
@@ -87,6 +87,8 @@ class _ChapterMarkdown:
         return self.plain(f"[{ref.label}]") if self.source_only else _mark(ref.label)
 
     def paragraph(self, passage: Passage) -> str:
+        if passage.role == ParagraphRole.DIVIDER:
+            return "---"
         if passage.detached_note:
             note = passage.detached_note
             if _NOTE_DEFINITION.fullmatch(note.printed_prefix) and (
@@ -123,8 +125,7 @@ class _ChapterMarkdown:
 
 
 def _bibliography_heading(passage: Passage) -> bool:
-    title = " ".join(passage.text.source.casefold().split())
-    return passage.role.startswith("heading_") and title in _BIBLIOGRAPHY_TITLES
+    return passage.role.startswith("heading_") and is_reference_heading(passage.text.source)
 
 
 def build_markdown(manuscript: Manuscript, *, mode: str = "monolingual") -> str:
