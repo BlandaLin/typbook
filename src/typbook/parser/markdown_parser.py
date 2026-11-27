@@ -9,10 +9,16 @@ from string import punctuation
 
 from typbook.domain.errors import TypbookError
 from typbook.domain.headings import is_reference_heading
-from typbook.domain.models import BookRecord, ChapterRecord, CleanAuditRecord, ParagraphRecord
+from typbook.domain.models import (
+    BookRecord,
+    ChapterRecord,
+    CleanAuditRecord,
+    ParagraphRecord,
+    SourceType,
+)
 from typbook.domain.models import ParagraphRole as Role
 from typbook.parser.base import BookParser, PageDiagnostics, ParseDiagnostics, ParseResult
-from typbook.parser.text import DIVIDER, cjk, join_text
+from typbook.parser.text import DIVIDER, WRAPPED_WORD_HYPHEN, cjk, join_text, normalize_glyphs
 
 ANCHOR = re.compile(r"^[ \t]*<!--[ \t]*typbook:page[ \t]+([1-9][0-9]*)[ \t]*-->[ \t]*$")
 FENCE = re.compile(r"^[ \t]*(`{3,})([^`]*)$")
@@ -59,8 +65,8 @@ def _fence_after(line: str, fence: int) -> int:
 
 
 def _grounded_lines(text: str):
-    """Strip metadata across physical lines, leaving fenced lines literal."""
-    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    """Clean physical glyphs and strip grounding metadata outside fences."""
+    text = normalize_glyphs(text).replace("\r\n", "\n").replace("\r", "\n")
     fence = 0
     cursor = 0
     while cursor <= len(text):
@@ -157,6 +163,8 @@ class Block:
 
 
 def _text_block(text: str, role: Role = Role.BODY, *, prose: bool = False) -> Block:
+    if prose:
+        text = WRAPPED_WORD_HYPHEN.sub("", text)
     text = INLINE_MARKDOWN.sub(lambda match: match[1] or match[0], text)
     return Block(text, role, prose)
 
@@ -362,6 +370,7 @@ class MarkdownBookParser(BookParser):
         digest = sha256(raw).hexdigest()
         book = BookRecord(
             id=digest, source_sha256=digest, source_path=str(source), title=title or source.stem,
+            source_type=SourceType.MARKDOWN,
             author=author or "", source_language=source_lang, target_language=target_lang,
         )
         return self.parse_text(raw.decode("utf-8-sig"), book=book, pages=pages)

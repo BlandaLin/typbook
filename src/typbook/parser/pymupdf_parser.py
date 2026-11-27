@@ -6,7 +6,7 @@ from pathlib import Path
 import pymupdf
 
 from typbook.domain.errors import TypbookError
-from typbook.domain.models import BookRecord
+from typbook.domain.models import BookRecord, SourceType
 from typbook.parser.base import BookParser, ParseResult
 from typbook.parser.geometry import (
     build_profile,
@@ -16,7 +16,7 @@ from typbook.parser.geometry import (
     strip_marginals,
 )
 from typbook.parser.structure import assemble, check_text
-from typbook.parser.text import FORMAT_CONTROLS
+from typbook.parser.text import normalize_glyphs
 
 
 class PyMuPDFBookParser(BookParser):
@@ -33,7 +33,7 @@ class PyMuPDFBookParser(BookParser):
                 numbers = page_numbers(doc, pages)
                 total = len(doc)
                 meta = doc.metadata
-                outline = [(level, name.translate(FORMAT_CONTROLS), number)
+                outline = [(level, normalize_glyphs(name), number)
                            for level, name, number in doc.get_toc() if any(c.isalnum() for c in name)]
                 # Running furniture and modal typography need evidence from the entire book,
                 # including when the requested output is a single physical page.
@@ -42,6 +42,7 @@ class PyMuPDFBookParser(BookParser):
             raise TypbookError(f"Cannot read PDF {source.name}: {exc}") from exc
 
         book = BookRecord(id=digest, source_sha256=digest, source_path=str(source),
+                          source_type=SourceType.NATIVE_PDF,
                           title=title or meta.get("title") or source.stem,
                           author=author if author is not None else (meta.get("author") or ""),
                           source_language=source_lang, target_language=target_lang)

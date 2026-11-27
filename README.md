@@ -5,6 +5,7 @@
 Typbook 将书籍拆成按章组织的段落，把原文、术语表、各版译文和用量记录保存在本地 SQLite。可以随时从检查点续跑，也可以只处理指定章节或段落。
 
 - **原生 PDF 与扫描 PDF 双轨导入**。带文本层的 PDF 直接解析，扫描 PDF 支持逐页 OCR，也可导入外部工具生成的 Markdown。
+- **三层输入抗噪**。导入时清洗物理字形，翻译时按书籍来源添加上下文并匹配术语异写，质检时标记疑似粘连的年份。
 - **翻译和 OCR 受控并发**。用 `--concurrency N` 控制同时在途的请求数，默认 3。达到本次运行的费用阈值后，停止派发并保存已在途的结果。
 - **零 AI 译文质检**。`typbook audit` 离线检查英文残留、注号、数字和全局术语，可定位并重新排队待修段落。
 - **三种阅读格式**。同一份译稿可导出 Typst A5 PDF、带阅读器原生脚注的 EPUB 3，以及便于校对的 Markdown，均支持单语和双语。
@@ -19,7 +20,7 @@ flowchart LR
     P --> DB[(SQLite IR<br/>书 / 章 / 段落 / 术语 / 用量)]
     M --> DB
     DB <--> T[翻译层 · 准备 / 初译 / 润色]
-    T <--> API[聊天补全 API]
+    T <--> API[OpenAI 兼容 API 或 Anthropic Messages]
     DB --> R[渲染层 · 单语 / 双语]
     R --> MD[Markdown]
     R --> EPUB[原生 EPUB 3]
@@ -46,7 +47,7 @@ uv run typbook --help
 
 ## 从原生 PDF 到译稿
 
-以下示例把本地的 `source.pdf` 解析到 `work/book.db`。先查看章节编号与三个预设的离线预算。内置费率是部分 DeepSeek、OpenAI 和 Gemini 模型的参考价。
+以下示例把本地的 `source.pdf` 解析到 `work/book.db`。先查看章节编号与三个预设的离线预算。内置费率涵盖部分 DeepSeek、OpenAI、Gemini 和 Claude 模型。
 
 ```powershell
 uv run typbook parse .\source.pdf --db .\work\book.db
@@ -98,6 +99,21 @@ uv run typbook translate .\work\book.db --base-url https://openrouter.ai/api/v1 
 
 未配置费率的模型可直接使用，`estimate`、`translate` 和 `status` 会提示相应用量按 USD 0.00 记账。云端实际费用以服务商账单为准。用 `--pricing .\work\rates.json` 覆盖费率后，估算和后续请求按指定费率记账。翻译与 OCR 的请求超时均默认 120 秒，可通过 `--timeout` 调整。
 
+### Anthropic 原生 Messages 与提示词缓存
+
+默认的 `--provider auto` 在端点属于 `anthropic.com`，或未配置端点且快译或润色模型名以 `claude-` 开头时，使用 `https://api.anthropic.com/v1/messages`。显式配置 OpenRouter 或本地兼容网关时，自动模式沿用 OpenAI 兼容协议。可用 `--provider anthropic`、`--provider openai` 或 `TYPBOOK_PROVIDER` 固定协议。Anthropic 密钥依次取自 `--api-key`、`TYPBOOK_API_KEY` 和 `ANTHROPIC_API_KEY`。
+
+`--dry-run` 离线显示生效的协议和完整端点。Anthropic 请求在静态 system 内容块结尾设置 `ephemeral` 缓存断点。`--max-tokens` 默认 8192，也可用 `TYPBOOK_MAX_TOKENS` 设置。Literary 预设在同一端点调用两个模型槽位，请为两个槽位填写该端点支持的模型。
+
+```powershell
+uv run typbook translate .\work\book.db --fast-model claude-sonnet-4-5 --dry-run
+uv run typbook estimate .\work\book.db --fast-model claude-sonnet-4-5 --smart-model claude-opus-4-5
+$env:ANTHROPIC_API_KEY = Read-Host 'Anthropic API key' -MaskInput
+uv run typbook translate .\work\book.db --preset literary --fast-model claude-sonnet-4-5 --smart-model claude-opus-4-5
+```
+
+Sonnet 4.5、Opus 4.5 和 Haiku 4.5 的内置参考费率将缓存读取按普通输入费率的 0.1 倍计费，写入按 1.25 倍计费。自定义费率可通过 `cache_write_per_m` 指定每百万写入 token 的美元价格，省略时按普通输入费率计算。离线预算按完整 system 块的首次写入及后续复用估计，实际读写量以服务端返回为准。
+
 ## 从扫描 PDF 到译稿
 
 **导入现有 Markdown。** 用外部工具转出 UTF-8 `.md` 或 `.markdown`，然后直接导入。同一个源文件以 SHA-256 判重，明确需要覆盖时使用 `--replace`。如转换器提供 `<!-- typbook:page 12 -->` 形式的页标记，Typbook 会将页码写入段落记录。
@@ -117,6 +133,16 @@ uv run typbook translate .\work\scan.db --fast-model deepseek-flash --smart-mode
 
 可用 `--api-style deepseek-tools` 强制使用官方 OCR，或用 `TYPBOOK_OCR_API_STYLE` 配置协议。官方 OCR 的 `--purpose` 默认为 `rich_layout_recognition`。服务端未返回 token 用量时，该页记为 0 token。
 
+**用 Mistral Document AI OCR。** `--api-style mistral-ocr` 选择原生 `POST /v1/ocr`，默认端点为 `https://api.mistral.ai/v1/ocr`，默认模型为 `mistral-ocr-latest`。自动模式识别 Mistral 域名或以 `mistral-ocr` 开头的模型名。密钥依次取自 `--api-key`、`TYPBOOK_OCR_API_KEY` 和 `MISTRAL_API_KEY`。正文按页序导入 `pages[].markdown`，独立的页眉与页脚字段会被略去。
+
+```powershell
+uv run typbook ocr .\scan.pdf --db .\work\scan.db --api-style mistral-ocr --pages 1-20 --dry-run
+$env:MISTRAL_API_KEY = Read-Host 'Mistral API key' -MaskInput
+uv run typbook ocr .\scan.pdf --db .\work\scan.db --model mistral-ocr-latest --pages 1-20
+```
+
+可用 `--usd-per-page` 设定 Mistral 的每页参考费率。估算采用待处理页数，实际记账采用响应中的 `usage_info.pages_processed`。费率未配置或响应没有页数时，相应费用记为零。
+
 **用兼容 `/chat/completions` 的视觉服务逐页识别。** 默认模型是 `deepseek-ai/DeepSeek-OCR`。正式运行会把目标页的 JPEG 发给所选服务。
 
 ```powershell
@@ -131,9 +157,15 @@ uv run typbook status .\work\scan.db
 
 用 `--base-url`、`--model` 和 `--api-key` 指定本次调用的配置，优先级高于 `TYPBOOK_OCR_BASE_URL`、`TYPBOOK_OCR_MODEL` 和 `TYPBOOK_OCR_API_KEY`。密钥还支持 `SILICONFLOW_API_KEY` 与 `OPENAI_API_KEY` 回退。通用视觉模型可用 `--prompt-style generic`，也可用 `--prompt` 指定文本。栅格化默认使用 150 DPI 灰度 JPEG，`--color` 切换彩色。
 
-按服务商费率设置 `--input-usd-per-1m` 和 `--output-usd-per-1m`。默认记账费率均为每百万 token 0.10 美元，离线估算按每页 1,500 输入 token 和 1,500 输出 token 计算。`--max-cost-usd` 按本次运行的已记账费用熔断。在途页仍会识别并保存，因此最终费用可能超过阈值。用 `--concurrency 1` 可逐页串行执行。
+对于按 token 计费的 OCR 协议，可按服务商费率设置 `--input-usd-per-1m` 和 `--output-usd-per-1m`。默认记账费率均为每百万 token 0.10 美元，离线估算按每页 1,500 输入 token 和 1,500 输出 token 计算。`--max-cost-usd` 按本次运行的已记账费用熔断。在途页仍会识别并保存，因此最终费用可能超过阈值。用 `--concurrency 1` 可逐页串行执行。
 
-## 预设与 DeepSeek Prefix Caching
+## 三层输入抗噪
+
+1. 导入时记录来源为 `native_pdf`、`markdown` 或 `ocr`。物理清洗使用固定映射拆开拉丁连字、移除替换符与不可见控制字符，并合并 Markdown 和 OCR 段内符合条件的跨行断词。`1914¹` 保留上标注号。
+2. OCR 书籍的静态提示词引导模型按历史或学术语境理解明显的识别误差。术语匹配使用小写和去变音符的视图，七字母及以上的单个拉丁词允许一次插入、删除、替换或相邻换位。匹配保留数据库里的原文拼写。
+3. 本地审计标记疑似与注号粘连的年份，例如译文照抄 `19141` 或遗漏应恢复的 `1914`。标记为 `medium`，默认的 `audit --requeue` 只重新排队高等级问题。
+
+## 预设与 Prefix Caching
 
 | 预设 | 翻译步骤 | 适用场景 |
 | --- | --- | --- |

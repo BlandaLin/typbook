@@ -8,8 +8,8 @@ PACKAGE = Path(__file__).resolve().parents[1] / "src" / "typbook"
 FORBIDDEN = {
     "domain": {"storage", "parser", "ocr", "translator", "renderer", "cli"},
     "parser": {"ocr", "translator", "renderer", "cli", "httpx", "openai", "anthropic"},
-    "ocr": {"translator", "renderer", "cli", "parser"},
-    "translator": {"parser", "ocr", "renderer", "cli", "fitz", "pymupdf"},
+    "ocr": {"translator", "renderer", "cli", "parser", "mistralai"},
+    "translator": {"parser", "ocr", "renderer", "cli", "fitz", "pymupdf", "anthropic"},
     "renderer": {"parser", "ocr", "translator", "fitz", "pymupdf", "httpx", "openai"},
 }
 

@@ -3,6 +3,16 @@ NOTE_REFERENCE_RULE = (
     "符号注号（如 [^*]、[^†]）遵循同一规则。"
 )
 
+OCR_SOURCE_CONTEXT = (
+    "源文本来自扫描件 OCR。如遇明显的形似错字、断词或缺失的变音符，请根据全段历史或学术语境理解词义并翻译，"
+    "勿照抄拼写错误。"
+)
+
+
+def with_ocr_source_context(prompt: str, source_type: str) -> str:
+    return f"{prompt}\n{OCR_SOURCE_CONTEXT}" if source_type == "ocr" else prompt
+
+
 SYSTEM_TRANSLATION_RULES = f"""翻译当前完整单元，保留事实、语气、观点归属、引语边界与证据强弱。
 保留否定、条件、推测、人物关系、数字、单位、正负及区间。可以调整语序与断句，避免概括或补写。
 保留有信息量的图注、作者说明、注释指向和原有 Markdown 结构。括注限于源文已有的信息。

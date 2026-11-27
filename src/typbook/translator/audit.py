@@ -7,7 +7,7 @@ from collections.abc import Collection, Iterator
 from dataclasses import asdict, dataclass
 from decimal import Decimal
 from enum import StrEnum
-from unicodedata import normalize
+from unicodedata import category
 
 from typbook.domain.models import ParagraphRole, ParagraphStatus
 from typbook.storage.repository import BookRepository
@@ -22,6 +22,7 @@ RULE_CODES = (
     "untranslated_or_english_leak",
     "note_ref_mismatch",
     "number_year_mismatch",
+    "ocr_fused_year_suspect",
     "glossary_drift",
 )
 
@@ -81,9 +82,20 @@ _YEAR_RANGE = re.compile(
     r"(?P<end>[0-9]{2})(?![A-Za-z0-9_]|[-.][0-9])"
 )
 _NUMBER = re.compile(
-    r"(?<![A-Za-z0-9_])(?<![0-9]\.)(?P<prefix>百分之\s*)?"
+    r"(?<![A-Za-z0-9_])(?<![0-9]\.)(?P<prefix>(?:百分之|%)\s*)?"
     r"(?P<value>[-+−]?(?:(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?|\.[0-9]+))"
     r"(?![A-Za-z0-9_]|\.[0-9])(?P<suffix>\s*%)?"
+)
+_FULLWIDTH_NUMERIC = str.maketrans("０１２３４５６７８９％＋－．，", "0123456789%+-.,")
+_FUSED_YEAR = re.compile(r"(?<![A-Za-z\d_])(?P<year>[0-9]{4})[0-9]{1,2}(?![A-Za-z\d_])")
+_TABLE_GAP = r"(?:\s+|\s*[,.'’/:;|\-–—−，．：；]+\s*)"
+_PREVIOUS_NUMBER = re.compile(rf"\d{_TABLE_GAP}$")
+_NEXT_NUMBER = re.compile(rf"^{_TABLE_GAP}[-+−]?\d")
+_CURRENCY = r"(?:USD|GBP|EUR|JPY|CNY|RMB|RUB|INR|CAD|AUD|NZD|HKD|SGD|CHF|SEK|NOK|DKK|PLN)"
+_NUMBER_PREFIX = re.compile(rf"(?:\b{_CURRENCY}|百分之|[%％‰‱])\s*$|[+\-−.．]$")
+_NUMBER_SUFFIX = re.compile(
+    rf"^\s*(?:{_CURRENCY}\b|[%％‰‱]|元"
+    r"|(?i:dollars?|francs?|pounds?|rubles?|roubles?|yen|percent|per cent)\b)"
 )
 _MASK = "\0"
 
@@ -158,7 +170,7 @@ def _expand_year_range(match: re.Match[str]) -> str:
 def _significant_numbers(text: str) -> set[tuple[Decimal, bool]]:
     text = _LINK.sub(_MASK, _NOTE_REF.sub(_MASK, text))
     text = re.sub(r"(?<=\d)[\u00a0\u2009\u202f](?=\d{3}(?!\d))", ",", text)
-    text = normalize("NFKC", text)
+    text = text.translate(_FULLWIDTH_NUMERIC)
     text = _YEAR_RANGE.sub(_expand_year_range, text)
     numbers = set()
     for match in _NUMBER.finditer(text):
@@ -167,6 +179,34 @@ def _significant_numbers(text: str) -> set[tuple[Decimal, bool]]:
         if percent or "." in value or len(value.lstrip("+-")) >= 3:
             numbers.add((Decimal(value), percent))
     return numbers
+
+
+def _separate_fused_years(text: str, *, ocr: bool) -> tuple[str, dict[str, str]]:
+    """Separate suspected OCR artifacts from confirmed numerical values."""
+    text = _LINK.sub(_MASK, _NOTE_REF.sub(_MASK, text))
+    if ocr:
+        text = text.translate(_FULLWIDTH_NUMERIC)
+    suspects = {}
+
+    def separate(match: re.Match[str]) -> str:
+        year = match["year"]
+        if not 1700 <= int(year) <= 2030:
+            return match[0]
+        left, right = text[:match.start()], text[match.end():]
+        before, after = left.rstrip()[-1:], right.lstrip()[:1]
+        if (
+            category(before or _MASK) == "Sc"
+            or category(after or _MASK) == "Sc"
+            or _NUMBER_PREFIX.search(left)
+            or _NUMBER_SUFFIX.search(right)
+            or _PREVIOUS_NUMBER.search(left)
+            or _NEXT_NUMBER.match(right)
+        ):
+            return match[0]
+        suspects[match[0]] = year
+        return _MASK
+
+    return _FUSED_YEAR.sub(separate, text), suspects
 
 
 def _marker_list(markers: Counter[str]) -> str:
@@ -178,6 +218,7 @@ def _find_issues(
     target: str,
     *,
     cjk: bool,
+    ocr: bool,
     approved: list[re.Pattern[str]],
     glossary: list[tuple[re.Pattern[str], str, str]],
 ) -> Iterator[tuple[AuditSeverity, str, str]]:
@@ -191,7 +232,18 @@ def _find_issues(
         extra = _marker_list(tgt_refs - src_refs)
         yield AuditSeverity.HIGH, "note_ref_mismatch", f"Missing {missing}. Extra {extra}."
 
-    missing_numbers = _significant_numbers(source) - _significant_numbers(target)
+    source_numbers, suspects = _separate_fused_years(source, ocr=ocr)
+    target_numbers = _significant_numbers(target)
+    for fused, year in suspects.items():
+        if (Decimal(fused), False) in target_numbers:
+            detail = f"Translation retains {fused}, a possible year {year} fused with a note number."
+        elif (Decimal(year), False) not in target_numbers:
+            detail = f"Possible year {year} fused with a note number ({fused}); year missing in translation."
+        else:
+            continue
+        yield AuditSeverity.MEDIUM, "ocr_fused_year_suspect", detail
+
+    missing_numbers = _significant_numbers(source_numbers) - target_numbers
     if missing_numbers:
         labels = [
             format(value, "f") + ("%" if percent else "")
@@ -229,7 +281,8 @@ def audit_book(
 
     def check(chapter_seq: int, paragraph_id: str | None, source: str, target: str) -> None:
         for severity, code, detail in _find_issues(
-            source, target, cjk=cjk, approved=approved, glossary=glossary
+            source, target, cjk=cjk, ocr=book.source_type == "ocr",
+            approved=approved, glossary=glossary,
         ):
             issues.append(AuditIssue(
                 severity, code, chapter_seq, paragraph_id, detail, _excerpt(source), _excerpt(target)

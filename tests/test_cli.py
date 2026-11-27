@@ -9,7 +9,7 @@ import pytest
 from typer.testing import CliRunner
 
 from typbook.cli.main import app
-from typbook.domain.models import ChapterRecord, ParagraphRecord, ParagraphRole
+from typbook.domain.models import ChapterRecord, ParagraphRecord, ParagraphRole, SourceType
 from typbook.ocr.client import OCRPageResult
 from typbook.storage.db import connect
 from typbook.storage.repository import BookRepository
@@ -106,6 +106,7 @@ def test_ingest_database_parameter(command, spelling, input_pdf, tmp_path, monke
         with connect(database, read_only=True) as db:
             repo = BookRepository(db)
             book, = repo.list_books()
+            assert book.source_type == (SourceType.OCR if command == "ocr" else SourceType.NATIVE_PDF)
             chapter, = repo.chapters(book.id)
             assert len(repo.paragraphs(chapter.id)) == 1
 

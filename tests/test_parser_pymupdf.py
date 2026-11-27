@@ -666,7 +666,7 @@ def test_native_unicode_cmap_and_glyph_gap(tmp_path):
         page.insert_text((40 + 3 * 7.2 + 2, 200), "two", fontname="cour", fontsize=12)
         doc.save(path)
     parsed = PARSER.parse(path)
-    assert [p.source_text for p in parsed.paragraphs] == ["fffiflffiffl\ue001\ufffd", "one two"]
+    assert [p.source_text for p in parsed.paragraphs] == ["fffiflffiffl\ue001", "one two"]
     page, = parsed.diagnostics.pages
     assert (page.pua, page.replacements, page.effective_characters) == (1, 1, 18)
     assert parsed.diagnostics.pua_codepoints == (("U+E001", 1),)

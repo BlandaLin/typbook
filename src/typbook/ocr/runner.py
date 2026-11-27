@@ -12,7 +12,7 @@ from threading import Event
 from typing import Any
 
 from typbook.domain.errors import TypbookError
-from typbook.domain.models import BookRecord, OCRPageRecord, OCRPageStatus
+from typbook.domain.models import BookRecord, OCRPageRecord, OCRPageStatus, SourceType
 from typbook.ocr.client import (
     DeepSeekToolsOCRClient,
     FatalOCRError,
@@ -36,19 +36,26 @@ def _validate_nonnegative(value: Decimal, name: str) -> None:
 
 @dataclass(frozen=True)
 class OCRPricing:
-    """USD per million input/output tokens. Defaults are planning rates."""
+    """Reference prices in USD per million tokens or per processed page."""
 
     input_per_1m: Decimal = Decimal("0.10")
     output_per_1m: Decimal = Decimal("0.10")
+    per_page: Decimal | None = None
 
     def __post_init__(self):
         _validate_nonnegative(self.input_per_1m, "OCR input price")
         _validate_nonnegative(self.output_per_1m, "OCR output price")
+        if self.per_page is not None:
+            _validate_nonnegative(self.per_page, "OCR page price")
 
-    def charge(self, input_tokens: int, output_tokens: int) -> Decimal:
-        return (
-            (input_tokens * self.input_per_1m + output_tokens * self.output_per_1m) / 1_000_000
-        ).quantize(_NANO_USD, rounding=ROUND_HALF_UP)
+    def charge(
+        self, input_tokens: int, output_tokens: int, *, pages_processed: int | None = None,
+    ) -> Decimal:
+        if self.per_page is None:
+            total = (input_tokens * self.input_per_1m + output_tokens * self.output_per_1m) / 1_000_000
+        else:
+            total = (pages_processed or 0) * self.per_page
+        return total.quantize(_NANO_USD, rounding=ROUND_HALF_UP)
 
 
 @dataclass(frozen=True)
@@ -126,7 +133,9 @@ def _finish_page(
             image_sha256=page.image_sha256, raw_markdown=raw, model=result.model,
             input_tokens=result.input_tokens,
             output_tokens=result.output_tokens,
-            cost_usd=pricing.charge(result.input_tokens, result.output_tokens),
+            cost_usd=pricing.charge(
+                result.input_tokens, result.output_tokens, pages_processed=result.pages_processed,
+            ),
         )
         cleaned = clean_markdown(raw, page.page_num, book) if clean_markdown is not None else raw
         if not isinstance(cleaned, str):
@@ -181,6 +190,7 @@ def run_ocr(
         pending = [n for n in targets if n not in skipped and (not retry_failed or n in failed)]
         estimate = pricing.charge(
             len(pending) * _ESTIMATED_INPUT_TOKENS, len(pending) * _ESTIMATED_OUTPUT_TOKENS,
+            pages_processed=len(pending),
         )
         report = OCRRunReport(book, len(targets), len(skipped), len(pending), estimate)
         if dry_run or not pending:
@@ -190,6 +200,7 @@ def run_ocr(
 
         book = book or BookRecord(
             id=digest, source_sha256=digest, source_path=str(pdf_path),
+            source_type=SourceType.OCR,
             title=rasterizer.metadata.get("title") or pdf_path.stem,
             author=rasterizer.metadata.get("author") or "",
         )

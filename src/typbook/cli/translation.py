@@ -27,15 +27,17 @@ from typbook.domain.models import (
     ParagraphStatus,
     PresetName,
 )
+from typbook.http_api import Redactor
 from typbook.storage.db import connect
 from typbook.storage.repository import BookRepository
+from typbook.translator.anthropic_client import DEFAULT_MAX_TOKENS, AnthropicClient
 from typbook.translator.audit import (
     RULE_CODES,
     AuditSeverity,
     audit_book,
     requeue_audited_paragraphs,
 )
-from typbook.translator.client import OpenAICompatibleClient
+from typbook.translator.client import OpenAICompatibleClient, TranslationProvider, resolve_route
 from typbook.translator.pricing import estimate_book
 from typbook.translator.scheduler import translate_book
 
@@ -51,6 +53,13 @@ FastModelOption = Annotated[
 ]
 SmartModelOption = Annotated[
     str | None, typer.Option(help="Polish model. Defaults to TYPBOOK_SMART_MODEL or deepseek-chat.")
+]
+ProviderOption = Annotated[
+    TranslationProvider,
+    typer.Option(envvar="TYPBOOK_PROVIDER", help="Select the translation API protocol."),
+]
+ChatBaseUrlOption = Annotated[
+    str | None, typer.Option(help="Chat API URL. Defaults to TYPBOOK_BASE_URL or the provider URL.")
 ]
 TranslateReferencesOption = Annotated[
     bool, typer.Option("--translate-references", help="Include bibliography entries in translation.")
@@ -289,10 +298,12 @@ def translate(
     ] = None,
     fast_model: FastModelOption = None,
     smart_model: SmartModelOption = None,
-    base_url: Annotated[
-        str | None, typer.Option(help="Chat API URL. Defaults to TYPBOOK_BASE_URL or DeepSeek.")
-    ] = None,
+    base_url: ChatBaseUrlOption = None,
+    provider: ProviderOption = TranslationProvider.AUTO,
     api_key: Annotated[str | None, typer.Option(help="API key override. Prefer TYPBOOK_API_KEY.")] = None,
+    max_tokens: Annotated[
+        int, typer.Option(envvar="TYPBOOK_MAX_TOKENS", min=1, help="Anthropic maximum output tokens.")
+    ] = DEFAULT_MAX_TOKENS,
     max_cost_usd: Annotated[
         float | None, typer.Option(min=0, help="Stop dispatching at the run budget (USD).")
     ] = None,
@@ -326,6 +337,12 @@ def translate(
                 r.model: r
                 for r in TypeAdapter(list[ModelPricing]).validate_json(pricing.read_bytes())
             }
+        slots = ModelSlotConfig.from_env(fast_model=fast_model, smart_model=smart_model)
+        active_provider, endpoint = resolve_route(
+            provider=provider, base_url=base_url,
+            fast_model=slots.fast_model, smart_model=slots.smart_model,
+        )
+        anthropic = active_provider == TranslationProvider.ANTHROPIC
         options = {
             "preset": preset,
             "chapter_seq_indices": seq,
@@ -333,21 +350,24 @@ def translate(
             "retry_failed": retry_failed,
             "retranslate": retranslate,
             "translate_references": translate_references,
-            "slots": ModelSlotConfig.from_env(fast_model=fast_model, smart_model=smart_model),
+            "slots": slots,
             "pricing": rates,
         }
-        (estimate,) = estimate_book(repo, record.id, **options)
+        (estimate,) = estimate_book(repo, record.id, **options, anthropic_cache=anthropic)
         print_unpriced_models(estimate.unpriced_models)
         empty_paragraph_scope = paragraphs is not None and not estimate.requests
         if empty_paragraph_scope:
             console.print(Text("No pending work matches the selected paragraph IDs.", style="yellow"))
             _paragraph_selection_help(db_path, book)
         if dry_run:
+            typer.echo(f"Provider {active_provider} | endpoint={Redactor(api_key).text(str(endpoint))}")
             if not empty_paragraph_scope:
+                cache_write = f" | cache write {estimate.input_cache_write_tokens}" if anthropic else ""
                 typer.echo(
                     f"{preset.value} | prep {estimate.prep_requests} | draft batches {estimate.draft_batches}"
                     f" | polish batches {estimate.polish_batches} | requests {estimate.requests}"
                     f" | input hit/miss {estimate.input_cache_hit_tokens}/{estimate.input_cache_miss_tokens}"
+                    f"{cache_write}"
                     f" | output {estimate.output_tokens} | estimated USD {estimate.cost_usd:.9f}"
                 )
             if max_cost_usd is not None:
@@ -368,12 +388,15 @@ def translate(
             if not empty_paragraph_scope:
                 typer.echo("No pending work in this scope.")
             return
-        with (
-            OpenAICompatibleClient(
-                base_url=base_url, api_key=api_key, concurrency=concurrency, timeout=timeout,
-            ) as client,
-            Progress() as progress,
-        ):
+        client_options = {
+            "base_url": str(endpoint), "api_key": api_key,
+            "concurrency": concurrency, "timeout": timeout,
+        }
+        transport_client = (
+            AnthropicClient(**client_options, max_tokens=max_tokens)
+            if anthropic else OpenAICompatibleClient(**client_options)
+        )
+        with transport_client as client, Progress() as progress:
             task = progress.add_task("Preparing translation", total=estimate.requests)
 
             def update(stage, result):

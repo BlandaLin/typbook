@@ -4,7 +4,9 @@ from decimal import Decimal
 from importlib.resources import files
 
 import pytest
+from typer.testing import CliRunner
 
+from typbook.cli.main import app
 from typbook.domain.errors import StorageError
 from typbook.domain.models import (
     BookRecord,
@@ -17,6 +19,7 @@ from typbook.domain.models import (
     ParagraphRole,
     ParagraphStatus,
     PresetName,
+    SourceType,
     TranslationRunRecord,
 )
 from typbook.parser.base import ParseDiagnostics, ParseResult
@@ -52,6 +55,58 @@ def test_init_is_idempotent_and_enforces_constraints(db_path, repo, book):
             ]
         )
     assert len(repo.paragraphs("c1")) == 2
+
+
+def test_legacy_source_type_and_cache_write_migrate_from_status(db_path, repo, book):
+    ocr_book = repo.create_book(BookRecord(title="Legacy scan"))
+    repo.record_run(TranslationRunRecord(
+        book_id=book.id, stage="draft", model="example", preset="eco",
+        input_cache_hit_tokens=2, input_cache_miss_tokens=4, output_tokens=1,
+        cost_usd=Decimal("0.000001234"),
+    ))
+    with repo.db:
+        repo.db.execute("UPDATE books SET ocr_ingest_sha256='legacy-ocr' WHERE id=?", (ocr_book.id,))
+        repo.db.execute("ALTER TABLE books DROP COLUMN source_type")
+        repo.db.execute("ALTER TABLE translation_runs DROP COLUMN input_cache_write_tokens")
+
+    runner = CliRunner()
+    audit = runner.invoke(app, ["audit", str(db_path), "--book", book.id])
+    assert audit.exit_code == 0, audit.output
+    with connect(db_path, read_only=True) as db:
+        readonly = BookRepository(db)
+        assert readonly.get_book(book.id) == book
+        assert readonly.get_book(ocr_book.id).source_type == SourceType.OCR
+        assert readonly.usage(book.id).input_cache_write_tokens == 0
+        assert readonly.usage(book.id).total_tokens == 7
+        assert "source_type" not in {row["name"] for row in db.execute("PRAGMA table_info(books)")}
+
+    status = runner.invoke(app, ["status", str(db_path)])
+    assert status.exit_code == 0, status.output
+    assert "0.000001234" in status.output
+    with connect(db_path, read_only=True) as db:
+        assert db.execute(
+            "SELECT source_type FROM books WHERE id=?", (book.id,)
+        ).fetchone()[0] == SourceType.NATIVE_PDF
+        assert db.execute(
+            "SELECT source_type FROM books WHERE id=?", (ocr_book.id,)
+        ).fetchone()[0] == SourceType.OCR
+        assert db.execute(
+            "SELECT input_cache_write_tokens FROM translation_runs"
+        ).fetchone()[0] == 0
+        assert BookRepository(db).paragraphs("c1")[0].source_text == "A river ran east."
+
+
+def test_run_cache_writes_are_persisted_and_counted_in_input_usage(repo, book):
+    repo.record_run(TranslationRunRecord(
+        book_id=book.id, stage="draft", model="example", preset="eco",
+        input_cache_hit_tokens=2, input_cache_miss_tokens=4, input_cache_write_tokens=2,
+        output_tokens=1, cost_usd=Decimal("0.000001234"),
+    ))
+    usage = repo.usage(book.id)
+    assert usage.input_cache_write_tokens == 2
+    assert usage.total_tokens == 9
+    assert usage.cache_hit_rate == 0.25
+    assert usage.cost_usd == Decimal("0.000001234")
 
 
 @pytest.mark.parametrize("role", [ParagraphRole.REFERENCE, ParagraphRole.DIVIDER])
@@ -240,8 +295,10 @@ def test_ocr_ingest_resumes_without_erasing_other_ir(repo, book):
     with pytest.raises(StorageError, match="Existing native IR"):
         repo.save_ocr_parse(parsed(book, "Should not overwrite"))
     assert repo.paragraphs("c1")[0].id == "p1"
+    assert repo.get_book(book.id).source_type == SourceType.NATIVE_PDF
 
     scan = repo.get_or_create_ocr_book(BookRecord(title="Scan", source_sha256="scan"))
+    assert scan.source_type == SourceType.OCR
     manual = CleanAuditRecord(book_id=scan.id, rule="manual", before_text="a", after_text="b")
     repo.log_cleaning(manual)
     imported = parsed(scan, "Page One")

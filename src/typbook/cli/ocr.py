@@ -84,8 +84,10 @@ def ocr(
     db_path: DatabaseArgument = None,
     db: DatabaseOption = None,
     pages: Annotated[str | None, typer.Option(help="Inclusive pages, e.g. 1-20.")] = None,
-    model: Annotated[str | None, typer.Option(help="Default model is deepseek-ai/DeepSeek-OCR.")] = None,
-    base_url: Annotated[str | None, typer.Option(help="OCR base URL or full tools/ocr endpoint.")] = None,
+    model: Annotated[
+        str | None, typer.Option(help="OCR model. Defaults to the selected protocol's model.")
+    ] = None,
+    base_url: Annotated[str | None, typer.Option(help="OCR base URL or full endpoint.")] = None,
     api_key: Annotated[str | None, typer.Option(help="API key override. Prefer TYPBOOK_OCR_API_KEY.")] = None,
     api_style: Annotated[
         OCRApiStyle, typer.Option(envvar="TYPBOOK_OCR_API_STYLE", help="OCR API protocol.")
@@ -106,6 +108,7 @@ def ocr(
     output_usd_per_1m: Annotated[str, typer.Option(help="USD per million output tokens.")] = str(
         DEFAULT_PRICING.output_per_1m
     ),
+    usd_per_page: Annotated[str | None, typer.Option(help="Reference USD per Mistral OCR page.")] = None,
     retry_failed: Annotated[bool, typer.Option("--retry-failed", help="Run only failed pages.")] = False,
     force: Annotated[bool, typer.Option("--force", help="Re-run completed pages too.")] = False,
     export_md: Annotated[Path | None, typer.Option(help="Export completed pages as UTF-8 Markdown.")] = None,
@@ -121,12 +124,18 @@ def ocr(
             db_files = (Path(str(db.resolve()) + suffix) for suffix in ("", "-wal", "-shm", "-journal"))
             if any(_same_file(export_md, path) for path in (pdf_path, *db_files)):
                 raise ValueError("Choose a Markdown output path separate from the PDF and database.")
+        config = resolve_ocr_config(api_style=api_style, base_url=base_url, model=model, purpose=purpose)
+        if usd_per_page is not None and config.api_style != OCRApiStyle.MISTRAL_OCR:
+            raise ValueError("--usd-per-page requires Mistral OCR.")
+        page_rate = _usd(usd_per_page, "--usd-per-page") if usd_per_page is not None else None
+        if config.api_style == OCRApiStyle.MISTRAL_OCR and page_rate is None:
+            page_rate = Decimal(0)
         pricing = OCRPricing(
             _usd(input_usd_per_1m, "--input-usd-per-1m"),
             _usd(output_usd_per_1m, "--output-usd-per-1m"),
+            per_page=page_rate,
         )
         budget = _usd(max_cost_usd, "--max-cost-usd") if max_cost_usd is not None else None
-        config = resolve_ocr_config(api_style=api_style, base_url=base_url, model=model, purpose=purpose)
 
         def client_factory():
             return config.connect(

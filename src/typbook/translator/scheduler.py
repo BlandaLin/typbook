@@ -37,6 +37,7 @@ class RunSummary:
     failed: int = 0
     hit: int = 0
     miss: int = 0
+    write: int = 0
     cost_usd: Decimal = Decimal(0)
     budget_reached: bool = False
     fatal_error: FatalLLMError | None = None
@@ -46,7 +47,8 @@ class RunSummary:
 
     @property
     def cache_hit_rate(self):
-        return self.hit / (self.hit + self.miss) if self.hit + self.miss else 0.0
+        inputs = self.hit + self.miss + self.write
+        return self.hit / inputs if inputs else 0.0
 
 
 class _BudgetReached(Exception):
@@ -140,12 +142,13 @@ class _Session:
             raise _BudgetReached
 
     def save_response(self, stage, response, rate, save, prefix):
-        hit, miss, output = (
+        hit, miss, output, write = (
             response.cache_hit_tokens,
             response.cache_miss_tokens,
             response.output_tokens,
+            response.cache_write_tokens,
         )
-        cost = charge(rate, hit, miss, output).quantize(Decimal("0.000000001"))
+        cost = charge(rate, hit, miss, output, write).quantize(Decimal("0.000000001"))
         run = TranslationRunRecord(
             book_id=self.book_id,
             stage=stage,
@@ -154,6 +157,7 @@ class _Session:
             preset=self.preset,
             input_cache_hit_tokens=hit,
             input_cache_miss_tokens=miss,
+            input_cache_write_tokens=write,
             output_tokens=output,
             reasoning_tokens=response.reasoning_tokens,
             cost_usd=cost,
@@ -173,6 +177,7 @@ class _Session:
         finally:
             self.result.hit += hit
             self.result.miss += miss
+            self.result.write += write
             self.result.requests += 1
             self.result.cost_usd += cost
             self.result.budget_reached = (

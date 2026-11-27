@@ -665,7 +665,7 @@ def split_fragment(previous, current):
     if (page_distance == 0 and abs(head.box.x0 - tail.box.x0) > 3 * head.size
             and min(head.box.x1, tail.box.x1) <= max(head.box.x0, tail.box.x0)):
         return False
-    return (0 <= page_distance <= 1 and not previous.text.endswith("\ufffd")
+    return (0 <= page_distance <= 1 and not tail.text.ends_replacement
             and not STOP.search(previous.text) and CONTINUATION_START.match(current.text)
             and all(ref.resolved for ref in previous.refs + current.refs))
 

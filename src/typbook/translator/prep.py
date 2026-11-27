@@ -1,7 +1,6 @@
 """Bounded source evidence and idempotent book/chapter preparation."""
 
 import json
-import re
 from dataclasses import dataclass
 
 from typbook.domain.errors import TypbookError
@@ -19,7 +18,9 @@ from typbook.translator.prompts import (
     CHAPTER_SUMMARY_PROMPT,
     CHAPTER_TITLE_PROMPT,
     PREP_BOOK_BRIEF_PROMPT,
+    with_ocr_source_context,
 )
+from typbook.translator.terms import TermEvidence, normalize_term
 
 
 def chapter_samples(repo, chapter_id, *, translate_references=False):
@@ -56,6 +57,7 @@ class PrepTask:
     target_id: str
     title: str
     samples: list
+    source_type: str = "native_pdf"
 
     @property
     def estimated_output_tokens(self):
@@ -66,6 +68,7 @@ class PrepTask:
             PREP_BOOK_BRIEF_PROMPT if self.stage == RunStage.GLOSSARY else CHAPTER_SUMMARY_PROMPT
         )
         evidence = json.dumps({"title": self.title, "samples": self.samples}, ensure_ascii=False)
+        prompt = with_ocr_source_context(prompt, self.source_type)
         return [ChatMessage("system", prompt), ChatMessage("user", evidence)]
 
     def save(self, repo, book_id, content, auto_approve=False):
@@ -80,9 +83,9 @@ class PrepTask:
             raise TypbookError("Book brief must contain a profile and a terms array")
         profile = BookProfile.model_validate(data.get("profile"))
         terms = []
-        sources = [p["text"] for p in self.samples]
+        evidence = TermEvidence(p["text"] for p in self.samples)
         existing = {
-            (t.term_src.casefold(), t.local_context) for t in repo.list_glossary_terms(book_id)
+            (normalize_term(t.term_src), t.local_context) for t in repo.list_glossary_terms(book_id)
         }
         for item in data["terms"][:60]:
             if not isinstance(item, dict) or not all(
@@ -96,15 +99,10 @@ class PrepTask:
                 local_context=item.get("local_context", ""),
                 approved=auto_approve,
             )
-            spelling = term.term_src
-            if not any(spelling in source for source in sources):
-                pattern = re.compile(re.escape(spelling), re.IGNORECASE)
-                spelling = next(
-                    (match[0] for source in sources if (match := pattern.search(source))), None
-                )
-                if spelling is None:
-                    continue
-            key = (spelling.casefold(), term.local_context)
+            spelling = evidence.match(term.term_src)
+            if spelling is None:
+                continue
+            key = (normalize_term(spelling), term.local_context)
             if key not in existing:
                 terms.append(term.model_copy(update={"term_src": spelling}))
                 existing.add(key)
@@ -154,16 +152,19 @@ def book_prep_task(repo, book_id, work, *, preset, translate_references=False):
             book.profile != BookProfile() and repo.list_glossary_terms(book_id)
         ):
             samples = book_samples(repo, book_id, translate_references=translate_references)
-            return PrepTask(RunStage.GLOSSARY, book_id, book.title, samples)
+            return PrepTask(RunStage.GLOSSARY, book_id, book.title, samples, book.source_type)
     return None
 
 
 def chapter_prep_tasks(repo, work, *, preset, translate_references=False):
     prepare_context = preset != PresetName.ECO
+    source_type = None
     for target in work:
         chapter = target.chapter
         if chapter.needs_title_translation:
             yield ChapterTitleTask(chapter.id, chapter.title_src, chapter.title_tgt)
         if prepare_context and target.paragraphs and not chapter.summary.strip():
             samples = chapter_samples(repo, chapter.id, translate_references=translate_references)
-            yield PrepTask(RunStage.SUMMARY, chapter.id, chapter.title, samples)
+            if source_type is None:
+                source_type = repo.get_book(chapter.book_id).source_type
+            yield PrepTask(RunStage.SUMMARY, chapter.id, chapter.title, samples, source_type)

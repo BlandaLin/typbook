@@ -61,8 +61,8 @@ def _needs_migration(db: sqlite3.Connection) -> bool:
     return (
         _paragraphs_need_rebuild(schema)
         or not {"text_final", "text_draft", "text_polished", "error_message"} <= paragraphs
-        or not {"reasoning_tokens", "unpriced_model"} <= runs
-        or not {"brief_prepared", "ocr_ingest_sha256"} <= books
+        or not {"reasoning_tokens", "unpriced_model", "input_cache_write_tokens"} <= runs
+        or not {"brief_prepared", "ocr_ingest_sha256", "source_type"} <= books
         or "title_tgt" not in chapters
         or not db.execute("PRAGMA table_info(ocr_pages)").fetchone()
     )
@@ -140,11 +140,22 @@ def _migrate(db: sqlite3.Connection) -> None:
             db.execute("ALTER TABLE translation_runs ADD COLUMN reasoning_tokens INTEGER NOT NULL DEFAULT 0")
         if "unpriced_model" not in runs:
             db.execute("ALTER TABLE translation_runs ADD COLUMN unpriced_model TEXT")
+        if "input_cache_write_tokens" not in runs:
+            db.execute(
+                "ALTER TABLE translation_runs ADD COLUMN input_cache_write_tokens"
+                " INTEGER NOT NULL DEFAULT 0 CHECK (input_cache_write_tokens >= 0)"
+            )
 
         if books and "brief_prepared" not in books:
             db.execute("ALTER TABLE books ADD COLUMN brief_prepared INTEGER NOT NULL DEFAULT 0")
         if books and "ocr_ingest_sha256" not in books:
             db.execute("ALTER TABLE books ADD COLUMN ocr_ingest_sha256 TEXT NOT NULL DEFAULT ''")
+        if books and "source_type" not in books:
+            db.execute(
+                "ALTER TABLE books ADD COLUMN source_type TEXT NOT NULL DEFAULT 'native_pdf'"
+                " CHECK (source_type IN ('native_pdf','ocr','markdown'))"
+            )
+            db.execute("UPDATE books SET source_type='ocr' WHERE ocr_ingest_sha256<>''")
 
         chapters = {r["name"] for r in db.execute("PRAGMA table_info(chapters)")}
         if "title_tgt" not in chapters:

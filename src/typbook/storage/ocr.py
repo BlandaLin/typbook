@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from typbook.domain.errors import StorageError
-from typbook.domain.models import BookRecord, OCRPageRecord, OCRPageStatus, OCRProgress
+from typbook.domain.models import BookRecord, OCRPageRecord, OCRPageStatus, OCRProgress, SourceType
 
 if TYPE_CHECKING:
     from typbook.parser.base import ParseResult
@@ -69,6 +69,7 @@ class OCRRepositoryMixin:
             existing = self.find_book_by_source_sha256(book.source_sha256)
             if existing is not None:
                 return existing
+            book = book.model_copy(update={"source_type": SourceType.OCR})
             self._insert_book(book)
         return book
 
@@ -174,6 +175,7 @@ class OCRRepositoryMixin:
             )
             self._insert_parsed_content(_ocr_records(parsed))
             self.db.execute(
-                "UPDATE books SET ocr_ingest_sha256=? WHERE id=?", (digest, book_id)
+                "UPDATE books SET ocr_ingest_sha256=?, source_type=? WHERE id=?",
+                (digest, SourceType.OCR, book_id),
             )
         return True

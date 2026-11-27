@@ -23,7 +23,9 @@ from typbook.cli.ocr import ocr
 from typbook.cli.translation import (
     BookOption,
     ChapterSelection,
+    ChatBaseUrlOption,
     FastModelOption,
+    ProviderOption,
     SmartModelOption,
     TranslateReferencesOption,
     audit,
@@ -42,6 +44,7 @@ from typbook.renderer.base import RenderFormat, RenderMode
 from typbook.renderer.typst_renderer import TypstRenderer
 from typbook.storage.db import connect, init_db
 from typbook.storage.repository import BookRepository
+from typbook.translator.client import TranslationProvider, resolve_route
 from typbook.translator.pricing import estimate_book
 
 app = typer.Typer(
@@ -77,6 +80,8 @@ def status(db_path: Path) -> None:
             table.add_row("Approved terms", str(len(repo.approved_terms(book.id))))
             table.add_row("Total tokens", str(usage.total_tokens))
             table.add_row("Input cache hit", f"{usage.cache_hit_rate:.2%}")
+            if usage.input_cache_write_tokens:
+                table.add_row("Input cache write tokens", str(usage.input_cache_write_tokens))
             table.add_row("Cost (USD)", f"{usage.cost_usd:.9f}")
             ocr_progress = repo.ocr_progress(book.id)
             if ocr_progress.done or ocr_progress.failed or ocr_progress.pending:
@@ -95,11 +100,18 @@ def estimate(
     ] = None,
     fast_model: FastModelOption = None,
     smart_model: SmartModelOption = None,
+    base_url: ChatBaseUrlOption = None,
+    provider: ProviderOption = TranslationProvider.AUTO,
     translate_references: TranslateReferencesOption = False,
 ) -> None:
     """Compare three offline whole-book budgets using the configured model slots."""
     with cli_errors(), connect(db_path) as db:
         slots = ModelSlotConfig.from_env(fast_model=fast_model, smart_model=smart_model)
+        active_provider, _ = resolve_route(
+            provider=provider, base_url=base_url,
+            fast_model=slots.fast_model, smart_model=slots.smart_model,
+        )
+        anthropic = active_provider == TranslationProvider.ANTHROPIC
         rates = {}
         if pricing is not None:
             try:
@@ -121,6 +133,7 @@ def estimate(
                 "Preset",
                 "In hit",
                 "In miss",
+                *(("In write",) if anthropic else ()),
                 "Out",
                 "Total",
                 "USD",
@@ -134,12 +147,14 @@ def estimate(
                 slots=slots,
                 retranslate=True,
                 translate_references=translate_references,
+                anthropic_cache=anthropic,
             ):
                 unpriced_models.update(item.unpriced_models)
                 table.add_row(
                     item.preset.value.title(),
                     str(item.input_cache_hit_tokens),
                     str(item.input_cache_miss_tokens),
+                    *((str(item.input_cache_write_tokens),) if anthropic else ()),
                     str(item.output_tokens),
                     str(item.total_tokens),
                     f"{item.cost_usd:.8f}",

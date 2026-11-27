@@ -7,7 +7,11 @@ from hashlib import sha256
 
 from typbook.domain.errors import PrefixInvariantError
 from typbook.domain.models import BookRecord, GlossaryTerm, ParagraphRecord
-from typbook.translator.prompts import NOTE_REFERENCE_RULE, SYSTEM_TRANSLATION_RULES
+from typbook.translator.prompts import (
+    NOTE_REFERENCE_RULE,
+    SYSTEM_TRANSLATION_RULES,
+    with_ocr_source_context,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,7 +60,7 @@ def build_book_prefix(book: BookRecord, approved_terms: Iterable[GlossaryTerm]) 
         ("extra_notes", book.profile.extra_notes),
     )
     lines = [
-        SYSTEM_TRANSLATION_RULES,
+        with_ocr_source_context(SYSTEM_TRANSLATION_RULES, book.source_type),
         *(f"{k}\t{_escape(v)}" for k, v in fields if v),
     ]
     return _with_glossary(lines, book.id, approved_terms)
@@ -103,7 +107,7 @@ def translation_prefix(book, terms, preset):
     if preset == "eco":
         lines = [
             f"忠实翻译，保留数字、语气并遵循核定术语。{book.source_language} → {book.target_language}",
-            NOTE_REFERENCE_RULE,
+            with_ocr_source_context(NOTE_REFERENCE_RULE, book.source_type),
         ]
         return _with_glossary(lines, book.id, terms)
     return build_book_prefix(book, terms)

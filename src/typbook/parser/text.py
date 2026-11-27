@@ -3,10 +3,16 @@
 import re
 from dataclasses import dataclass, replace
 
-FORMAT_CONTROLS = str.maketrans("", "", "\u200e\u200f\ufeff")
-GLYPH_NORMALIZATION = str.maketrans(
-    {"ﬀ": "ff", "ﬁ": "fi", "ﬂ": "fl", "ﬃ": "ffi", "ﬄ": "ffl", "\xad": ""}
-) | FORMAT_CONTROLS
+# Keep tabs and line endings. Other listed controls have no visible glyph.
+FORMAT_CONTROLS = dict.fromkeys(
+    (*range(0x09), 0x0B, 0x0C, *range(0x0E, 0x20), *range(0x7F, 0xA0),
+     0x00AD, 0x061C, 0x180E, *range(0x200B, 0x2010), *range(0x202A, 0x202F),
+     0x2060, *range(0x2066, 0x2070), 0xFEFF, 0xFFFD)
+)
+GLYPH_NORMALIZATION = FORMAT_CONTROLS | str.maketrans({
+    "ﬀ": "ff", "ﬁ": "fi", "ﬂ": "fl", "ﬃ": "ffi", "ﬄ": "ffl", "ﬅ": "ft", "ﬆ": "st",
+})
+WRAPPED_WORD_HYPHEN = re.compile(r"(?<=[A-Za-z])-\n(?=[a-z])")
 MARKER = re.compile(r"(?:[0-9]{1,3}|[*†‡§])")
 NOTE_LABEL_PATTERN = r"(?:\[(\d+)\]|(\d+)[.)]?|[*†‡§])"
 NOTE_LABEL = re.compile(NOTE_LABEL_PATTERN)
@@ -31,6 +37,12 @@ class LineText:
     refs: tuple[NoteRef, ...]
     starts_space: bool = False
     ends_space: bool = False
+    ends_replacement: bool = False
+
+
+def normalize_glyphs(text: str) -> str:
+    """Apply the explicit ligature and control table without folding note digits."""
+    return text.translate(GLYPH_NORMALIZATION)
 
 
 def read_spans(spans, main, page: int) -> LineText:
@@ -38,6 +50,7 @@ def read_spans(spans, main, page: int) -> LineText:
     edges = []
     raised = []
     previous_right = None
+    ends_replacement = False
     for span in spans:
         is_raised = (
             span["size"] < 0.8 * main["size"]
@@ -45,7 +58,10 @@ def read_spans(spans, main, page: int) -> LineText:
         )
         start = len(chars)
         for glyph in span["chars"]:
-            value = glyph["c"].translate(GLYPH_NORMALIZATION)
+            original = glyph["c"]
+            value = normalize_glyphs(original)
+            if original == "\ufffd" or (value and not value.isspace()):
+                ends_replacement = original == "\ufffd"
             if not value:
                 previous_right = glyph["bbox"][2]
                 continue
@@ -98,7 +114,8 @@ def read_spans(spans, main, page: int) -> LineText:
     text = joined.strip()
     refs = [replace(ref, offset=min(len(text), max(0, ref.offset - trim))) for ref in refs]
     return LineText(raw, text, tuple(visible_edges[trim:trim+len(text)]), tuple(refs),
-                    spans[0]["chars"][0]["c"].isspace(), bool(chars and chars[-1] == " "))
+                    spans[0]["chars"][0]["c"].isspace(), bool(chars and chars[-1] == " "),
+                    ends_replacement)
 
 
 def cjk(char: str) -> bool:

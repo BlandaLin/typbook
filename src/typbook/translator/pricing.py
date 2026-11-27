@@ -19,6 +19,17 @@ from typbook.translator.planning import plan_work
 from typbook.translator.prefix import build_chapter_prefix, translation_prefix
 from typbook.translator.prep import ChapterTitleTask, book_prep_task, chapter_prep_tasks
 
+
+def _claude_rate(model: str, input_per_m: int, output_per_m: int) -> ModelPricing:
+    return ModelPricing(
+        model=model,
+        input_cache_hit_per_1m=input_per_m * Decimal("0.1"),
+        input_cache_miss_per_1m=input_per_m,
+        cache_write_per_m=input_per_m * Decimal("1.25"),
+        output_per_1m=output_per_m,
+    )
+
+
 # Reference USD per million. Use --pricing for provider, tier or gateway-specific rates.
 # https://api-docs.deepseek.com/news/news1226/ and https://api-docs.deepseek.com/news/news250120/
 DEFAULT_PRICING = MappingProxyType(
@@ -66,6 +77,9 @@ DEFAULT_PRICING = MappingProxyType(
             input_cache_miss_per_1m="0.30",
             output_per_1m="2.50",
         ),
+        "claude-sonnet-4-5": _claude_rate("claude-sonnet-4-5", 3, 15),
+        "claude-opus-4-5": _claude_rate("claude-opus-4-5", 5, 25),
+        "claude-haiku-4-5": _claude_rate("claude-haiku-4-5", 1, 5),
     }
 )
 
@@ -87,10 +101,14 @@ def estimate_tokens(text: str) -> int:
     return count
 
 
-def charge(rate, hit, miss, output):
+def charge(rate, hit, miss, output, write=0):
+    write_rate = rate.cache_write_per_m
+    if write_rate is None:
+        write_rate = rate.input_cache_miss_per_1m
     return (
         hit * rate.input_cache_hit_per_1m
         + miss * rate.input_cache_miss_per_1m
+        + write * write_rate
         + output * rate.output_per_1m
     ) / 1_000_000
 
@@ -109,14 +127,21 @@ def model_rates(pricing=None):
 
 
 def price_for(rates, model):
-    return rates[model] if model in rates else ModelPricing.unpriced(model)
+    if model in rates:
+        return rates[model]
+    alias, _, date = model.rpartition("-")
+    if alias.startswith("claude-") and len(date) == 8 and date.isdecimal() and alias in rates:
+        return rates[alias].model_copy(update={"model": model})
+    return ModelPricing.unpriced(model)
 
 
 @dataclass
 class _Budget:
+    anthropic_cache: bool = False
     warm: dict[str, set[bytes]] = field(default_factory=dict)
     hit: int = 0
     miss: int = 0
+    write: int = 0
     output: int = 0
     cost: Decimal = Decimal(0)
     draft_batches: int = 0
@@ -124,32 +149,48 @@ class _Budget:
     prep_requests: int = 0
     unpriced_models: set[str] = field(default_factory=set)
 
-    def add(self, rate, hit, miss, output):
+    def add(self, rate, hit, miss, output, write=0):
         if rate.is_unpriced:
             self.unpriced_models.add(rate.model)
         output = ceil(output * rate.reasoning_output_multiplier)
         self.hit += hit
         self.miss += miss
+        self.write += write
         self.output += output
-        self.cost += charge(rate, hit, miss, output)
+        self.cost += charge(rate, hit, miss, output, write)
+
+    def system_cache(self, rate, system: bytes) -> tuple[int, int]:
+        """Budget cache writes and reads at the full system block breakpoint."""
+        warm = self.warm.setdefault(rate.model, set())
+        size = estimate_tokens(system.decode())
+        if system in warm:
+            return size, 0
+        warm.add(system)
+        return 0, size
 
     def preparation(self, rate, task, prefix=None):
         messages = task.messages(prefix) if prefix else task.messages()
         inputs = sum(estimate_tokens(m.content) for m in messages)
-        hit = 0
-        if prefix:
+        hit = write = 0
+        if self.anthropic_cache:
+            hit, write = self.system_cache(rate, messages[0].content.encode())
+        elif prefix:
             warm = self.warm.setdefault(rate.model, set())
             hit = estimate_tokens(messages[0].content) if warm else 0
             warm.add(prefix.book_prefix)
         self.prep_requests += 1
-        self.add(rate, hit, inputs - hit, task.estimated_output_tokens)
+        self.add(rate, hit, inputs - hit - write, task.estimated_output_tokens, write)
 
     def batch(self, rate, prefix, group, terms, polish):
         warm = self.warm.setdefault(rate.model, set())
         book = estimate_tokens(prefix.book_prefix.decode())
         chapter = estimate_tokens(prefix.chapter_prefix[len(prefix.book_prefix) :].decode())
-        hit = (book if warm else 0) + (chapter if prefix.chapter_prefix in warm else 0)
-        warm.add(prefix.chapter_prefix)
+        write = 0
+        if self.anthropic_cache:
+            hit, write = self.system_cache(rate, prefix.chapter_prefix)
+        else:
+            hit = (book if warm else 0) + (chapter if prefix.chapter_prefix in warm else 0)
+            warm.add(prefix.chapter_prefix)
         dynamic = estimate_tokens(batch_prompt(group, polish=polish, terms=terms))
         output = sum(draft_length(p) for p in group)
         if len(group) > 1:
@@ -158,7 +199,7 @@ class _Budget:
             self.polish_batches += 1
         else:
             self.draft_batches += 1
-        self.add(rate, hit, book + chapter - hit + dynamic, output)
+        self.add(rate, hit, book + chapter - hit - write + dynamic, output, write)
 
 
 def draft_length(p):
@@ -179,13 +220,14 @@ def estimate_book(
     translate_references=False,
     max_batch_chars=2400,
     max_batch_items=8,
+    anthropic_cache=False,
 ) -> list[DryRunEstimate]:
     rates = model_rates(pricing)
     book = repository.get_book(book_id)
     terms = repository.approved_terms(book_id)
     estimates = []
     for mode in [PresetName(preset)] if preset else PresetName:
-        budget = _Budget()
+        budget = _Budget(anthropic_cache=anthropic_cache)
         work = plan_work(
             repository,
             book_id,
@@ -227,6 +269,7 @@ def estimate_book(
                 cost_usd=budget.cost,
                 input_cache_hit_tokens=budget.hit,
                 input_cache_miss_tokens=budget.miss,
+                input_cache_write_tokens=budget.write,
                 output_tokens=budget.output,
                 draft_batches=budget.draft_batches,
                 polish_batches=budget.polish_batches,

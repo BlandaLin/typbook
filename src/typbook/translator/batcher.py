@@ -13,6 +13,7 @@ from typbook.translator.prompts import (
     SINGLE_DRAFT_INSTRUCTIONS,
     SINGLE_POLISH_INSTRUCTIONS,
 )
+from typbook.translator.terms import TermEvidence
 
 _FENCE = re.compile(
     r"(?P<fence>`{3,}|~{3,})[^\r\n]*\r?\n(?P<body>.*?)^[ \t]*(?P=fence)[ \t]*$",
@@ -64,15 +65,22 @@ def batch_prompt(batch, *, polish=False, terms=(), anchor=None):
         parts = [SINGLE_POLISH_INSTRUCTIONS if polish else SINGLE_DRAFT_INSTRUCTIONS]
     else:
         parts = [BATCH_POLISH_INSTRUCTIONS if polish else BATCH_DRAFT_INSTRUCTIONS]
-    local = [
-        (t.term_src, t.term_tgt, t.local_context)
-        for t in terms
-        if t.approved
-        and t.local_context.strip()
-        and any(t.term_src in p.source_text for p in batch)
-    ]
+    local, variants = [], []
+    approved = [term for term in terms if term.approved]
+    if approved:
+        evidence = TermEvidence(p.source_text for p in batch)
+        for term in approved:
+            spelling = evidence.match(term.term_src)
+            if spelling is None:
+                continue
+            if spelling.lower() != term.term_src.lower():
+                variants.append((spelling, term.term_src, term.term_tgt, term.local_context))
+            elif term.local_context.strip():
+                local.append((term.term_src, term.term_tgt, term.local_context))
     if local:
         parts.append("语境限定词表 " + json.dumps(local, ensure_ascii=False))
+    if variants:
+        parts.append("原文拼写变体词表 " + json.dumps(variants, ensure_ascii=False))
     if anchor:
         parts.append("上一批末句（只读参考） " + anchor)
     if single:
@@ -85,11 +93,16 @@ def batch_prompt(batch, *, polish=False, terms=(), anchor=None):
     return "\n".join(parts)
 
 
-def unfence(content):
-    """Remove model reasoning before unwrapping the response's Markdown fence."""
+def strip_thinking(content: str) -> str:
     content = _THINK.sub("", content).strip()
     if content.lower().startswith("<think>"):
         return ""
+    return content
+
+
+def unfence(content):
+    """Remove model reasoning before unwrapping the response's Markdown fence."""
+    content = strip_thinking(content)
     match = _FENCE.match(content)
     return match["body"].strip() if match and match.end() == len(content) else content
 

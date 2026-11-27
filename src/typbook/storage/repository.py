@@ -17,6 +17,7 @@ from typbook.domain.models import (
     ParagraphRecord,
     ParagraphStatus,
     PresetName,
+    SourceType,
     TranslationRunRecord,
 )
 from typbook.storage.ocr import OCRRepositoryMixin
@@ -26,8 +27,10 @@ if TYPE_CHECKING:
     from typbook.parser.base import ParseResult
 
 INSERT_BOOK = """INSERT INTO books
-    (id,title,author,source_path,source_sha256,approved_title,source_language,target_language,profile,brief_prepared)
-    VALUES (:id,:title,:author,:source_path,:source_sha256,:approved_title,:source_language,:target_language,:profile,:brief_prepared)"""
+    (id,title,author,source_path,source_sha256,source_type,approved_title,
+     source_language,target_language,profile,brief_prepared)
+    VALUES (:id,:title,:author,:source_path,:source_sha256,:source_type,:approved_title,
+            :source_language,:target_language,:profile,:brief_prepared)"""
 INSERT_CHAPTER = """INSERT INTO chapters (id,book_id,position,title,title_tgt,summary)
     VALUES (:id,:book_id,:position,:title,:title_tgt,:summary)"""
 INSERT_PARAGRAPH = """INSERT INTO paragraphs
@@ -96,7 +99,8 @@ class BookRepository(OCRRepositoryMixin, TranslationRepositoryMixin):
     @staticmethod
     def _book(row: sqlite3.Row) -> BookRecord:
         values = dict(row)
-        values.pop("ocr_ingest_sha256", None)
+        if values.pop("ocr_ingest_sha256", ""):
+            values.setdefault("source_type", SourceType.OCR)
         values["profile"] = BookProfile.model_validate_json(row["profile"])
         return BookRecord(**values)
 
@@ -225,10 +229,10 @@ class BookRepository(OCRRepositoryMixin, TranslationRepositoryMixin):
             self.db.execute(
                 """INSERT INTO translation_runs
                    (id,book_id,stage,model,preset,input_cache_hit_tokens,input_cache_miss_tokens,
-                    output_tokens,reasoning_tokens,cost_nanousd,book_prefix_sha256,
+                    input_cache_write_tokens,output_tokens,reasoning_tokens,cost_nanousd,book_prefix_sha256,
                     chapter_prefix_sha256,unpriced_model)
                    VALUES (:id,:book_id,:stage,:model,:preset,:input_cache_hit_tokens,:input_cache_miss_tokens,
-                           :output_tokens,:reasoning_tokens,:cost_nanousd,:book_prefix_sha256,
+                           :input_cache_write_tokens,:output_tokens,:reasoning_tokens,:cost_nanousd,:book_prefix_sha256,
                            :chapter_prefix_sha256,:unpriced_model)""",
                 values,
             )
@@ -243,14 +247,19 @@ class BookRepository(OCRRepositoryMixin, TranslationRepositoryMixin):
         ]
 
     def usage(self, book_id: str) -> BookUsage:
-        hit, miss, output, cost = self.db.execute(
-            """SELECT sum(input_cache_hit_tokens),sum(input_cache_miss_tokens),
+        has_cache_writes = self.db.execute(
+            "SELECT 1 FROM pragma_table_info('translation_runs') WHERE name='input_cache_write_tokens'"
+        ).fetchone()
+        cache_writes = "sum(input_cache_write_tokens)" if has_cache_writes else "0"
+        hit, miss, written, output, cost = self.db.execute(
+            f"""SELECT sum(input_cache_hit_tokens),sum(input_cache_miss_tokens),{cache_writes},
                       sum(output_tokens),sum(cost_nanousd) FROM translation_runs WHERE book_id=?""",
             (book_id,),
         ).fetchone()
         return BookUsage(
             input_cache_hit_tokens=hit or 0,
             input_cache_miss_tokens=miss or 0,
+            input_cache_write_tokens=written or 0,
             output_tokens=output or 0,
             cost_usd=Decimal(cost or 0).scaleb(-9),
         )

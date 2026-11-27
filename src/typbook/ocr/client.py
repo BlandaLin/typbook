@@ -15,6 +15,8 @@ from typbook.http_api import Redactor, is_loopback, token_count
 DEFAULT_MODEL = "deepseek-ai/DeepSeek-OCR"
 DEFAULT_BASE_URL = "https://api.siliconflow.cn/v1"
 DEEPSEEK_BASE_URL = "https://api.deepseek.com/v1"
+MISTRAL_BASE_URL = "https://api.mistral.ai/v1"
+MISTRAL_MODEL = "mistral-ocr-latest"
 DEFAULT_PURPOSE = "rich_layout_recognition"
 _TOOLS_PATH = "/tools/ocr"
 _FATAL_STATUSES = {401, 403, 404}
@@ -24,6 +26,7 @@ class OCRApiStyle(StrEnum):
     AUTO = "auto"
     DEEPSEEK_TOOLS = "deepseek-tools"
     OPENAI_VISION = "openai-vision"
+    MISTRAL_OCR = "mistral-ocr"
 
 
 class FatalOCRError(RuntimeError):
@@ -62,6 +65,7 @@ class OCRPageResult:
     model: str
     input_tokens: int
     output_tokens: int
+    pages_processed: int | None = None
 
 
 class OCRClient(Protocol):
@@ -90,6 +94,11 @@ class OCRConfig:
                 base_url=self.base_url, api_key=api_key, purpose=self.purpose,
                 concurrency=concurrency, timeout=timeout,
             )
+        if self.api_style == OCRApiStyle.MISTRAL_OCR:
+            return MistralOCRClient(
+                base_url=self.base_url, api_key=api_key, model=self.model,
+                concurrency=concurrency, timeout=timeout,
+            )
         return OpenAIVisionOCRClient(
             base_url=self.base_url, api_key=api_key, model=self.model,
             prompt_style=prompt_style, prompt=prompt, concurrency=concurrency, timeout=timeout,
@@ -106,7 +115,13 @@ def resolve_ocr_config(
     selected_model = model or getenv("TYPBOOK_OCR_MODEL")
     if style == OCRApiStyle.AUTO:
         style = OCRApiStyle.OPENAI_VISION
-        if url and _TOOLS_PATH in url:
+        host = _parse_ocr_url(url).host.rstrip(".") if url else ""
+        if (
+            host == "mistral.ai" or host.endswith(".mistral.ai")
+            or (selected_model or "").lower().startswith("mistral-ocr")
+        ):
+            style = OCRApiStyle.MISTRAL_OCR
+        elif url and _TOOLS_PATH in url:
             style = OCRApiStyle.DEEPSEEK_TOOLS
         elif base_url is None and env_url is None:
             names = set(environ)  # Routing only needs to know whether credentials are configured.
@@ -115,11 +130,15 @@ def resolve_ocr_config(
                 {"TYPBOOK_OCR_API_KEY", "SILICONFLOW_API_KEY"}
             ):
                 style = OCRApiStyle.DEEPSEEK_TOOLS
-    default_url = DEEPSEEK_BASE_URL if style == OCRApiStyle.DEEPSEEK_TOOLS else DEFAULT_BASE_URL
-    return OCRConfig(style, url or default_url, selected_model or DEFAULT_MODEL, purpose)
+    default_url = {
+        OCRApiStyle.DEEPSEEK_TOOLS: DEEPSEEK_BASE_URL,
+        OCRApiStyle.MISTRAL_OCR: MISTRAL_BASE_URL,
+    }.get(style, DEFAULT_BASE_URL)
+    default_model = MISTRAL_MODEL if style == OCRApiStyle.MISTRAL_OCR else DEFAULT_MODEL
+    return OCRConfig(style, url or default_url, selected_model or default_model, purpose)
 
 
-def _ocr_endpoint(base_url: str, style: OCRApiStyle) -> httpx.URL:
+def _parse_ocr_url(base_url: str) -> httpx.URL:
     try:
         url = httpx.URL(base_url.rstrip("/"))
     except httpx.InvalidURL:
@@ -129,19 +148,29 @@ def _ocr_endpoint(base_url: str, style: OCRApiStyle) -> httpx.URL:
         or url.userinfo or "?" in base_url or "#" in base_url
     ):
         raise TypbookError("Invalid OCR base URL")
-    suffix = _TOOLS_PATH if style == OCRApiStyle.DEEPSEEK_TOOLS else "/chat/completions"
+    return url
+
+
+def _ocr_endpoint(base_url: str, style: OCRApiStyle) -> httpx.URL:
+    url = _parse_ocr_url(base_url)
+    suffix = {
+        OCRApiStyle.DEEPSEEK_TOOLS: _TOOLS_PATH.encode("ascii"),
+        OCRApiStyle.MISTRAL_OCR: b"/v1/ocr",
+    }.get(style, b"/chat/completions")
     path = url.raw_path.rstrip(b"/")
-    if path.endswith(suffix.encode("ascii")):
+    if path.endswith(suffix):
         return url
-    if not path and is_loopback(url.host):
+    if style == OCRApiStyle.MISTRAL_OCR:
+        path = path.removesuffix(b"/v1")
+    elif not path and is_loopback(url.host):
         path = b"/v1"
-    return url.copy_with(raw_path=path + suffix.encode("ascii"))
+    return url.copy_with(raw_path=path + suffix)
 
 
 class _HTTPOCRClient:
     def __init__(
         self, *, endpoint: httpx.URL, api_key: str | None, timeout: float, concurrency: int,
-        transport: httpx.BaseTransport | None, sleep,
+        transport: httpx.BaseTransport | None, sleep, abort_on_fatal: bool = False,
     ):
         if concurrency < 1:
             raise ValueError("OCR concurrency must be at least 1")
@@ -154,6 +183,8 @@ class _HTTPOCRClient:
         self.endpoint = endpoint
         self.redactor = Redactor(key)
         self.sleep = sleep
+        self._abort_on_fatal = abort_on_fatal
+        self._fatal: tuple[int, str, str] | None = None
         self.http = httpx.Client(
             transport=transport, trust_env=not local,
             headers={"Authorization": f"Bearer {key}"} if key else {},
@@ -169,6 +200,8 @@ class _HTTPOCRClient:
 
     def _post(self, **kwargs) -> httpx.Response:
         for attempt in range(3):
+            if failure := self._fatal:
+                raise FatalOCRError(*failure)
             try:
                 response = self.http.post(self.endpoint, **kwargs)
             except httpx.TimeoutException:
@@ -180,10 +213,13 @@ class _HTTPOCRClient:
                 if response.is_success:
                     return response
                 if response.status_code in _FATAL_STATUSES:
-                    raise FatalOCRError(
+                    failure = (
                         response.status_code, self.redactor.text(str(self.endpoint)),
                         self.redactor.response_detail(response),
                     )
+                    if self._abort_on_fatal:
+                        self._fatal = failure
+                    raise FatalOCRError(*failure)
                 if attempt == 2 or not (response.status_code == 429 or response.is_server_error):
                     raise TypbookError(
                         f"OCR request failed (HTTP {response.status_code}): "
@@ -239,6 +275,46 @@ class OpenAIVisionOCRClient(_HTTPOCRClient):
             )
         except (IndexError, KeyError, TypeError, ValueError, AttributeError, RecursionError):
             raise TypbookError("Invalid OCR response") from None
+
+
+class MistralOCRClient(_HTTPOCRClient, OCRClient):
+    def __init__(
+        self, *, base_url: str | None = None, api_key: str | None = None, model: str | None = None,
+        timeout: float = 120.0, concurrency: int = 3, transport: httpx.BaseTransport | None = None,
+        sleep=time.sleep,
+    ):
+        self.model = model or getenv("TYPBOOK_OCR_MODEL") or MISTRAL_MODEL
+        url = base_url or getenv("TYPBOOK_OCR_BASE_URL") or MISTRAL_BASE_URL
+        endpoint = _ocr_endpoint(url, OCRApiStyle.MISTRAL_OCR)
+        key = api_key
+        if not key and not is_loopback(endpoint.host):
+            key = getenv("TYPBOOK_OCR_API_KEY") or getenv("MISTRAL_API_KEY")
+        super().__init__(
+            endpoint=endpoint, api_key=key, timeout=timeout,
+            concurrency=concurrency, transport=transport, sleep=sleep, abort_on_fatal=True,
+        )
+
+    def recognize(self, jpeg_bytes: bytes) -> OCRPageResult:
+        image = "data:image/jpeg;base64," + b64encode(jpeg_bytes).decode("ascii")
+        response = self._post(json={
+            "model": self.model, "document": {"type": "image_url", "image_url": image},
+        })
+        try:
+            data = response.json()
+            pages = data["pages"]
+            model = data.get("model") or self.model
+            if not isinstance(pages, list) or not pages or not isinstance(model, str):
+                raise TypeError
+            if all(isinstance(page, dict) and type(page.get("index")) is int for page in pages):
+                pages = sorted(pages, key=lambda page: page["index"])
+            markdown = "\n\n".join(page["markdown"] for page in pages)
+            usage = data.get("usage_info")
+        except (AttributeError, KeyError, RecursionError, TypeError, ValueError):
+            raise TypbookError("Invalid Mistral OCR response") from None
+        return OCRPageResult(
+            markdown, model, token_count(usage, "input_tokens") or 0,
+            token_count(usage, "output_tokens") or 0, token_count(usage, "pages_processed"),
+        )
 
 
 def _ocr_text(value: object) -> str:

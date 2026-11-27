@@ -36,6 +36,12 @@ class ParagraphStatus(StrEnum):
     SKIPPED = "skipped"
 
 
+class SourceType(StrEnum):
+    NATIVE_PDF = "native_pdf"
+    OCR = "ocr"
+    MARKDOWN = "markdown"
+
+
 class OCRPageStatus(StrEnum):
     PENDING = "pending"
     DONE = "done"
@@ -86,6 +92,7 @@ class ModelPricing(Value):
     input_cache_hit_per_1m: Money
     input_cache_miss_per_1m: Money
     output_per_1m: Money
+    cache_write_per_m: Money | None = None
     reasoning_output_multiplier: Decimal = Field(default=Decimal("1.0"), ge=1, allow_inf_nan=False)
     is_unpriced: bool = False
 
@@ -106,6 +113,7 @@ class BookRecord(Record):
     author: str = ""
     source_path: str = ""
     source_sha256: str = ""
+    source_type: SourceType = SourceType.NATIVE_PDF
     approved_title: str = ""
     source_language: Name = "en"
     target_language: Name = "zh-CN"
@@ -220,15 +228,21 @@ class GlossaryTerm(Record):
 class TokenUsage(Value):
     input_cache_hit_tokens: NonNegativeInt = 0
     input_cache_miss_tokens: NonNegativeInt = 0
+    input_cache_write_tokens: NonNegativeInt = 0
     output_tokens: NonNegativeInt = 0
 
     @property
     def total_tokens(self) -> int:
-        return self.input_cache_hit_tokens + self.input_cache_miss_tokens + self.output_tokens
+        return (
+            self.input_cache_hit_tokens + self.input_cache_miss_tokens
+            + self.input_cache_write_tokens + self.output_tokens
+        )
 
     @property
     def cache_hit_rate(self) -> float:
-        inputs = self.input_cache_hit_tokens + self.input_cache_miss_tokens
+        inputs = (
+            self.input_cache_hit_tokens + self.input_cache_miss_tokens + self.input_cache_write_tokens
+        )
         return self.input_cache_hit_tokens / inputs if inputs else 0.0
 
 

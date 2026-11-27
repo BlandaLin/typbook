@@ -1,5 +1,6 @@
 import base64
 import json
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from decimal import Decimal
 from email import policy
@@ -21,6 +22,7 @@ from typbook.domain.models import OCRPageStatus
 from typbook.ocr.client import (
     DeepSeekToolsOCRClient,
     FatalOCRError,
+    MistralOCRClient,
     OCRPageResult,
     OpenAIVisionOCRClient,
 )
@@ -184,7 +186,7 @@ def test_ocr_http_terminal_error_and_retry_limit(client_type, status, max_attemp
     assert len(seen) == max_attempts
 
 
-@pytest.mark.parametrize("client_type", [OpenAIVisionOCRClient, DeepSeekToolsOCRClient])
+@pytest.mark.parametrize("client_type", [OpenAIVisionOCRClient, DeepSeekToolsOCRClient, MistralOCRClient])
 @pytest.mark.parametrize("status", [401, 403, 404])
 def test_ocr_fatal_http_errors_never_retry_and_sanitize_detail(client_type, status):
     seen = []
@@ -479,8 +481,154 @@ def test_dry_run_and_zero_budget_never_open_client_or_create_files(scan, tmp_pat
 
 def _use_transport(monkeypatch, handler):
     transport = httpx.MockTransport(handler)
-    for client_type in (OpenAIVisionOCRClient, DeepSeekToolsOCRClient):
+    for client_type in (OpenAIVisionOCRClient, DeepSeekToolsOCRClient, MistralOCRClient):
         monkeypatch.setattr(vision, client_type.__name__, partial(client_type, transport=transport))
+
+
+@pytest.mark.parametrize(
+    ("base_url", "api_key", "ocr_key", "expected_key"),
+    [
+        (None, "synthetic-explicit", "synthetic-ocr", "synthetic-explicit"),
+        ("https://api.mistral.ai", None, "synthetic-ocr", "synthetic-ocr"),
+        ("https://api.mistral.ai/v1/", None, None, "synthetic-mistral"),
+        ("https://api.mistral.ai/v1/ocr", None, None, "synthetic-mistral"),
+        ("http://localhost:11434", None, "synthetic-ocr", None),
+    ],
+)
+def test_mistral_ocr_payload_and_page_order(
+    isolate_ocr_config, base_url, api_key, ocr_key, expected_key,
+):
+    isolate_ocr_config.update(TYPBOOK_OCR_API_KEY=ocr_key, MISTRAL_API_KEY="synthetic-mistral")
+    jpeg = b"\xff\xd8\xff\xd9"
+
+    def handler(request):
+        assert request.method == "POST" and request.url.path == "/v1/ocr"
+        assert request.headers["Content-Type"] == "application/json"
+        assert request.headers.get("Authorization") == (
+            f"Bearer {expected_key}" if expected_key else None
+        )
+        payload = json.loads(request.content)
+        assert payload["model"] == "mistral-ocr-latest"
+        assert payload["document"]["type"] == "image_url"
+        prefix, encoded = payload["document"]["image_url"].split(",", 1)
+        assert prefix == "data:image/jpeg;base64"
+        assert base64.b64decode(encoded, validate=True) == jpeg
+        return httpx.Response(200, json={
+            "model": "mistral-ocr-provider-revision",
+            "pages": [
+                {"index": 1, "markdown": "Second page.", "footer": "Running footer"},
+                {"index": 0, "markdown": "First page.", "header": "Running header"},
+            ],
+            "usage_info": {"pages_processed": 2},
+        })
+
+    with MistralOCRClient(
+        base_url=base_url, api_key=api_key, transport=httpx.MockTransport(handler),
+    ) as client:
+        assert client.recognize(jpeg) == OCRPageResult(
+            "First page.\n\nSecond page.", "mistral-ocr-provider-revision", 0, 0, pages_processed=2,
+        )
+
+
+def test_mistral_ocr_fatal_response_cancels_an_inflight_retry():
+    delayed = Event()
+    resume = Event()
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(429 if len(requests) == 1 else 401)
+
+    def sleep(_):
+        delayed.set()
+        assert resume.wait(5)
+
+    with (
+        MistralOCRClient(
+            api_key="synthetic-concurrent", transport=httpx.MockTransport(handler), sleep=sleep,
+        ) as client,
+        ThreadPoolExecutor(max_workers=1) as executor,
+    ):
+        future = executor.submit(client.recognize, b"\xff\xd8")
+        assert delayed.wait(5)
+        try:
+            with pytest.raises(FatalOCRError, match="HTTP 401"):
+                client.recognize(b"\xff\xd8")
+        finally:
+            resume.set()
+        with pytest.raises(FatalOCRError, match="HTTP 401"):
+            future.result(timeout=5)
+        assert len(requests) == 2
+
+
+@pytest.mark.parametrize(
+    ("options", "expected_style", "endpoint", "model"),
+    [
+        ({"api_style": "mistral-ocr"}, "mistral-ocr", "https://api.mistral.ai/v1/ocr", "mistral-ocr-latest"),
+        (
+            {"base_url": "https://api.mistral.ai"},
+            "mistral-ocr", "https://api.mistral.ai/v1/ocr", "mistral-ocr-latest",
+        ),
+        (
+            {"model": "mistral-ocr-2505"},
+            "mistral-ocr", "https://api.mistral.ai/v1/ocr", "mistral-ocr-2505",
+        ),
+        (
+            {"base_url": "http://localhost:11434", "model": "mistral-ocr-2505"},
+            "mistral-ocr", "http://localhost:11434/v1/ocr", "mistral-ocr-2505",
+        ),
+        (
+            {"api_style": "openai-vision", "base_url": "https://api.mistral.ai/v1"},
+            "openai-vision", "https://api.mistral.ai/v1/chat/completions", "deepseek-ai/DeepSeek-OCR",
+        ),
+        (
+            {"base_url": "https://api.mistral.ai.invalid/v1"},
+            "openai-vision", "https://api.mistral.ai.invalid/v1/chat/completions", "deepseek-ai/DeepSeek-OCR",
+        ),
+    ],
+)
+def test_mistral_ocr_routing(options, expected_style, endpoint, model):
+    config = vision.resolve_ocr_config(**options)
+    assert (config.api_style, config.endpoint, config.model) == (expected_style, endpoint, model)
+
+
+@pytest.mark.parametrize(("page_rate", "pages_processed"), [(None, 1), ("0.004", 1), ("0.004", None)])
+def test_mistral_ocr_cli_dry_run_and_ingest(
+    scan, tmp_path, monkeypatch, isolate_ocr_config, page_rate, pages_processed,
+):
+    isolate_ocr_config.update(
+        TYPBOOK_OCR_BASE_URL="https://api.mistral.ai", MISTRAL_API_KEY="synthetic-route",
+    )
+    database = tmp_path / "mistral.db"
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        assert request.url.path == "/v1/ocr"
+        assert request.headers["Authorization"] == "Bearer synthetic-route"
+        return httpx.Response(200, json={
+            "pages": [{"markdown": "The scanned text.", "header": "Running header"}],
+            "usage_info": {"pages_processed": pages_processed},
+        })
+
+    _use_transport(monkeypatch, handler)
+    args = ["--pages", "1", "--usd-per-page", page_rate] if page_rate else ["--pages", "1"]
+    output = _run_scan(scan, database, *args, "--dry-run")
+    assert (
+        "api_style=mistral-ocr | endpoint=https://api.mistral.ai/v1/ocr | model=mistral-ocr-latest"
+        in output
+    )
+    assert f"estimated USD {Decimal(page_rate or '0'):.9f}" in output
+    assert not requests and not database.exists()
+
+    output = _run_scan(scan, database, *args)
+    assert len(requests) == 1 and "Imported OCR Markdown" in output
+    with connect(database, read_only=True) as db:
+        page = db.execute("SELECT raw_markdown, input_tokens, output_tokens, cost_nanousd FROM ocr_pages")
+        expected_cost = int(Decimal(page_rate or "0") * (pages_processed or 0) * 1_000_000_000)
+        assert tuple(page.fetchone()) == ("The scanned text.", 0, 0, expected_cost)
+        assert db.execute("SELECT source_type FROM books").fetchone()[0] == "ocr"
+        assert db.execute("SELECT source_text FROM paragraphs").fetchone()[0] == "The scanned text."
 
 
 @pytest.fixture
@@ -666,8 +814,16 @@ def test_ocr_cli_validates_api_style_and_honors_env_override(scan, tmp_path, mon
     assert not database.exists()
 
 
-@pytest.mark.parametrize("concurrency", [1, 3])
-def test_ocr_cli_shows_fatal_error_and_never_ingests_empty_pages(scan, tmp_path, monkeypatch, concurrency):
+@pytest.mark.parametrize("concurrency", [1, 2, 3])
+@pytest.mark.parametrize(
+    ("args", "endpoint"), [
+        ([], "https://api.siliconflow.cn/v1/chat/completions"),
+        (["--api-style", "mistral-ocr"], "https://api.mistral.ai/v1/ocr"),
+    ],
+)
+def test_ocr_cli_shows_fatal_error_and_never_ingests_empty_pages(
+    scan, tmp_path, monkeypatch, concurrency, args, endpoint,
+):
     key = "synthetic-cli-secret"
     database = tmp_path / "failed.db"
     requests = []
@@ -682,12 +838,12 @@ def test_ocr_cli_shows_fatal_error_and_never_ingests_empty_pages(scan, tmp_path,
     _use_transport(monkeypatch, handler)
     monkeypatch.setattr(cli_ocr, "ingest_ocr_to_ir", forbidden)
     result = runner.invoke(app, [
-        "ocr", str(scan), str(database), "--api-key", key, "--concurrency", str(concurrency),
+        "ocr", str(scan), str(database), "--api-key", key, "--concurrency", str(concurrency), *args,
     ])
     assert result.exit_code == 1, result.output + repr(result.exception)
     assert 1 <= len(requests) <= concurrency
     assert "OCR aborted" in result.output and "HTTP 401" in result.output
-    assert "https://api.siliconflow.cn/v1/chat/completions" in result.output
+    assert endpoint in result.output
     assert "Invalid OCR credential: [redacted]" in result.output
     assert f"Skipped remaining pages: {3 - len(requests)}" in result.output
     assert "Check the API key and --api-style" in result.output and key not in result.output

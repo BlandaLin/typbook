@@ -4,8 +4,9 @@ import pytest
 from typer.testing import CliRunner
 
 from typbook.cli.main import app
-from typbook.domain.models import BookRecord
+from typbook.domain.models import BookRecord, SourceType
 from typbook.parser.markdown_parser import MarkdownBookParser, clean_grounding
+from typbook.parser.text import normalize_glyphs
 from typbook.storage.db import connect
 from typbook.storage.repository import BookRepository
 
@@ -14,6 +15,31 @@ PARSER = MarkdownBookParser()
 
 def parse_markdown(text):
     return PARSER.parse_text(text, book=BookRecord(id="test-book", title="A Markdown book"))
+
+
+def test_safe_glyph_cleanup_leaves_unicode_notes_case_and_spacing_intact():
+    dirty = "ﬀ ﬁ ﬂ ﬃ ﬄ ﬅ ﬆ\tA\ufffd\u200b\u2060\ufeff\x00\x7fB\n1914¹ Å ①"
+    assert normalize_glyphs(dirty) == "ff fi fl ffi ffl ft st\tAB\n1914¹ Å ①"
+
+
+@pytest.mark.parametrize("source_type", [SourceType.MARKDOWN, SourceType.OCR])
+def test_markdown_and_ocr_clean_wrapped_prose_without_joining_separate_blocks(source_type):
+    parsed = PARSER.parse_text(
+        "The ﬂag in 1914¹ was un\u200bmis-\r\ntak-\nably ﬁxed.\ufffd\n\n"
+        "> It was over-\n> stated.\n\n"
+        "left-\n\nright\n\n"
+        "```text\nleft-\nright\n```\n",
+        book=BookRecord(title="Wrapped pages", source_type=source_type),
+    )
+    assert parsed.book.source_type == source_type
+    assert [paragraph.source_text for paragraph in parsed.paragraphs] == [
+        "The flag in 1914¹ was unmistakably fixed.",
+        "It was overstated.",
+        "left-",
+        "right",
+        "```text\nleft-\nright\n```",
+    ]
+    assert all("19141" not in paragraph.source_text for paragraph in parsed.paragraphs)
 
 
 def test_closing_fence_is_a_hard_boundary_and_code_stays_literal():
@@ -321,6 +347,7 @@ def test_markdown_cli_parse_replace_estimate_and_typst_render(tmp_path):
     with connect(db) as conn:
         repo = BookRepository(conn)
         book, = repo.list_books()
+        assert book.source_type == SourceType.MARKDOWN
         assert (book.title, book.author, book.source_language, book.target_language) == (
             "Custom title", "Author", "fr", "zh-TW",
         )

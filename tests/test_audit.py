@@ -128,6 +128,41 @@ def test_significant_numbers_are_normalized_and_checked(repo, book):
     assert all(value in report.issues[1].detail for value in ("847", "12.5%", "3.25"))
 
 
+def test_ocr_fused_year_rule_is_conservative_and_medium(repo, book, db_path):
+    with repo.atomic():
+        repo.db.execute("UPDATE books SET source_type='ocr' WHERE id=?", (book.id,))
+    add_rows(repo, [
+        ("copied", "in 19141 the party met", "19141年该党举行了会议。"),
+        ("lost", "Its minutes survived. 191402 was the year.", "会议纪要得以保存。"),
+        ("corrected", "in 19142 the party met", "1914年该党举行了会议。"),
+        ("wide", "in １９１４１ the party met", "19141年开会。"),
+        ("grouped", "19,141 soldiers", "共19,141名士兵。"),
+        ("currency_prefix", "£ 19141 was set aside", "拨出19141英镑。"),
+        ("currency_suffix", "It cost 19141 francs", "花了19141法郎。"),
+        ("percent_prefix", "百分之 19141", "19141%。"),
+        ("percent_prefix_symbol", "％19141 of the previous amount", "达到原值的19141%。"),
+        ("percent_suffix", "19141 % of the previous amount", "达到原值的19141%。"),
+        ("table", "1888 | 19141\t19554", "1888 | 19141 | 19554"),
+        ("decimal", "A value of 19141.5", "数值为19141.5。"),
+        ("year", "in 1914 the party met", "1914年该党举行了会议。"),
+        ("superscript", "in 1914¹ the party met", "1914年该党举行了会议。"),
+        ("out_of_range", "Estimated volume 20311", "估算为20311。"),
+    ])
+    report = audit_book(repo, book.id)
+    assert flags(report) == {
+        (pid, "ocr_fused_year_suspect", "medium") for pid in ("copied", "lost", "wide")
+    }
+    assert all("1914" in issue.detail for issue in report.issues)
+    result = CliRunner().invoke(app, ["audit", str(db_path), "--requeue"], terminal_width=140)
+    assert result.exit_code == 0 and "Requeued 0 paragraphs." in result.output
+    assert next(p for p in repo.paragraphs("c1") if p.id == "copied").status == "drafted"
+
+
+def test_exact_fused_year_is_detected_without_ocr_metadata(repo, book):
+    add_rows(repo, [("suspect", "in 17001 they met", "17001年他们相会。")])
+    assert flags(audit_book(repo, book.id)) == {("suspect", "ocr_fused_year_suspect", "medium")}
+
+
 def test_global_glossary_drift_in_paragraphs_and_chapter_titles(repo, book):
     with repo.atomic():
         repo.db.execute(

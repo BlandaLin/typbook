@@ -5,6 +5,8 @@ import os
 import time
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
+from enum import StrEnum
+from threading import Lock
 from typing import Literal, Protocol
 
 import httpx
@@ -13,7 +15,9 @@ from typbook.domain.errors import TypbookError
 from typbook.http_api import Redactor, is_loopback, token_count
 
 DEFAULT_BASE_URL = "https://api.deepseek.com"
+DEFAULT_ANTHROPIC_BASE_URL = "https://api.anthropic.com"
 _CHAT_PATH = b"/chat/completions"
+_MESSAGES_PATH = b"/v1/messages"
 _FATAL_STATUSES = {401, 403, 404}
 _LOG = logging.getLogger(__name__)
 
@@ -29,7 +33,7 @@ class FatalLLMError(RuntimeError):
         super().__init__(f"Chat request failed ({status}): {detail}")
 
 
-def _chat_endpoint(base_url: str) -> httpx.URL:
+def _http_base_url(base_url: str) -> httpx.URL:
     try:
         url = httpx.URL(base_url)
     except httpx.InvalidURL:
@@ -39,12 +43,49 @@ def _chat_endpoint(base_url: str) -> httpx.URL:
         or url.userinfo or "?" in base_url or "#" in base_url
     ):
         raise TypbookError("Invalid chat base URL")
+    return url.copy_with(raw_path=url.raw_path.rstrip(b"/"))
+
+
+def _chat_endpoint(base_url: str) -> httpx.URL:
+    url = _http_base_url(base_url)
     path = url.raw_path.rstrip(b"/")
     if path.endswith(_CHAT_PATH):
         return url.copy_with(raw_path=path)
     if not path and is_loopback(url.host):
         path = b"/v1"
     return url.copy_with(raw_path=path + _CHAT_PATH)
+
+
+def anthropic_endpoint(base_url: str) -> httpx.URL:
+    url = _http_base_url(base_url)
+    path = url.raw_path.rstrip(b"/")
+    if path.endswith(_MESSAGES_PATH):
+        return url
+    suffix = b"/messages" if path.endswith(b"/v1") else _MESSAGES_PATH
+    return url.copy_with(raw_path=path + suffix)
+
+
+class TranslationProvider(StrEnum):
+    AUTO = "auto"
+    OPENAI = "openai"
+    ANTHROPIC = "anthropic"
+
+
+def resolve_route(
+    *, provider=TranslationProvider.AUTO, base_url=None, fast_model="", smart_model="",
+) -> tuple[TranslationProvider, httpx.URL]:
+    provider = TranslationProvider(provider)
+    custom_url = base_url or os.getenv("TYPBOOK_BASE_URL")
+    if provider == TranslationProvider.AUTO:
+        if custom_url:
+            host = _http_base_url(custom_url).host.lower().rstrip(".")
+            use_anthropic = host == "anthropic.com" or host.endswith(".anthropic.com")
+        else:
+            use_anthropic = any(m.lower().startswith("claude-") for m in (fast_model, smart_model))
+        provider = TranslationProvider.ANTHROPIC if use_anthropic else TranslationProvider.OPENAI
+    if provider == TranslationProvider.ANTHROPIC:
+        return provider, anthropic_endpoint(custom_url or DEFAULT_ANTHROPIC_BASE_URL)
+    return provider, _chat_endpoint(custom_url or DEFAULT_BASE_URL)
 
 
 @dataclass(frozen=True)
@@ -55,6 +96,8 @@ class ChatMessage:
 
 @dataclass(frozen=True)
 class LLMResponse:
+    """Input tokens include uncached input and both cache categories."""
+
     content: str
     model: str
     input_tokens: int
@@ -62,15 +105,95 @@ class LLMResponse:
     cache_miss_tokens: int
     output_tokens: int
     reasoning_tokens: int = 0
+    cache_write_tokens: int = 0
 
 
 class LLMClient(Protocol):
     def chat(self, messages: Sequence[ChatMessage], *, model: str) -> LLMResponse: ...
 
 
-class OpenAICompatibleClient:
+class ChatHTTPClient:
     """Share one thread-safe HTTP connection pool across translation workers."""
 
+    def __init__(
+        self,
+        *,
+        endpoint,
+        api_key,
+        key_env,
+        key_header,
+        headers,
+        transport,
+        timeout,
+        sleep,
+        concurrency,
+        abort_on_fatal=False,
+    ):
+        if concurrency < 1:
+            raise ValueError("Concurrency must be positive")
+        self.endpoint = endpoint
+        local = is_loopback(endpoint.host)
+        key = api_key
+        if not local:
+            for name in key_env:
+                if key:
+                    break
+                key = os.getenv(name)
+        if not key or not key.strip():
+            key = None
+        if not key and not local:
+            raise TypbookError("Specify --api-key or configure TYPBOOK_API_KEY")
+        if key and (not key.isascii() or any(c.isspace() or not c.isprintable() for c in key)):
+            raise TypbookError("Chat API key must be an ASCII token without spaces")
+        self.redactor = Redactor(key)
+        if key:
+            headers = {**headers, **key_header(key)}
+        self.http = httpx.Client(
+            transport=transport, trust_env=not local, headers=headers,
+            timeout=timeout,
+            limits=httpx.Limits(max_connections=concurrency, max_keepalive_connections=concurrency),
+        )
+        self.sleep = sleep
+        self._fatal_lock = Lock() if abort_on_fatal else None
+        self._fatal: tuple[int, str, str] | None = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.http.close()
+
+    def post_chat(self, payload):
+        for attempt in range(3):
+            if self._fatal is not None:
+                raise FatalLLMError(*self._fatal)
+            try:
+                response = self.http.post(self.endpoint, json=payload)
+            except httpx.TimeoutException:
+                if attempt == 2:
+                    raise TypbookError("Chat request timed out after three attempts") from None
+            except (httpx.RequestError, httpx.InvalidURL, UnicodeError, ValueError):
+                raise TypbookError("Could not send chat request") from None
+            else:
+                if response.is_success:
+                    return response
+                status = response.status_code
+                detail = self.redactor.response_detail(response)
+                if status in _FATAL_STATUSES:
+                    failure = (status, self.redactor.text(str(self.endpoint)), detail)
+                    if self._fatal_lock is not None:
+                        with self._fatal_lock:
+                            if self._fatal is None:
+                                self._fatal = failure
+                    raise FatalLLMError(*failure)
+                if attempt == 2 or not (status == 429 or response.is_server_error):
+                    raise TypbookError(f"Chat request failed (HTTP {status}): {detail}")
+                _LOG.warning("Retrying chat request after HTTP %d: %s", status, detail)
+            self.sleep(0.5 * 2**attempt)
+        raise AssertionError("unreachable")
+
+
+class OpenAICompatibleClient(ChatHTTPClient):
     def __init__(
         self,
         *,
@@ -82,34 +205,18 @@ class OpenAICompatibleClient:
         sleep=time.sleep,
         concurrency: int = 3,
     ):
-        if concurrency < 1:
-            raise ValueError("Concurrency must be positive")
-        self.endpoint = _chat_endpoint(base_url or os.getenv("TYPBOOK_BASE_URL") or DEFAULT_BASE_URL)
-        local = is_loopback(self.endpoint.host)
-        key = api_key
-        if not key and not local:
-            key = os.getenv("TYPBOOK_API_KEY") or os.getenv("DEEPSEEK_API_KEY") or os.getenv("OPENAI_API_KEY")
-        if not key or not key.strip():
-            key = None
-        if not key and not local:
-            raise TypbookError("Specify --api-key or configure TYPBOOK_API_KEY")
-        if key and (not key.isascii() or any(c.isspace() or not c.isprintable() for c in key)):
-            raise TypbookError("Chat API key must be an ASCII token without spaces")
-        self.redactor = Redactor(key)
-        self.http = httpx.Client(
-            transport=transport, trust_env=not local,
-            headers={"Authorization": f"Bearer {key}"} if key else {},
+        super().__init__(
+            endpoint=_chat_endpoint(base_url or os.getenv("TYPBOOK_BASE_URL") or DEFAULT_BASE_URL),
+            api_key=api_key,
+            key_env=("TYPBOOK_API_KEY", "DEEPSEEK_API_KEY", "OPENAI_API_KEY"),
+            key_header=lambda key: {"Authorization": f"Bearer {key}"},
+            headers={},
+            transport=transport,
             timeout=timeout,
-            limits=httpx.Limits(max_connections=concurrency, max_keepalive_connections=concurrency),
+            sleep=sleep,
+            concurrency=concurrency,
         )
         self.temperature = temperature
-        self.sleep = sleep
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        self.http.close()
 
     def chat(self, messages: Sequence[ChatMessage], *, model: str) -> LLMResponse:
         payload = {"model": model, "messages": [asdict(message) for message in messages]}
@@ -119,26 +226,7 @@ class OpenAICompatibleClient:
             and not model.lower().startswith(("o1", "o3", "o4"))
         ):
             payload["temperature"] = self.temperature
-        for attempt in range(3):
-            try:
-                response = self.http.post(self.endpoint, json=payload)
-            except httpx.TimeoutException:
-                if attempt == 2:
-                    raise TypbookError("Chat request timed out after three attempts") from None
-            except (httpx.RequestError, httpx.InvalidURL, UnicodeError, ValueError):
-                raise TypbookError("Could not send chat request") from None
-            else:
-                if response.is_success:
-                    return self._decode(response, model)
-                status = response.status_code
-                detail = self.redactor.response_detail(response)
-                if status in _FATAL_STATUSES:
-                    raise FatalLLMError(status, self.redactor.text(str(self.endpoint)), detail)
-                if attempt == 2 or not (status == 429 or response.is_server_error):
-                    raise TypbookError(f"Chat request failed (HTTP {status}): {detail}")
-                _LOG.warning("Retrying chat request after HTTP %d: %s", status, detail)
-            self.sleep(0.5 * 2**attempt)
-        raise AssertionError("unreachable")
+        return self._decode(self.post_chat(payload), model)
 
     @staticmethod
     def _decode(response, model):
