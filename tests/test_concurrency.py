@@ -8,16 +8,18 @@ from threading import Barrier, Event, Lock, get_ident
 from time import monotonic_ns, perf_counter
 from xml.etree import ElementTree as ET
 
+import httpx
 import pymupdf
 import pytest
 from typer.testing import CliRunner
 
-import typbook.cli.ocr as cli_ocr
+import typbook.ocr.client as ocr_clients
 from typbook.cli.main import app
 from typbook.domain.errors import TypbookError
 from typbook.domain.models import BookRecord, ChapterRecord, OCRPageStatus, ParagraphRecord
-from typbook.ocr.client import OCRPageResult
+from typbook.ocr.client import DeepSeekToolsOCRClient, OCRPageResult
 from typbook.ocr.rasterizer import PDFRasterizer
+from typbook.ocr.runner import run_ocr
 from typbook.storage.db import connect
 from typbook.storage.repository import BookRepository
 from typbook.translator.client import LLMResponse
@@ -284,8 +286,11 @@ def test_ocr_cli_bounded_concurrency_checkpoints_each_page(
 
     monkeypatch.setattr(PDFRasterizer, "rasterize_page", rasterize)
     monkeypatch.setattr(BookRepository, "upsert_ocr_page", upsert)
-    monkeypatch.setattr(cli_ocr, "OpenAIVisionOCRClient", client_factory)
-    args = ["ocr", str(five_page_scan), "--db", str(database), "--concurrency", "3", "--no-ingest"]
+    monkeypatch.setattr(ocr_clients, "OpenAIVisionOCRClient", client_factory)
+    args = [
+        "ocr", str(five_page_scan), "--db", str(database), "--concurrency", "3", "--no-ingest",
+        "--api-style", "openai-vision",
+    ]
     if budget is not None:
         args += ["--max-cost-usd", budget]
     result = CliRunner().invoke(app, args)
@@ -330,3 +335,59 @@ def test_ocr_cli_rejects_zero_concurrency(five_page_scan, tmp_path):
     assert result.exit_code == 2
     assert "--concurrency" in result.output
     assert not database.exists()
+
+
+@pytest.mark.parametrize("status", [401, 403, 404])
+@pytest.mark.parametrize("concurrency", [1, 3])
+def test_ocr_fatal_error_stops_dispatch_and_checkpoints_in_flight_pages(
+    five_page_scan, tmp_path, status, concurrency,
+):
+    database = tmp_path / "fatal.db"
+    key = "synthetic-fatal-secret"
+    first_wave = Barrier(concurrency, timeout=5)
+    fatal_checkpointed = Event()
+    requests = []
+    lock = Lock()
+
+    def handler(request):
+        page = int(request.content.split(b'filename="page_', 1)[1].split(b".jpg", 1)[0])
+        with lock:
+            requests.append(page)
+        assert page <= concurrency
+        first_wave.wait()
+        if page == 1:
+            return httpx.Response(status, json={"error": {"message": f"OCR access refused for {key}"}})
+        assert fatal_checkpointed.wait(5), "Fatal checkpoint should be saved before draining other pages"
+        if page == 2:
+            return httpx.Response(200, json={"markdown": "Already in flight."})
+        return httpx.Response(400, json={"message": "Image rejected"})
+
+    def progress(report):
+        if report.fatal_error is not None:
+            with connect(database, read_only=True) as db:
+                row = db.execute("SELECT status, error_message FROM ocr_pages WHERE page_num=1").fetchone()
+                assert tuple(row) == ("failed", report.aborted_reason)
+            fatal_checkpointed.set()
+
+    with DeepSeekToolsOCRClient(
+        base_url="https://ocr.invalid/v1", api_key=key,
+        transport=httpx.MockTransport(handler), sleep=pytest.fail, concurrency=concurrency,
+    ) as client:
+        report = run_ocr(five_page_scan, database, client=client, concurrency=concurrency, progress=progress)
+
+    assert sorted(requests) == list(range(1, concurrency + 1))
+    assert report.aborted_skipped_pages == 5 - concurrency
+    assert report.processed_pages == concurrency
+    assert report.failed_pages == (1 if concurrency == 1 else 2)
+    assert report.fatal_error.status_code == status
+    assert report.fatal_error.endpoint == "https://ocr.invalid/v1/tools/ocr"
+    assert report.fatal_error.detail == "OCR access refused for [redacted]"
+    assert report.aborted_reason == f"OCR request failed (HTTP {status}): OCR access refused for [redacted]"
+    assert report.failures[0] == (1, report.aborted_reason)
+    if concurrency > 1:
+        assert report.failures[1:] == [(3, "OCR request failed (HTTP 400): Image rejected")]
+    with connect(database, read_only=True) as db:
+        rows = db.execute("SELECT page_num, status FROM ocr_pages ORDER BY page_num").fetchall()
+        assert [tuple(row) for row in rows] == (
+            [(1, "failed")] if concurrency == 1 else [(1, "failed"), (2, "done"), (3, "failed")]
+        )

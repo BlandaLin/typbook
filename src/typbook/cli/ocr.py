@@ -3,17 +3,21 @@ from pathlib import Path
 from typing import Annotated
 
 import typer
+from rich.panel import Panel
 from rich.progress import Progress
+from rich.table import Table
+from rich.text import Text
 
 from typbook.cli.common import (
     DatabaseArgument,
     DatabaseOption,
     cli_errors,
     destination_database,
+    errors,
     page_range,
 )
-from typbook.domain.models import BookRecord
-from typbook.ocr.client import OpenAIVisionOCRClient, PromptStyle
+from typbook.domain.models import BookRecord, OCRPageStatus
+from typbook.ocr.client import DEFAULT_PURPOSE, OCRApiStyle, PromptStyle, resolve_ocr_config
 from typbook.ocr.runner import (
     OCRPricing,
     OCRRunReport,
@@ -49,14 +53,43 @@ def _clean_page(raw: str, page_num: int, book: BookRecord) -> str:
     return cleaned
 
 
+def _print_failures(report: OCRRunReport) -> None:
+    if report.failures:
+        by_reason: dict[str, list[str]] = {}
+        for page_num, detail in sorted(report.failures)[:10]:
+            by_reason.setdefault(detail, []).append(str(page_num))
+        table = Table(title="OCR failures", title_style="bold red")
+        table.add_column("Page", no_wrap=True)
+        table.add_column("Error")
+        for detail, numbers in by_reason.items():
+            table.add_row(", ".join(numbers), Text(detail))
+        errors.print(table)
+        if len(report.failures) > 10:
+            errors.print(f"Showing 10 of {len(report.failures)} failed pages.")
+    if fatal := report.fatal_error:
+        status = f"HTTP {fatal.status_code}" if fatal.status_code is not None else "Fatal error"
+        errors.print(Panel(
+            Text(
+                f"{status}\nEndpoint: {fatal.endpoint}\nDetail: {fatal.detail}\n"
+                f"Skipped remaining pages: {report.aborted_skipped_pages}\n"
+                "Check the API key and --api-style for this endpoint."
+            ),
+            title="OCR aborted", border_style="red",
+        ))
+
+
 def ocr(
     pdf_path: Annotated[Path, typer.Argument(help="Scanned PDF input.")],
     db_path: DatabaseArgument = None,
     db: DatabaseOption = None,
     pages: Annotated[str | None, typer.Option(help="Inclusive pages, e.g. 1-20.")] = None,
     model: Annotated[str | None, typer.Option(help="Default model is deepseek-ai/DeepSeek-OCR.")] = None,
-    base_url: Annotated[str | None, typer.Option(help="OpenAI-compatible API base URL.")] = None,
+    base_url: Annotated[str | None, typer.Option(help="OCR base URL or full tools/ocr endpoint.")] = None,
     api_key: Annotated[str | None, typer.Option(help="API key override. Prefer TYPBOOK_OCR_API_KEY.")] = None,
+    api_style: Annotated[
+        OCRApiStyle, typer.Option(envvar="TYPBOOK_OCR_API_STYLE", help="OCR API protocol.")
+    ] = OCRApiStyle.AUTO,
+    purpose: Annotated[str, typer.Option(help="Purpose field for DeepSeek Tools OCR.")] = DEFAULT_PURPOSE,
     prompt_style: PromptStyle = PromptStyle.DEEPSEEK_OCR,
     prompt: Annotated[str | None, typer.Option(help="Override the OCR prompt text.")] = None,
     dpi: Annotated[int, typer.Option(min=1)] = 150,
@@ -91,11 +124,11 @@ def ocr(
             _usd(output_usd_per_1m, "--output-usd-per-1m"),
         )
         budget = _usd(max_cost_usd, "--max-cost-usd") if max_cost_usd is not None else None
+        config = resolve_ocr_config(api_style=api_style, base_url=base_url, model=model, purpose=purpose)
 
         def client_factory():
-            return OpenAIVisionOCRClient(
-                base_url=base_url, api_key=api_key, model=model,
-                prompt_style=prompt_style, prompt=prompt, concurrency=concurrency,
+            return config.connect(
+                api_key=api_key, prompt_style=prompt_style, prompt=prompt, concurrency=concurrency,
             )
 
         with Progress(transient=True, disable=dry_run or budget == 0) as progress:
@@ -118,30 +151,42 @@ def ocr(
             f"| planned {report.pending_pages} | estimated USD {report.estimated_cost_usd:.9f}"
         )
         if dry_run:
+            settings = (
+                f"purpose={config.purpose}" if config.api_style == OCRApiStyle.DEEPSEEK_TOOLS
+                else f"model={config.model}"
+            )
+            typer.echo(f"OCR api_style={config.api_style} | endpoint={config.endpoint} | {settings}")
             return
         typer.echo(
-            f"OCR attempted {report.processed_pages} | failed {report.failed_pages} "
+            f"OCR attempted {report.processed_pages} | succeeded {report.succeeded_pages} "
+            f"| failed {report.failed_pages} "
             f"| recorded USD {report.cost_usd:.9f}"
         )
         if report.budget_stopped:
             typer.echo("OCR stopped at the run budget. Saved pages can be resumed.")
-        if report.book is None or (export_md is None and no_ingest):
-            return
-        with connect(db) as connection:
-            repo = BookRepository(connection)
-            if export_md is not None:
-                markdown = export_ocr_markdown(repo, report.book.id, prepare_page=close_page_fence)
-                if markdown:
-                    export_md.parent.mkdir(parents=True, exist_ok=True)
-                    export_md.write_text(markdown, encoding="utf-8", newline="\n")
-                    typer.echo(f"Exported OCR Markdown to {export_md}")
-            if not no_ingest:
-                parser = MarkdownBookParser()
+        _print_failures(report)
+        if report.book is not None and (export_md is not None or not no_ingest):
+            _publish_ocr_pages(db, report.book.id, export_md, no_ingest)
+        if report.fatal_error is not None:
+            raise typer.Exit(1)
 
-                def parse_markdown(raw: str, book: BookRecord):
-                    return parser.parse_text(raw, book=book)
 
-                if ingest_ocr_to_ir(
-                    repo, report.book.id, parse_markdown=parse_markdown, prepare_page=close_page_fence,
-                ):
-                    typer.echo("Imported OCR Markdown into the book IR.")
+def _publish_ocr_pages(db: Path, book_id: str, export_md: Path | None, no_ingest: bool) -> None:
+    with connect(db) as connection:
+        repo = BookRepository(connection)
+        if export_md is not None:
+            markdown = export_ocr_markdown(repo, book_id, prepare_page=close_page_fence)
+            if markdown:
+                export_md.parent.mkdir(parents=True, exist_ok=True)
+                export_md.write_text(markdown, encoding="utf-8", newline="\n")
+                typer.echo(f"Exported OCR Markdown to {export_md}")
+        if not no_ingest and repo.ocr_page_numbers(book_id, OCRPageStatus.DONE):
+            parser = MarkdownBookParser()
+
+            def parse_markdown(raw: str, book: BookRecord):
+                return parser.parse_text(raw, book=book)
+
+            if ingest_ocr_to_ir(
+                repo, book_id, parse_markdown=parse_markdown, prepare_page=close_page_fence,
+            ):
+                typer.echo("Imported OCR Markdown into the book IR.")

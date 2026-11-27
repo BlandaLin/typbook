@@ -81,12 +81,23 @@ uv run typbook render .\work\book.db --format epub --output .\out\book.epub
 uv run typbook parse .\scan.md --db .\work\book.db --title '书名' --source-lang en --target-lang zh-CN
 ```
 
-**用 DeepSeek-OCR 逐页识别。** 默认模型是 `deepseek-ai/DeepSeek-OCR`。先离线查看目标页、可跳过页和费用估算，再配置提供兼容 `/chat/completions` 接口的视觉服务。正式运行会把目标页的 JPEG 发给该服务。
+**用一个 DeepSeek 密钥完成识别和翻译。** 在未配置其他 OCR 端点、密钥或聊天模型时，设置 `DEEPSEEK_API_KEY` 后，OCR 会自动使用 DeepSeek 官方 `POST /v1/tools/ocr`。同一个密钥也可用于翻译。`--dry-run` 会离线显示实际选用的协议、端点与 `purpose` 或模型。
 
 ```powershell
+$env:DEEPSEEK_API_KEY = Read-Host 'DeepSeek API key' -MaskInput
 uv run typbook ocr .\scan.pdf --db .\work\scan.db --pages 1-20 --dry-run
+uv run typbook ocr .\scan.pdf --db .\work\scan.db --pages 1-20
+uv run typbook translate .\work\scan.db --fast-model deepseek-flash --smart-model deepseek-v4-pro
+```
+
+可用 `--api-style deepseek-tools` 强制使用官方 OCR，或用 `TYPBOOK_OCR_API_STYLE` 配置协议。官方 OCR 的 `--purpose` 默认为 `rich_layout_recognition`。服务端未返回 token 用量时，该页记为 0 token。
+
+**用兼容 `/chat/completions` 的视觉服务逐页识别。** 默认模型是 `deepseek-ai/DeepSeek-OCR`。正式运行会把目标页的 JPEG 发给所选服务。
+
+```powershell
 $env:TYPBOOK_OCR_BASE_URL = 'https://api.siliconflow.cn/v1'
 $env:TYPBOOK_OCR_API_KEY = Read-Host 'OCR API key' -MaskInput
+uv run typbook ocr .\scan.pdf --db .\work\scan.db --pages 1-20 --dry-run
 uv run typbook ocr .\scan.pdf --db .\work\scan.db --pages 1-20 --concurrency 3 --export-md .\work\ocr.md
 uv run typbook status .\work\scan.db
 ```

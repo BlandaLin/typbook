@@ -3,16 +3,23 @@
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from decimal import ROUND_HALF_UP, Decimal
 from hashlib import file_digest
 from pathlib import Path
 from queue import SimpleQueue
+from threading import Event
 from typing import Any
 
 from typbook.domain.errors import TypbookError
 from typbook.domain.models import BookRecord, OCRPageRecord, OCRPageStatus
-from typbook.ocr.client import OCRClient, OCRPageResult, OpenAIVisionOCRClient
+from typbook.ocr.client import (
+    DeepSeekToolsOCRClient,
+    FatalOCRError,
+    OCRClient,
+    OCRPageResult,
+    resolve_ocr_config,
+)
 from typbook.ocr.rasterizer import PDFRasterizer
 from typbook.storage.db import connect, init_db
 from typbook.storage.repository import BookRepository
@@ -55,6 +62,28 @@ class OCRRunReport:
     failed_pages: int = 0
     cost_usd: Decimal = Decimal(0)
     budget_stopped: bool = False
+    aborted_reason: str | None = None
+    fatal_error: FatalOCRError | None = None
+    aborted_skipped_pages: int = 0
+    failures: list[tuple[int, str]] = field(default_factory=list)
+
+    @property
+    def succeeded_pages(self) -> int:
+        return self.processed_pages - self.failed_pages
+
+
+def _recognize_page(
+    client: OCRClient, image: bytes, page_num: int, aborted: Event,
+) -> OCRPageResult | None:
+    if aborted.is_set():
+        return None
+    try:
+        if isinstance(client, DeepSeekToolsOCRClient):
+            return client.recognize(image, page_num=page_num)
+        return client.recognize(image)
+    except FatalOCRError:
+        aborted.set()
+        raise
 
 
 def _submit_page(
@@ -63,26 +92,34 @@ def _submit_page(
     page_num: int,
     book_id: str,
     client: OCRClient,
-) -> tuple[Future[OCRPageResult], OCRPageRecord]:
+    aborted: Event,
+) -> tuple[Future[OCRPageResult | None], OCRPageRecord] | None:
     page = OCRPageRecord(book_id=book_id, page_num=page_num, status=OCRPageStatus.FAILED)
     try:
         image, digest, _, _ = rasterizer.rasterize_page(page_num)
     except Exception as exc:  # noqa: BLE001 - checkpoint an unreadable page like a failed request
-        failed: Future[OCRPageResult] = Future()
+        failed: Future[OCRPageResult | None] = Future()
         failed.set_exception(exc)
         return failed, page
-    return executor.submit(client.recognize, image), page.model_copy(update={"image_sha256": digest})
+    if aborted.is_set():
+        return None
+    future = executor.submit(_recognize_page, client, image, page_num, aborted)
+    return future, page.model_copy(update={"image_sha256": digest})
 
 
 def _finish_page(
     page: OCRPageRecord,
-    future: Future[OCRPageResult],
+    future: Future[OCRPageResult | None],
     book: BookRecord,
     pricing: OCRPricing,
     clean_markdown: Callable[[str, int, BookRecord], str] | None,
-) -> OCRPageRecord:
+) -> OCRPageRecord | None:
+    if future.cancelled():
+        return None
     try:
         result = future.result()
+        if result is None:
+            return None
         raw = result.raw_markdown
         page = OCRPageRecord(
             book_id=book.id, page_num=page.page_num, status=OCRPageStatus.FAILED,
@@ -95,6 +132,8 @@ def _finish_page(
         if not isinstance(cleaned, str):
             raise TypeError("OCR cleaner must return text")
         return page.model_copy(update={"status": OCRPageStatus.DONE, "cleaned_markdown": cleaned})
+    except FatalOCRError:
+        raise
     except Exception as exc:  # noqa: BLE001 - each injected recognizer failure is checkpointed
         # Transport errors have safe messages. Arbitrary injected errors can carry secrets.
         error = str(exc) if isinstance(exc, TypbookError) else f"OCR page failed ({type(exc).__name__})"
@@ -121,7 +160,7 @@ def run_ocr(
     clean_markdown: Callable[[str, int, BookRecord], str] | None = None,
     progress: Callable[[OCRRunReport], None] | None = None,
 ) -> OCRRunReport:
-    """Checkpoint each page. Stop dispatching once observed charges reach the run budget."""
+    """Checkpoint each page and stop dispatching on a fatal error or at the budget."""
     if concurrency < 1:
         raise ValueError("OCR concurrency must be at least 1")
     if max_cost_usd is not None:
@@ -157,7 +196,7 @@ def run_ocr(
         with ExitStack() as lifetime:
             if client is None:
                 client = lifetime.enter_context(
-                    client_factory() if client_factory else OpenAIVisionOCRClient(concurrency=concurrency)
+                    client_factory() if client_factory else resolve_ocr_config().connect(concurrency=concurrency)
                 )
             db_path.parent.mkdir(parents=True, exist_ok=True)
             if not db_path.exists():
@@ -190,36 +229,60 @@ def _process_pages(
     concurrency, force, retry_failed, clean_markdown, report, progress,
 ) -> OCRRunReport:
     pages = iter(pending)
-    in_flight: dict[Future[OCRPageResult], OCRPageRecord] = {}
-    completed: SimpleQueue[Future[OCRPageResult]] = SimpleQueue()
+    in_flight: dict[Future[OCRPageResult | None], OCRPageRecord] = {}
+    completed: SimpleQueue[Future[OCRPageResult | None]] = SimpleQueue()
+    aborted = Event()
+    excluded = 0
     with ThreadPoolExecutor(max_workers=concurrency) as executor:
         while True:
             # Prefer ready checkpoints over refilling the window, including when draining a budget stop.
-            while not report.budget_stopped and len(in_flight) < concurrency and completed.empty():
+            while (
+                not aborted.is_set() and not report.budget_stopped
+                and len(in_flight) < concurrency and completed.empty()
+            ):
                 page_num = next(pages, None)
                 if page_num is None:
                     break
                 status = repo.ocr_page_status(book.id, page_num)
-                if not force and status == OCRPageStatus.DONE:
+                if (not force and status == OCRPageStatus.DONE) or (
+                    retry_failed and status != OCRPageStatus.FAILED
+                ):
+                    excluded += 1
                     continue
-                if retry_failed and status != OCRPageStatus.FAILED:
-                    continue
-                future, page = _submit_page(executor, rasterizer, page_num, book.id, client)
+                submitted = _submit_page(executor, rasterizer, page_num, book.id, client, aborted)
+                if submitted is None:
+                    break
+                future, page = submitted
                 in_flight[future] = page
                 future.add_done_callback(completed.put)
             if not in_flight:
                 break
             future = completed.get()
-            page = _finish_page(in_flight.pop(future), future, book, pricing, clean_markdown)
+            page = in_flight.pop(future)
+            try:
+                page = _finish_page(page, future, book, pricing, clean_markdown)
+            except FatalOCRError as exc:
+                if report.fatal_error is None:
+                    aborted.set()
+                    for queued in in_flight:
+                        queued.cancel()
+                    report = replace(report, aborted_reason=str(exc), fatal_error=exc.with_traceback(None))
+                page = page.model_copy(update={"error_message": str(exc)})
+            if page is None:
+                continue
             repo.upsert_ocr_page(page, preserve_done=not force)
             cost = report.cost_usd + page.cost_usd
+            failed = page.status == OCRPageStatus.FAILED
             report = replace(
                 report, processed_pages=report.processed_pages + 1,
-                failed_pages=report.failed_pages + (page.status == OCRPageStatus.FAILED),
+                failed_pages=report.failed_pages + failed,
+                failures=[*report.failures, (page.page_num, page.error_message)] if failed else report.failures,
                 cost_usd=cost, budget_stopped=max_cost_usd is not None and cost >= max_cost_usd,
             )
             if progress:
                 progress(report)
+    if report.fatal_error is not None:
+        report = replace(report, aborted_skipped_pages=len(pending) - report.processed_pages - excluded)
     return report
 
 

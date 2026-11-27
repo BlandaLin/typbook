@@ -77,7 +77,7 @@ def test_ingest_database_parameter(command, spelling, input_pdf, tmp_path, monke
             return OCRPageResult("A page from offline OCR.", "test-ocr", 10, 5)
 
     monkeypatch.setattr(
-        "typbook.cli.ocr.OpenAIVisionOCRClient", lambda **_: nullcontext(FakeOCR()),
+        "typbook.ocr.client.OpenAIVisionOCRClient", lambda **_: nullcontext(FakeOCR()),
     )
     database = tmp_path / "book.db"
     other = tmp_path / "other.db"
@@ -88,7 +88,8 @@ def test_ingest_database_parameter(command, spelling, input_pdf, tmp_path, monke
         "conflict": [str(database), "--db", str(other)],
         "missing": [],
     }
-    result = runner.invoke(app, [command, str(input_pdf), *arguments[spelling]])
+    protocol = ["--api-style", "openai-vision"] if command == "ocr" else []
+    result = runner.invoke(app, [command, str(input_pdf), *arguments[spelling], *protocol])
     if spelling in {"conflict", "missing"}:
         assert result.exit_code == 2, result.output
         message = "point to different paths" if spelling == "conflict" else "destination database"
