@@ -29,7 +29,7 @@ CREATE TABLE IF NOT EXISTS paragraphs (
     position INTEGER NOT NULL CHECK (position >= 0),
     source_text TEXT NOT NULL,
     role TEXT NOT NULL CHECK (role IN ('heading_1','heading_2','heading_3','heading_4',
-        'body','blockquote','caption','footnote','endnote','inset')),
+        'body','blockquote','caption','footnote','endnote','inset','reference')),
     page_start INTEGER CHECK (page_start > 0),
     page_end INTEGER CHECK (page_end > 0 AND page_end >= page_start),
     bboxes_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(bboxes_json)),

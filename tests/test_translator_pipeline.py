@@ -1,5 +1,6 @@
 import csv
 import json
+from contextlib import nullcontext
 from hashlib import sha256
 from xml.etree import ElementTree as ET
 
@@ -20,7 +21,7 @@ from typbook.storage.db import connect
 from typbook.storage.repository import BookRepository
 from typbook.translator.batcher import batches, encode_batch, parse_batch
 from typbook.translator.client import ChatMessage, LLMResponse, OpenAICompatibleClient
-from typbook.translator.prefix import build_book_prefix
+from typbook.translator.prefix import build_book_prefix, translation_prefix
 from typbook.translator.prep import book_samples
 from typbook.translator.pricing import estimate_book
 from typbook.translator.prompts import (
@@ -34,10 +35,11 @@ from typbook.translator.scheduler import translate_book
 
 
 class Fake:
-    def __init__(self, *, bad=None, interrupt=None):
+    def __init__(self, *, bad=None, interrupt=None, terms=None):
         self.calls = []
         self.bad = bad
         self.interrupt = interrupt
+        self.terms = terms
 
     def chat(self, messages, *, model):
         if len(self.calls) == self.interrupt:
@@ -51,7 +53,10 @@ class Fake:
                 + json.dumps(
                     {
                         "profile": {"genre": "历史"},
-                        "terms": [{"term_src": "river", "term_tgt": "河流", "approved": True}],
+                        "terms": (
+                            self.terms if self.terms is not None else
+                            [{"term_src": "river", "term_tgt": "河流", "approved": True}]
+                        ),
                         "translated_title": "书名",
                     }
                 )
@@ -60,7 +65,7 @@ class Fake:
         elif system == CHAPTER_SUMMARY_PROMPT:
             stage = "summary"
             content = "摘要" * 110
-        elif system == CHAPTER_TITLE_PROMPT:
+        elif user.startswith(CHAPTER_TITLE_PROMPT + "\n\n"):
             stage = "title"
             content = "```text\n河流与城市\n```"
         elif user.startswith((SINGLE_DRAFT_INSTRUCTIONS, SINGLE_POLISH_INSTRUCTIONS)):
@@ -480,12 +485,14 @@ def test_v020_chapter_title_migration_and_scoped_backfill(db_path, repo, book):
     assert [call[0] for call in fake.calls] == ["title"]
 
 
-def test_title_request_checkpoints_before_draft(repo, book):
+@pytest.mark.parametrize("preset", ["eco", "balanced"])
+def test_title_request_checkpoints_before_draft(repo, book, preset):
     with repo.db:
         repo.db.execute("UPDATE chapters SET title='River and City' WHERE id='c1'")
+    repo.save_term(GlossaryTerm(book_id=book.id, term_src="River", term_tgt="河流", approved=True))
     fake = Fake()
-    opts = {"chapter_seq_indices": [1]}
-    (estimate,) = estimate_book(repo, book.id, preset="balanced", **opts)
+    opts = {"chapter_seq_indices": [1], "preset": preset}
+    (estimate,) = estimate_book(repo, book.id, **opts)
     assert estimate.prep_requests == estimate.draft_batches == 1
     first = translate_book(repo, book.id, fake, max_cost_usd=1e-9, **opts)
     assert first.budget_reached and first.requests == 1 and first.drafted == 0
@@ -493,6 +500,82 @@ def test_title_request_checkpoints_before_draft(repo, book):
     second = translate_book(repo, book.id, fake, **opts)
     assert second.requests == 1 and second.drafted == 2
     assert [call[0] for call in fake.calls] == ["title", "draft"]
+    prefix = translation_prefix(repo.get_book(book.id), repo.approved_terms(book.id), preset)
+    assert fake.calls[0][2].encode() == prefix.book_prefix
+    assert "River\t河流" in fake.calls[0][2] and fake.calls[1][2].startswith(fake.calls[0][2])
+
+
+def test_title_uses_newly_approved_glossary_and_preserves_source_case(repo, book):
+    repo.update_book_profile(book.id, BookProfile())
+    with repo.db:
+        repo.db.execute("UPDATE chapters SET title='A Name and City' WHERE id='c1'")
+        repo.db.execute("UPDATE paragraphs SET source_text='Vladimir Lenin wrote.' WHERE id='p1'")
+    fake = Fake(terms=[
+        {"term_src": "vladimir lenin", "term_tgt": "弗拉基米尔·列宁"},
+        {"term_src": "Vladimir Lenin", "term_tgt": "重复词条"},
+    ])
+    translate_book(repo, book.id, fake, chapter_seq_indices=[1], auto_approve_glossary=True)
+    assert [call[0] for call in fake.calls] == ["glossary", "title", "draft"]
+    (term,) = repo.approved_terms(book.id)
+    assert (term.term_src, term.term_tgt) == ("Vladimir Lenin", "弗拉基米尔·列宁")
+    title_prefix = fake.calls[1][2]
+    assert "Vladimir Lenin\t弗拉基米尔·列宁" in title_prefix
+    assert fake.calls[2][2].startswith(title_prefix)
+    title_run = repo.db.execute(
+        "SELECT book_prefix_sha256, chapter_prefix_sha256 FROM translation_runs WHERE stage='summary'"
+    ).fetchone()
+    assert tuple(title_run) == (sha256(title_prefix.encode()).hexdigest(), None)
+
+
+def test_references_skip_even_in_preparation_samples(repo, book):
+    repo.update_book_profile(book.id, BookProfile())
+    repo.update_chapter_summary("c1", "")
+    baseline = estimate_book(repo, book.id, preset="balanced")
+    repo.add_paragraphs([
+        ParagraphRecord(
+            id="ref", chapter_id="c1", position=3, role="reference", source_text="Original citation."
+        ),
+    ])
+    assert estimate_book(repo, book.id, preset="balanced") == baseline
+    assert "Original citation." not in {sample["text"] for sample in book_samples(repo, book.id)}
+    fake = Fake()
+    result = translate_book(repo, book.id, fake)
+    assert all("ref" not in call[3] for call in fake.calls)
+    assert result.requests == baseline[0].requests
+    assert repo.paragraphs("c1")[-1].status == "pending"
+
+
+def test_reference_translation_flag_reaches_estimate_and_execution(
+    repo, db_path, book, monkeypatch
+):
+    repo.set_chapter_skipped(book.id, [1])
+    with repo.db:
+        repo.db.execute("UPDATE paragraphs SET role='reference' WHERE id='p3'")
+    scope = {"preset": "eco", "chapter_seq_indices": [2]}
+    fake = Fake()
+    (default,) = estimate_book(repo, book.id, **scope)
+    assert default.requests == default.total_tokens == default.cost_usd == 0
+    assert translate_book(repo, book.id, fake, **scope).requests == 0
+
+    monkeypatch.setattr(
+        "typbook.cli.translation.OpenAICompatibleClient", lambda **kwargs: nullcontext(fake)
+    )
+    runner = CliRunner()
+    estimate_args = ["estimate", str(db_path)]
+    skipped = runner.invoke(app, estimate_args)
+    included = runner.invoke(app, [*estimate_args, "--translate-references"])
+    assert skipped.exit_code == included.exit_code == 0
+    assert "0.00000000" in skipped.output and "0.00000000" not in included.output
+    repo.mark_paragraph_failed("p3", "mock error")
+    args = ["translate", str(db_path), "--preset", "eco", "--retry-failed"]
+    default_run = runner.invoke(app, args)
+    assert default_run.exit_code == 0 and "No pending work" in default_run.output
+    assert repo.paragraphs("c2")[0].status == "failed"
+    assert not fake.calls and repo.usage(book.id).total_tokens == 0
+    opted_in = runner.invoke(app, [*args, "--translate-references"])
+    assert opted_in.exit_code == 0 and "Drafted 1" in opted_in.output
+    assert [call[3] for call in fake.calls] == [["p3"]]
+    assert repo.paragraphs("c2")[0].text_final == "初译……"
 
 
 def test_invalid_prep_is_billed_and_can_resume(repo, book):
@@ -546,8 +629,6 @@ def test_atomic_batch_on_storage_failure(repo, book, monkeypatch):
 
 
 def test_cli_live_transport_progress_and_resume(repo, db_path, book, monkeypatch):
-    from contextlib import nullcontext
-
     fake = Fake()
     monkeypatch.setattr(
         "typbook.cli.translation.OpenAICompatibleClient", lambda **kwargs: nullcontext(fake)

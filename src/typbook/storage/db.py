@@ -27,17 +27,8 @@ def connect(
                 return
             if db.execute("PRAGMA journal_mode = WAL").fetchone()[0] != "wal":
                 raise StorageError("SQLite WAL mode is unavailable")
-            if not create:
-                columns = {r["name"] for r in db.execute("PRAGMA table_info(paragraphs)")}
-                runs = {r["name"] for r in db.execute("PRAGMA table_info(translation_runs)")}
-                books = {r["name"] for r in db.execute("PRAGMA table_info(books)")}
-                chapters = {r["name"] for r in db.execute("PRAGMA table_info(chapters)")}
-                if columns and (not {"text_final", "text_draft", "text_polished", "error_message"} <= columns
-                                or "reasoning_tokens" not in runs
-                                or not {"brief_prepared", "ocr_ingest_sha256"} <= books
-                                or "title_tgt" not in chapters
-                                or not db.execute("PRAGMA table_info(ocr_pages)").fetchone()):
-                    _migrate(db)
+            if _needs_migration(db):
+                _migrate(db)
             yield db
         finally:
             db.close()
@@ -50,34 +41,85 @@ def init_db(db_path: str | Path) -> None:
         _migrate(db)
 
 
+def _paragraphs_schema(db: sqlite3.Connection) -> str:
+    row = db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='paragraphs'").fetchone()
+    return row["sql"] if row else ""
+
+
+def _needs_migration(db: sqlite3.Connection) -> bool:
+    schema = _paragraphs_schema(db)
+    if not schema:
+        return False
+    paragraphs = {row["name"] for row in db.execute("PRAGMA table_info(paragraphs)")}
+    runs = {row["name"] for row in db.execute("PRAGMA table_info(translation_runs)")}
+    books = {row["name"] for row in db.execute("PRAGMA table_info(books)")}
+    chapters = {row["name"] for row in db.execute("PRAGMA table_info(chapters)")}
+    return (
+        "'reference'" not in schema
+        or not {"text_final", "text_draft", "text_polished", "error_message"} <= paragraphs
+        or "reasoning_tokens" not in runs
+        or not {"brief_prepared", "ocr_ingest_sha256"} <= books
+        or "title_tgt" not in chapters
+        or not db.execute("PRAGMA table_info(ocr_pages)").fetchone()
+    )
+
+
+def _rebuild_paragraphs(db: sqlite3.Connection, statement: str) -> None:
+    definitions = db.execute(
+        "SELECT sql FROM sqlite_master WHERE tbl_name='paragraphs'"
+        " AND type IN ('index','trigger') AND sql IS NOT NULL ORDER BY type, name"
+    ).fetchall()
+    old_columns = [row["name"] for row in db.execute("PRAGMA table_info(paragraphs)")]
+    columns = ", ".join('"' + name.replace('"', '""') + '"' for name in old_columns)
+    db.execute(statement.replace("IF NOT EXISTS paragraphs (", "paragraphs_new (", 1))
+    db.execute(f"INSERT INTO paragraphs_new ({columns}) SELECT {columns} FROM paragraphs")
+    db.execute("DROP TABLE paragraphs")
+    # Existing views and child tables continue to refer to the final table name.
+    db.execute("PRAGMA legacy_alter_table = ON")
+    try:
+        db.execute("ALTER TABLE paragraphs_new RENAME TO paragraphs")
+    finally:
+        db.execute("PRAGMA legacy_alter_table = OFF")
+    for row in definitions:
+        db.execute(row["sql"])
+
+
+@contextmanager
+def _migration_transaction(db: sqlite3.Connection) -> Iterator[None]:
+    # Disable cascades for the table swap and validate foreign keys before committing.
+    db.execute("PRAGMA foreign_keys = OFF")
+    try:
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            yield
+            if db.execute("PRAGMA foreign_key_check").fetchone():
+                raise StorageError("SQLite migration failed foreign key validation")
+    finally:
+        db.execute("PRAGMA foreign_keys = ON")
+
+
 def _migrate(db: sqlite3.Connection) -> None:
     sql = files("typbook.storage").joinpath("schema.sql").read_text(encoding="utf-8")
-    with db:
-        db.execute("BEGIN IMMEDIATE")
+    with _migration_transaction(db):
         books = {r["name"] for r in db.execute("PRAGMA table_info(books)")}
         if books and "source_sha256" not in books:
             for col in ("author", "source_path", "source_sha256"):
                 db.execute(f"ALTER TABLE books ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
             db.execute("ALTER TABLE clean_audit_logs ADD COLUMN evidence_json TEXT NOT NULL DEFAULT '{}'")
 
-        # SQLite needs a table rebuild to extend the Phase 1 paragraph role CHECK.
-        old_columns = [r["name"] for r in db.execute("PRAGMA table_info(paragraphs)")]
-        rebuild = old_columns and "bboxes_json" not in old_columns
-        if rebuild:
-            db.execute("ALTER TABLE paragraphs RENAME TO paragraphs_phase1")
-            db.execute("DROP INDEX IF EXISTS paragraphs_chapter_status")
-
         # executescript() implicitly commits. Keep DDL and row migration in one transaction.
+        schema = _paragraphs_schema(db)
         statement = ""
         for line in sql.splitlines(keepends=True):
             statement += line
             if sqlite3.complete_statement(statement):
-                db.execute(statement)
+                if schema and "'reference'" not in schema and statement.lstrip().startswith(
+                    "CREATE TABLE IF NOT EXISTS paragraphs ("
+                ):
+                    _rebuild_paragraphs(db, statement)
+                else:
+                    db.execute(statement)
                 statement = ""
-        if rebuild:
-            columns = ", ".join('"' + c.replace('"', '""') + '"' for c in old_columns)
-            db.execute(f"INSERT INTO paragraphs ({columns}) SELECT {columns} FROM paragraphs_phase1")
-            db.execute("DROP TABLE paragraphs_phase1")
 
         columns = {r["name"] for r in db.execute("PRAGMA table_info(paragraphs)")}
         for column in ("text_final", "text_draft", "text_polished", "error_message"):

@@ -7,7 +7,7 @@ from hashlib import sha256
 
 from typbook.domain.errors import PrefixInvariantError
 from typbook.domain.models import BookRecord, GlossaryTerm, ParagraphRecord
-from typbook.translator.prompts import SYSTEM_TRANSLATION_RULES
+from typbook.translator.prompts import NOTE_REFERENCE_RULE, SYSTEM_TRANSLATION_RULES
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,15 +58,19 @@ def build_book_prefix(book: BookRecord, approved_terms: Iterable[GlossaryTerm]) 
     lines = [
         SYSTEM_TRANSLATION_RULES,
         *(f"{k}\t{_escape(v)}" for k, v in fields if v),
-        "[glossary]",
     ]
+    return _with_glossary(lines, book.id, approved_terms)
+
+
+def _with_glossary(lines, book_id, approved_terms):
+    lines.append("[glossary]")
     terms = sorted(
         (t for t in approved_terms if t.approved and not t.local_context.strip()),
         key=lambda t: (t.sort_key, t.term_src),
     )
     seen = set()
     for term in terms:
-        if term.book_id != book.id or term.term_src in seen:
+        if term.book_id != book_id or term.term_src in seen:
             raise PrefixInvariantError(
                 "Global term belongs to another book or repeats a source term"
             )
@@ -97,5 +101,9 @@ def build_dynamic_suffix(
 
 def translation_prefix(book, terms, preset):
     if preset == "eco":
-        return BookPrefix(f"忠实翻译，保留数字、语气及注号。{book.source_language} → {book.target_language}\n".encode())
+        lines = [
+            f"忠实翻译，保留数字、语气并遵循核定术语。{book.source_language} → {book.target_language}",
+            NOTE_REFERENCE_RULE,
+        ]
+        return _with_glossary(lines, book.id, terms)
     return build_book_prefix(book, terms)

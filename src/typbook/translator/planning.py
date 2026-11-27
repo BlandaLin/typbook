@@ -3,7 +3,13 @@
 from dataclasses import dataclass
 
 from typbook.domain.errors import StorageError
-from typbook.domain.models import ChapterRecord, ParagraphRecord, ParagraphStatus, PresetName
+from typbook.domain.models import (
+    ChapterRecord,
+    ParagraphRecord,
+    ParagraphRole,
+    ParagraphStatus,
+    PresetName,
+)
 
 
 @dataclass
@@ -25,6 +31,7 @@ def plan_work(
     *,
     retry_failed=False,
     retranslate=False,
+    translate_references=False,
 ):
     selected = None if paragraph_ids is None else set(paragraph_ids)
     if selected is not None:
@@ -37,8 +44,10 @@ def plan_work(
         has_selected_content = False
         for p in repo.paragraphs(chapter.id):
             if (
-                selected is not None and p.id not in selected
-            ) or p.status == ParagraphStatus.SKIPPED:
+                (selected is not None and p.id not in selected)
+                or p.status == ParagraphStatus.SKIPPED
+                or (not translate_references and p.role == ParagraphRole.REFERENCE)
+            ):
                 continue
             has_selected_content = True
             if retranslate:

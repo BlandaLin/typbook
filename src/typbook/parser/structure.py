@@ -2,20 +2,44 @@
 
 import json
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict, deque
 from dataclasses import asdict, dataclass, replace
 
 from typbook.domain.errors import ScanOnlyPdfError
 from typbook.domain.models import ChapterRecord, ParagraphRecord, ParagraphRole
 from typbook.parser.base import ParseDiagnostics
-from typbook.parser.geometry import NOTE_SIZE_RATIO, NOTE_ZONE_START, Line, bottom_note_labels
-from typbook.parser.text import NOTE, NOTE_LABEL, NoteRef, cjk, join_text
+from typbook.parser.geometry import (
+    NOTE_SIZE_RATIO,
+    NOTE_ZONE_START,
+    Line,
+    bottom_note_labels,
+    horizontal_heading_pair,
+    section_number,
+    split_page_start_marks,
+)
+from typbook.parser.text import (
+    MARKER,
+    NOTE,
+    NOTE_LABEL,
+    REFERENCE_HEADINGS,
+    NoteRef,
+    cjk,
+    insert_note_markers,
+    join_text,
+)
 
 CAPTION = re.compile(r"^(?:fig(?:ure)?\.?|table|图|表)\s*\d", re.IGNORECASE)
-STOP = re.compile(r"""[.!?。！？…]["'”’»）)\]]*$""")
+STOP = re.compile(r"""[.!?。！？…]["'”’»）)\]]*(?:\[\^[^\]]+\])*$""")
+INLINE_NOTE = re.compile(
+    r"""(?:(?:(?<=[^\W\d_])|(?<=["'’”)\]]))[.?!,;:]"""
+    r"""|(?<![\w.])[0-9]{4}[.?!,;:]|(?<=[\w’”)])[’”)])"""
+    r"""(?P<label>[0-9]{1,3})(?!\w|[.,:/–—-][0-9])"""
+)
+PAGE_LOCATOR = re.compile(r"\b(?:pp?|vol|ch|no|fig)\.$", re.IGNORECASE)
 NOTES = {"notes", "endnotes", "end notes"}
-END_NOTES = {"bibliography", "references", "index", "acknowledgments", "appendix"}
+SECTION_ENDS = {"index", "acknowledgments", "appendix"}
 NOTE_ROLES = {ParagraphRole.FOOTNOTE, ParagraphRole.ENDNOTE}
+SECTION_HEADINGS = REFERENCE_HEADINGS | NOTES | SECTION_ENDS
 
 
 def check_text(pages, total, allow_low_text, pua):
@@ -34,14 +58,14 @@ def check_text(pages, total, allow_low_text, pua):
     return diagnostics
 
 
-def anchor_detached(lines):
+def anchor_detached(lines, body_size):
     """A marker must touch a unique host's horizontal text interval in its own column."""
-    markers = [line for line in lines if line.zone == "body" and line.size < 8.5
-               and re.fullmatch(r"[0-9]{1,3}", line.text.raw)]
+    markers = [line for line in lines if line.zone == "body" and MARKER.fullmatch(line.text.raw)]
     if not markers:
         return lines
     attached = set()
-    hosts = [line for line in lines if line.zone == "body" and line.size >= 10]
+    hosts = [line for line in lines if line.zone == "body" and line.size >= 0.8 * body_size
+             and not MARKER.fullmatch(line.text.raw)]
     # Side-by-side text on one baseline supplies a physical column boundary.
     # It also constrains a wider line elsewhere on the page that overlaps both columns.
     boundaries = set()
@@ -56,10 +80,11 @@ def anchor_detached(lines):
                 boundaries.add(right.box.x0)
     for marker in markers:
         x = marker.box.x0
-        mid = (marker.box.y0 + marker.box.y1) / 2
         matches = []
         for host in hosts:
-            if abs(mid - (host.box.y0 + host.box.y1) / 2) > 8:
+            lift = host.baseline - marker.baseline
+            if not (-0.1 * host.size <= lift <= 0.7 * host.size
+                    and (marker.size < 0.8 * host.size or lift > 0.25 * host.size)):
                 continue
             # No search across a gutter. Allow only a glyph-width tail at the right edge.
             if (host.box.x0 <= x <= host.box.x1 + max(1, 0.35 * host.size)
@@ -72,23 +97,37 @@ def anchor_detached(lines):
             offset = sum(edge <= x + 0.1 for edge in host.text.right_edges)
             text = host.text.visible
             if not (text[max(0, offset-1):offset].isdigit() or text[offset:offset+1].isdigit()):
+                offset = len(text[:offset].rstrip())
                 ref = replace(ref, offset=offset, resolved=True)
                 refs = sorted((*host.text.refs, ref), key=lambda r: r.offset)
                 host.text = replace(host.text, refs=tuple(refs))
                 attached.add(marker.atom)
                 continue
-        marker.text = replace(marker.text, refs=(ref,))
+        if marker.size < 0.8 * body_size:
+            marker.text = replace(marker.text, refs=(ref,))
     return [line for line in lines if line.atom not in attached]
 
 
+def inline_gap(prev, line):
+    gap = line.box.x0 - prev.box.x1
+    if (prev.page == line.page and prev.family == line.family and abs(prev.size - line.size) <= 0.6
+            and abs(prev.baseline - line.baseline) <= 0.15 * line.size
+            and -0.2 * line.size <= gap <= 0.6 * line.size and prev.zone == line.zone
+            and prev.inset == line.inset and prev.box.x0 < line.box.x0):
+        return line.box.x0 - prev.text.right_edges[-1] if prev.text.right_edges else gap
+    return None
+
+
 def breaks(prev, line, left, profile):
-    step = line.box.y0 - prev.box.y0
+    if inline_gap(prev, line) is not None:
+        return False
+    step = line.baseline - prev.baseline
     gap = line.box.y0 - prev.box.y1
-    if (line.font != prev.font or abs(line.size - prev.size) > 0.6
+    if (line.family != prev.family or abs(line.size - prev.size) > 0.6
             or min(line.box.x1, prev.box.x1) <= max(line.box.x0, prev.box.x0)
             or step < 0.3 * prev.size or prev.zone != line.zone):
         return True
-    leading = profile.leading.get((prev.font, prev.size), 0)
+    leading = profile.leading.get((prev.family, prev.size), 0)
     return (gap > 0.7 * prev.size and step > leading + 0.15 * prev.size
             or line.box.x0 - left > 0.8 * prev.size and abs(prev.box.x0 - left) <= 2)
 
@@ -102,7 +141,8 @@ def groups(lines, profile, note_labels):
         group = []
         for line in block:
             label = note_labels.get(line.atom)
-            if group and (label or breaks(group[-1], line, min(x.box.x0 for x in group), profile)):
+            if group and (label or isolated_label(line) or isolated_label(group[-1])
+                          or breaks(group[-1], line, min(x.box.x0 for x in group), profile)):
                 result.append(group)
                 group = []
             if label:
@@ -110,11 +150,16 @@ def groups(lines, profile, note_labels):
             group.append(line)
         if group:
             result.append(group)
-    return sorted(result, key=lambda group: (group[0].box.y0, group[0].box.x0))
+    return sorted(result, key=lambda group: (group[0].baseline, group[0].box.x0))
 
 
 def key(text):
     return " ".join(text.casefold().split())
+
+
+def isolated_label(line):
+    text = line.text.visible
+    return section_number(text) or key(text) in SECTION_HEADINGS
 
 
 def outline_groups(groups, toc):
@@ -172,28 +217,33 @@ def split_notes(lines):
     yield lines[start:]
 
 
-def role_of(lines, page, profile, toc, notes, previous):
+def role_of(lines, page, profile, toc, section, previous):
     first = lines[0]
     text = " ".join(line.text.raw for line in lines)
     if first.inset:
         return ParagraphRole.INSET
     has_words = any(char.isalnum() for char in text)
-    level = toc.get(key(" ".join(line.text.visible for line in lines)))
+    name = key(" ".join(line.text.visible for line in lines))
+    level = toc.get(name)
     if has_words and level and len(lines) <= 6 and len(text) <= 160:
         return ParagraphRole(f"heading_{min(level, 4)}")
-    if len(text) <= 120 and len(lines) <= 2 and CAPTION.match(text):
+    if section != ParagraphRole.REFERENCE and len(text) <= 120 and len(lines) <= 2 and CAPTION.match(text):
         return ParagraphRole.CAPTION
     if (has_words and len(text) <= 160 and len(lines) <= 3 and first.size >= 1.18 * profile.size
             and not (STOP.search(text) and (len(text) >= 50 or len(text.split()) >= 8))):
         rank = 1 + sum(size > first.size for size in profile.heading_sizes)
         return ParagraphRole(f"heading_{min(4, rank)}")
-    note_role = ParagraphRole.ENDNOTE if notes else ParagraphRole.FOOTNOTE
+    if name in SECTION_HEADINGS:
+        return ParagraphRole.HEADING_2
+    note_role = ParagraphRole.ENDNOTE if section == ParagraphRole.ENDNOTE else ParagraphRole.FOOTNOTE
     continues_note = (previous and previous.role == note_role and not STOP.search(previous.text)
                       and not breaks(previous.lines[-1], first, first.box.x0, profile))
-    if ((notes or first.box.y0 >= NOTE_ZONE_START * page.height)
+    if ((section == ParagraphRole.ENDNOTE or first.box.y0 >= NOTE_ZONE_START * page.height)
             and first.size <= NOTE_SIZE_RATIO * profile.size
             and len(text) >= 8 and any(c.isalpha() for c in text) and (NOTE.match(text) or continues_note)):
         return note_role
+    if section == ParagraphRole.REFERENCE:
+        return ParagraphRole.REFERENCE
     inset_left = min(line.box.x0 for line in lines) - profile.left
     if (inset_left > profile.size and max(line.box.x1 for line in lines) <= profile.right - 2
             and any(char.isalpha() for char in text)
@@ -211,7 +261,16 @@ class Passage:
     chapter: str = ""
 
     def append(self, other):
-        self.text, self.refs = join_text(self.text, self.refs, other.text, other.refs)
+        separator = None
+        if self.lines:
+            tail, head = self.lines[-1], other.lines[0]
+            if self.role == ParagraphRole.HEADING_3 and section_number(tail.text.visible):
+                separator = " "
+            elif (gap := inline_gap(tail, head)) is not None:
+                spaced = tail.text.ends_space or head.text.starts_space or gap > max(1, 0.12 * head.size)
+                separator = " " if spaced else ""
+        self.text, self.refs = join_text(self.text, self.refs, other.text, other.refs,
+                                        separator=separator)
         self.lines.extend(other.lines)
 
 
@@ -227,6 +286,77 @@ def passage(role, lines):
     return result
 
 
+def add_inline_notes(line, matches):
+    """Remove the printed digits and retain their page, span bounds and insertion points."""
+    value = line.text
+    parts, edges, refs, removed = [], [], [], []
+    cursor = shift = 0
+    for match in matches:
+        start, end = match.span("label")
+        parts.append(value.visible[cursor:start])
+        edges.extend(value.right_edges[cursor:start])
+        bbox = (value.right_edges[start - 1], line.box.y0, value.right_edges[end - 1], line.box.y1)
+        refs.append(NoteRef(match["label"], start - shift, line.page, bbox))
+        removed.append((start, end))
+        cursor = end
+        shift += end - start
+    parts.append(value.visible[cursor:])
+    edges.extend(value.right_edges[cursor:])
+    refs.extend(
+        replace(ref, offset=ref.offset - sum(max(0, min(end, ref.offset) - start)
+                                            for start, end in removed))
+        for ref in value.refs
+    )
+    return replace(line, text=replace(value, visible="".join(parts), right_edges=tuple(edges),
+                                      refs=tuple(sorted(refs, key=lambda ref: ref.offset))))
+
+
+def recover_page_note_refs(passages):
+    """Infer a marker only from a unique candidate ordered among the page's notes."""
+    page_note_nums = {note_number(item.lines[0].text.raw) for item in passages
+                      if item.role == ParagraphRole.FOOTNOTE} - {None}
+    if not page_note_nums:
+        return
+    events = []
+    for item in passages:
+        if item.role not in {ParagraphRole.BODY, ParagraphRole.BLOCKQUOTE}:
+            continue
+        for line in item.lines:
+            ordered = [
+                (ref.offset, int(ref.label), None) for ref in line.text.refs
+                if ref.resolved and ref.label.isascii() and ref.label.isdigit()
+                and int(ref.label) in page_note_nums
+            ]
+            for match in INLINE_NOTE.finditer(line.text.visible):
+                number = int(match["label"])
+                if number in page_note_nums and not PAGE_LOCATOR.search(
+                    line.text.visible[:match.start("label")]
+                ):
+                    ordered.append((match.start("label"), number, match))
+            events.extend((line.atom, number, match)
+                          for _, number, match in sorted(ordered, key=lambda event: event[0]))
+
+    anchors = deque(number for _, number, match in events if match is None)
+    anchored = set(anchors)
+    counts = Counter(number for _, number, match in events if match is not None)
+    matched = defaultdict(list)
+    last = 0
+    for atom, number, match in events:
+        if match is None:
+            last = max(last, anchors.popleft())
+        elif (counts[number] == 1 and number not in anchored and number > last
+                and (not anchors or number < anchors[0])):
+            matched[atom].append(match)
+            last = number
+    if matched:
+        for i, item in enumerate(passages):
+            if any(line.atom in matched for line in item.lines):
+                passages[i] = passage(item.role, [
+                    add_inline_notes(line, matched[line.atom]) if line.atom in matched else line
+                    for line in item.lines
+                ])
+
+
 def same_paragraph(previous, current, profile):
     if previous.role != current.role:
         return False
@@ -234,6 +364,8 @@ def same_paragraph(previous, current, profile):
         # A continuation can have a hanging indent and originate in a new PDF block.
         return (not NOTE.match(current.lines[0].text.raw) and not STOP.search(previous.text)
                 and not breaks(previous.lines[-1], current.lines[0], current.lines[0].box.x0, profile))
+    if current.role == ParagraphRole.REFERENCE:
+        return reference_continuation(previous, current)
     if current.role not in {ParagraphRole.BODY, ParagraphRole.BLOCKQUOTE}:
         return False
     if any(not ref.resolved for ref in previous.refs + current.refs):
@@ -242,22 +374,106 @@ def same_paragraph(previous, current, profile):
     return not breaks(previous.lines[-1], current.lines[0], left, profile)
 
 
-def page_passages(page, profile, entries, notes):
+def reference_continuation(previous, current):
+    first, tail, head = previous.lines[0], previous.lines[-1], current.lines[0]
+    pages = head.page - tail.page
+    if pages == 0 and inline_gap(tail, head) is not None:
+        return True
+    if not 0 <= pages <= 1 or not first.box.x0 + 4 < head.box.x0 < tail.box.x1:
+        return False
+    if pages == 1:
+        return True
+    step = head.baseline - tail.baseline
+    return 0.45 * head.size <= step <= 2.2 * head.size
+
+
+def heading_phrase(text, toc, limit, max_outline_level):
+    name = key(text)
+    return (0 < len(text) <= limit and any(c.isalpha() for c in text)
+            and not text.endswith((",", ";", "，", "；")) and not STOP.search(text)
+            and name not in SECTION_HEADINGS and toc.get(name, 5) > max_outline_level)
+
+
+def numbered_heading(label, titles, following, previous, profile, toc):
+    title = titles[0]
+    if (label.inset or title.inset or any(ref.resolved for ref in label.text.refs)
+            or not section_number(label.text.visible)):
+        return 0
+    if horizontal_heading_pair(label, title, profile.size):
+        count = 1
+        for line in titles[1:]:
+            if (line.emphasized != title.emphasized or line.family != title.family
+                    or abs(line.size - title.size) > 0.6
+                    or abs(line.box.x0 - title.box.x0) > 2):
+                break
+            count += 1
+        text = " ".join(line.text.visible for line in titles[:count])
+        return count if heading_phrase(text, toc, 160, 2) else 0
+    if not heading_phrase(title.text.visible, toc, 100, 1):
+        return 0
+    step = title.baseline - label.baseline
+    size = max(label.size, title.size)
+    left = abs(title.box.x0 - label.box.x0)
+    center = abs(title.box.x0 + title.box.x1 - label.box.x0 - label.box.x1) / 2
+    if not 0.45 * size <= step <= 2.5 * size or min(left, center) > size:
+        return 0
+    if len(titles) > 1:
+        following = titles[1]
+    isolated = ((previous is None or label.baseline - previous.lines[-1].baseline > 1.4 * size)
+                and (following is None or following.baseline - title.baseline > 1.4 * size))
+    return int(title.emphasized or title.size >= 1.1 * profile.size or isolated)
+
+
+def section_after(section, name, role):
+    if name in REFERENCE_HEADINGS:
+        return ParagraphRole.REFERENCE
+    if name in NOTES:
+        return ParagraphRole.ENDNOTE
+    if (role == ParagraphRole.HEADING_1 or name in SECTION_ENDS
+            or section == ParagraphRole.REFERENCE and role == ParagraphRole.HEADING_2):
+        return None
+    return section
+
+
+def page_passages(page, profile, entries, section):
     toc = {key(title): level for level, title in entries}
     result = []
-    seen = 0
     note_labels = bottom_note_labels(page, page.lines, profile.size)
     label_atoms = {label.atom for label in note_labels.values()}
     unpaired = [line for line in page.lines if line.atom not in label_atoms]
-    for lines in outline_groups(groups(anchor_detached(unpaired), profile, note_labels), toc):
-        name = key(" ".join(line.text.raw for line in lines))
-        if name in END_NOTES:
-            notes = False
-        elif seen < 3 and name in NOTES:
-            notes = True
-        seen += len(lines)
+    unpaired, detached = split_page_start_marks(unpaired, profile.size)
+    grouped = groups(anchor_detached(unpaired, profile.size), profile, note_labels)
+    pending = deque(outline_groups(grouped, toc))
+    outline_chapter = next((title for title, level in toc.items() if level == 1), "")
+    if outline_chapter and not any(
+        key(" ".join(line.text.visible for line in lines)) == outline_chapter for lines in pending
+    ):
+        section = section_after(section, outline_chapter, ParagraphRole.HEADING_1)
+    while pending:
+        lines = pending.popleft()
         previous = result[-1] if result else None
-        role = role_of(lines, page, profile, toc, notes, previous)
+        role = role_of(lines, page, profile, toc, section, previous)
+        if section is None and pending:
+            labels, title = lines, pending[0]
+            # Small baseline differences can put the right-hand title first.
+            if len(title) == 1 and horizontal_heading_pair(title[0], labels[0], profile.size):
+                labels, title = title, labels
+            if len(labels) == 1:
+                following = pending[1][0] if len(pending) > 1 else None
+                label = labels[0]
+                title_count = numbered_heading(label, title, following, previous, profile, toc)
+                if title_count:
+                    pending.popleft()
+                    lines = [replace(label, text=replace(label.text, refs=())), *title[:title_count]]
+                    if title_count < len(title):
+                        pending.appendleft(title[title_count:])
+                    role = ParagraphRole.HEADING_3
+        if role == ParagraphRole.REFERENCE and len(lines) > 1:
+            pending.appendleft(lines[1:])
+            lines = lines[:1]
+        name = key(" ".join(line.text.visible for line in lines))
+        if role.value.startswith("heading_"):
+            section = section_after(section, name, role)
         chunks = split_notes(lines) if role in NOTE_ROLES else [lines]
         for chunk in chunks:
             current = passage(role, chunk)
@@ -270,14 +486,21 @@ def page_passages(page, profile, entries, notes):
             else:
                 result.append(current)
             previous = result[-1]
-    return result, notes
+    recover_page_note_refs(result)
+    return [passage(ParagraphRole.BODY, [line]) for line in detached] + result, section, len(detached)
 
 
-def continues(previous, current, left):
+def continues(previous, current, left, reference_left):
     tail = previous.lines[-1]
     head = current.lines[0]
-    if (head.page != tail.page + 1 or current.chapter or previous.role != ParagraphRole.BODY
-            or current.role != ParagraphRole.BODY or head.box.x0 > left + 2):
+    if head.page != tail.page + 1 or current.chapter:
+        return False
+    if current.role == previous.role == ParagraphRole.REFERENCE:
+        if reference_left is not None:
+            return head.box.x0 - reference_left > 4
+        return reference_continuation(previous, current)
+    if (previous.role != ParagraphRole.BODY or current.role != ParagraphRole.BODY
+            or head.box.x0 > left + 2):
         return False
     if any(not ref.resolved for ref in previous.refs + current.refs):
         return False
@@ -292,12 +515,12 @@ def continues(previous, current, left):
     ) >= 12
 
 
-def assemble(pages, profile, outline, book_id, excluded):
+def assemble(pages, profile, outline, book_id, excluded, *, preceding=()):
     entries = defaultdict(list)
     for level, title, number in outline:
         entries[number].append((level, title))
     chapters, records, all_passages = [], [], []
-    notes = False
+    section = None
     merges = 0
     pending = ""
     previous = None
@@ -305,7 +528,8 @@ def assemble(pages, profile, outline, book_id, excluded):
         for level, title in entries[number]:
             if level == 1:
                 pending = title if key(title) not in {"cover", "front cover", "封面"} else ""
-                notes = key(title) in NOTES
+    for page in preceding:
+        _, section, _ = page_passages(page, profile, entries.get(page.number, []), section)
     for page in pages:
         if page.number in excluded and not page.lines:
             for level, title in entries.get(page.number, []):
@@ -314,7 +538,7 @@ def assemble(pages, profile, outline, book_id, excluded):
             continue
         if page.number in excluded:
             continue
-        batch, notes = page_passages(page, profile, entries.get(page.number, []), notes)
+        batch, section, detached = page_passages(page, profile, entries.get(page.number, []), section)
         chapter_titles = [title for level, title in entries.get(page.number, []) if level == 1]
         matched = {key(p.text) for p in batch if p.role == ParagraphRole.HEADING_1}
         for title in chapter_titles:
@@ -328,13 +552,16 @@ def assemble(pages, profile, outline, book_id, excluded):
         for item in batch:
             if item.role == ParagraphRole.HEADING_1:
                 item.chapter = item.text
-        left = min((line.box.x0 for p in batch if p.role == ParagraphRole.BODY for line in p.lines),
+        left = min((line.box.x0 for p in batch[detached:] if p.role == ParagraphRole.BODY for line in p.lines),
                    default=0)
-        if previous and continues(previous, batch[0], left):
-            previous.append(batch.pop(0))
+        references = [p.lines[0].box.x0 for p in batch if p.role == ParagraphRole.REFERENCE]
+        reference_left = min(references) if len(references) > 1 else None
+        if (previous and detached < len(batch) and not batch[0].chapter
+                and continues(previous, batch[detached], left, reference_left)):
+            previous.append(batch.pop(detached))
             merges += 1
         all_passages.extend(batch)
-        previous = next((item for item in reversed(batch) if item.role not in NOTE_ROLES), previous)
+        previous = next((item for item in reversed(batch[detached:]) if item.role not in NOTE_ROLES), previous)
     position = 0
     for item in all_passages:
         if not chapters or item.chapter:
@@ -344,10 +571,11 @@ def assemble(pages, profile, outline, book_id, excluded):
         position += 1
         first, last = item.lines[0].page, item.lines[-1].page
         boxes = [{"page": line.page, "atom": line.atom, "bbox": list(line.box)} for line in item.lines]
+        source, refs = insert_note_markers(item.text, item.refs)
         records.append(ParagraphRecord(
             id=f"{book_id}:p{len(records)+1}", chapter_id=chapters[-1].id, position=position,
-            source_text=item.text, role=item.role, page_start=first, page_end=last,
-            bboxes_json=json.dumps(boxes), note_refs_json=json.dumps([asdict(r) for r in item.refs]),
+            source_text=source, role=item.role, page_start=first, page_end=last,
+            bboxes_json=json.dumps(boxes), note_refs_json=json.dumps([asdict(r) for r in refs]),
             continues_from_prev=first != last,
         ))
     if not chapters:

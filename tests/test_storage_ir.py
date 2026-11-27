@@ -1,6 +1,7 @@
 import sqlite3
 from dataclasses import replace
 from decimal import Decimal
+from importlib.resources import files
 
 import pytest
 
@@ -13,6 +14,7 @@ from typbook.domain.models import (
     OCRPageRecord,
     OCRPageStatus,
     ParagraphRecord,
+    ParagraphRole,
     ParagraphStatus,
     PresetName,
     TranslationRunRecord,
@@ -50,6 +52,58 @@ def test_init_is_idempotent_and_enforces_constraints(db_path, repo, book):
             ]
         )
     assert len(repo.paragraphs("c1")) == 2
+
+
+def test_reference_role_migrates_on_writable_open(tmp_path):
+    path = tmp_path / "legacy.db"
+    schema = files("typbook.storage").joinpath("schema.sql").read_text(encoding="utf-8")
+    legacy = ParagraphRecord(
+        id="legacy", chapter_id="c", position=1, source_text="A result.[^1]", page_start=2,
+        page_end=2, bboxes_json='[{"page":2}]', note_refs_json='[{"label":"1","offset":9}]',
+    )
+    with connect(path, create=True) as db:
+        db.executescript(schema.replace(",'reference'", ""))
+        repo = BookRepository(db)
+        repo.create_book(BookRecord(id="b", title="Legacy"))
+        repo.add_chapters([ChapterRecord(id="c", book_id="b", position=1)])
+        repo.add_paragraphs([legacy])
+        repo.update_translation(legacy.id, "实验结果。[^1]", ParagraphStatus.DRAFTED)
+        saved, = repo.paragraphs("c")
+        db.executescript("""
+            CREATE INDEX paragraphs_custom ON paragraphs(role) WHERE page_start IS NOT NULL;
+            CREATE TABLE paragraph_links (
+                paragraph_id TEXT NOT NULL REFERENCES paragraphs(id) ON DELETE CASCADE
+            );
+            INSERT INTO paragraph_links VALUES ('legacy');
+            CREATE VIEW paragraph_sources AS SELECT source_text FROM paragraphs;
+        """)
+
+    with connect(path, read_only=True) as db:
+        assert "'reference'" not in db.execute(
+            "SELECT sql FROM sqlite_master WHERE name='paragraphs'"
+        ).fetchone()[0]
+        assert BookRepository(db).paragraphs("c") == [saved]
+
+    ref = ParagraphRecord(chapter_id="c", position=2, source_text="Lee. Collected Essays.",
+                          role=ParagraphRole.REFERENCE)
+    with connect(path) as db:
+        repo = BookRepository(db)
+        repo.add_paragraphs([ref])
+        assert repo.paragraphs("c") == [saved, ref]
+        assert db.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert db.execute("SELECT paragraph_id FROM paragraph_links").fetchone()[0] == legacy.id
+        assert db.execute("SELECT source_text FROM paragraph_sources").fetchone()[0] == legacy.source_text
+        assert {row["name"] for row in db.execute("PRAGMA index_list(paragraphs)")} >= {
+            "paragraphs_chapter_status", "paragraphs_custom",
+        }
+
+    with connect(path) as db:
+        assert BookRepository(db).paragraphs("c") == [saved, ref]
+        with db:
+            db.execute("DELETE FROM chapters WHERE id='c'")
+        assert db.execute("SELECT count(*) FROM paragraphs").fetchone()[0] == 0
+        assert db.execute("SELECT count(*) FROM paragraph_links").fetchone()[0] == 0
 
 
 def test_status_transitions_and_scoped_resets(repo, book):

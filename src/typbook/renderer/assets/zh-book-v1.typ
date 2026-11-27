@@ -7,7 +7,8 @@
 #let author-notes = counter("typbook.author-notes")
 #let translator-notes = counter("typbook.translator-notes")
 
-#let book(title: "", author: "", running-title: auto, mode: "monolingual", body) = {
+#let book(title: "", author: "", running-title: auto, subtitle: none,
+  original-title: none, mode: "monolingual", body) = {
   set document(title: title, author: author)
   set text(font: serif, size: 12pt, lang: "zh", region: "CN",
     cjk-latin-spacing: auto, hyphenate: false)
@@ -32,10 +33,19 @@
   show footnote.entry: set par(first-line-indent: 0pt)
 
   // Unnumbered title leaf, followed by an independent logical page sequence.
-  page(header: none, footer: none, align(center + horizon, {
+  page(header: none, footer: none, align(center, {
     set par(first-line-indent: 0pt, justify: false)
-    block(text(font: sans, size: 24pt, weight: "bold", title))
-    if author != "" { block(above: 18pt, author) }
+    v(0.35fr)
+    block(text(font: sans, size: 28pt, weight: "bold", title))
+    block(above: 1.2em, below: 1.15em, line(length: 36%, stroke: 0.5pt + luma(120)))
+    if subtitle != none { block(text(size: 15pt, fill: luma(55), subtitle)) }
+    if author != "" { block(above: 1.15em, text(size: 12pt, author)) }
+    v(1fr)
+    if original-title != none {
+      block(below: 0.7em, text(size: 9.5pt, fill: luma(95), original-title))
+    }
+    block(text(size: 8pt, fill: luma(115))[中文排版 · Typbook])
+    v(0.12fr)
   }))
   let even-title = if running-title == auto { title } else { running-title }
   set page(
@@ -99,10 +109,31 @@
 #let fn(body) = page-note(body, author-notes, "a")
 #let trnote(body) = page-note(body, translator-notes, "*")
 
+#let noteref(body) = super(typographic: true, size: 0.72em, body)
+
+#let notes-group(body) = block(above: 0.85em, below: 0.85em, inset: (left: 1em), {
+  line(length: 26%, stroke: 0.4pt + luma(180))
+  v(0.55em)
+  body
+})
+
 #let note-block(body) = block(above: 0.35em, below: 0.35em, {
-  set text(size: 9pt)
+  set text(size: 9.5pt)
   set par(first-line-indent: 0pt, justify: false, leading: 0.55em)
   body
+})
+
+#let bib-entry(body, source: none) = block(above: 0.45em, below: 0.45em, {
+  set text(size: 10.5pt)
+  let hanging(copy) = par(first-line-indent: 0pt, hanging-indent: 2em,
+    justify: false, spacing: 0.45em, copy)
+  if source != none {
+    block(below: 0.35em, {
+      set text(size: 0.9em, fill: luma(90))
+      hanging(source)
+    })
+  }
+  hanging(body)
 })
 
 // Items carry their original printed label, including gaps and nonnumeric labels.

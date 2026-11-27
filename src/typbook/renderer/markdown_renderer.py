@@ -5,21 +5,32 @@ from functools import partial
 from html import escape
 
 from typbook.domain.models import ParagraphRole
-from typbook.renderer.manuscript import Manuscript, Note, Passage, Reference, TextPair
+from typbook.renderer.manuscript import (
+    INLINE_NOTE,
+    Manuscript,
+    Note,
+    Passage,
+    Reference,
+    TextPair,
+    format_inline_notes,
+)
 
 _INLINE = str.maketrans({ch: "\\" + ch for ch in r"\`*_[]$|~"})
 _SOURCE_INLINE = _INLINE | str.maketrans({ch: "\\" + ch for ch in "<>&"})
 _BLOCK_START = re.compile(r"^(\s*)([#>+=-]|\d+([.)])(?=\s))", re.MULTILINE)
 _NOTE_DEFINITION = re.compile(r"^\[\^[^\]\n]+\]:[ \t]*")
+_BIBLIOGRAPHY_TITLES = {"references", "bibliography", "works cited", "参考文献"}
 
 
 def _plain(text: str, *, source_only: bool = False) -> str:
     # Escape at the text boundary. All structural Markdown is generated below.
     # Track B restores backslash escapes when the source edition is imported.
-    text = (
-        text.translate(_SOURCE_INLINE) if source_only
-        else escape(text, quote=False).translate(_INLINE)
-    )
+    def escape_text(value: str) -> str:
+        if source_only:
+            return value.translate(_SOURCE_INLINE)
+        return escape(value, quote=False).translate(_INLINE)
+
+    text = format_inline_notes(text, escape_text, lambda match: match[0])
 
     def prefix(match: re.Match) -> str:
         group = match[2]
@@ -77,9 +88,18 @@ class _ChapterMarkdown:
 
     def paragraph(self, passage: Passage) -> str:
         if passage.detached_note:
+            note = passage.detached_note
+            if _NOTE_DEFINITION.fullmatch(note.printed_prefix) and (
+                marker := INLINE_NOTE.match(note.printed_prefix)
+            ):
+                text = (
+                    self.plain(note.text.source) if self.source_only else _note_copy(note.text, self.mode)
+                )
+                self.definitions.append(_definition(marker[0], text))
+                return ""
             if self.source_only:
-                return self.source_note(passage.detached_note, passage.text.source)
-            return self.footnote(passage.detached_note)
+                return self.source_note(note, passage.text.source)
+            return self.footnote(note)
         source = ""
         if self.source_only or passage.text.source == passage.text.target:
             target = passage.marked_source(self.plain, self._marker)
@@ -102,6 +122,11 @@ class _ChapterMarkdown:
         return target
 
 
+def _bibliography_heading(passage: Passage) -> bool:
+    title = " ".join(passage.text.source.casefold().split())
+    return passage.role.startswith("heading_") and title in _BIBLIOGRAPHY_TITLES
+
+
 def build_markdown(manuscript: Manuscript, *, mode: str = "monolingual") -> str:
     blocks = []
     if mode != "source":
@@ -113,8 +138,15 @@ def build_markdown(manuscript: Manuscript, *, mode: str = "monolingual") -> str:
     for index, chapter in enumerate(manuscript.chapters, 1):
         renderer = _ChapterMarkdown(index, mode)
         blocks.append(renderer.paragraph(chapter.title))
+        bibliography = _bibliography_heading(chapter.title)
         for passage in chapter.paragraphs:
-            blocks.append(renderer.paragraph(passage))
+            if passage.role == ParagraphRole.REFERENCE and not bibliography and mode == "source":
+                blocks.append("## References")
+                bibliography = True
+            elif passage.role.startswith("heading_"):
+                bibliography = _bibliography_heading(passage)
+            if paragraph := renderer.paragraph(passage):
+                blocks.append(paragraph)
         if mode == "source":
             blocks.extend(
                 renderer.source_note(note, note.labeled_text.source, "en")

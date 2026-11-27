@@ -12,7 +12,9 @@ LATIN_PHRASE = re.compile(WORD + r"(?:[ \t]+" + WORD + r")*")
 PROTECTED = re.compile(
     r"https?://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+"
     r"|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"
-    r"|<sup\b[^>]*>.*?</sup>|\[\^[^\]\n]+\]|\[(?:注\s*)?\d+(?:[-–, ]\d+)*\]"
+    r"|<sup\b[^>]*>.*?</sup>"
+    r"|\[\^[^\]\r\n]+\]"  # Canonical [^12], [^*], [^†] and existing Markdown labels.
+    r"|\[(?:注\s*)?\d+(?:[-–, ]\d+)*\]"
     r"|【注\s*\d+】|[⁰¹²³⁴⁵⁶⁷⁸⁹①-⑳]+"
     r"|[+−-]?\d+(?:[,.]\d+)*(?:[-–—][+−-]?\d+(?:\.\d+)?)?",
     re.IGNORECASE,

@@ -1,10 +1,18 @@
 """Bounded source evidence and idempotent book/chapter preparation."""
 
 import json
+import re
 from dataclasses import dataclass
 
 from typbook.domain.errors import TypbookError
-from typbook.domain.models import BookProfile, GlossaryTerm, ParagraphStatus, PresetName, RunStage
+from typbook.domain.models import (
+    BookProfile,
+    GlossaryTerm,
+    ParagraphRole,
+    ParagraphStatus,
+    PresetName,
+    RunStage,
+)
 from typbook.translator.batcher import unfence
 from typbook.translator.client import ChatMessage
 from typbook.translator.prompts import (
@@ -14,8 +22,12 @@ from typbook.translator.prompts import (
 )
 
 
-def chapter_samples(repo, chapter_id):
-    rows = [p for p in repo.paragraphs(chapter_id) if p.status != ParagraphStatus.SKIPPED]
+def chapter_samples(repo, chapter_id, *, translate_references=False):
+    rows = [
+        p for p in repo.paragraphs(chapter_id)
+        if p.status != ParagraphStatus.SKIPPED
+        and (translate_references or p.role != ParagraphRole.REFERENCE)
+    ]
     if not rows:
         return []
     return [
@@ -24,11 +36,11 @@ def chapter_samples(repo, chapter_id):
     ]
 
 
-def book_samples(repo, book_id):
+def book_samples(repo, book_id, *, translate_references=False):
     samples = []
     chapters = 0
     for chapter in repo.chapters(book_id):
-        units = chapter_samples(repo, chapter.id)
+        units = chapter_samples(repo, chapter.id, translate_references=translate_references)
         if units:
             chapters += 1
             samples.extend(units)
@@ -67,8 +79,10 @@ class PrepTask:
             raise TypbookError("Book brief must contain a profile and a terms array")
         profile = BookProfile.model_validate(data.get("profile"))
         terms = []
-        sources = [p["text"].casefold() for p in self.samples]
-        existing = {(t.term_src, t.local_context) for t in repo.list_glossary_terms(book_id)}
+        sources = [p["text"] for p in self.samples]
+        existing = {
+            (t.term_src.casefold(), t.local_context) for t in repo.list_glossary_terms(book_id)
+        }
         for item in data["terms"][:60]:
             if not isinstance(item, dict) or not all(
                 isinstance(item.get(k), str) for k in ("term_src", "term_tgt")
@@ -81,10 +95,18 @@ class PrepTask:
                 local_context=item.get("local_context", ""),
                 approved=auto_approve,
             )
-            if (term.term_src, term.local_context) not in existing and any(
-                term.term_src.casefold() in sample for sample in sources
-            ):
-                terms.append(term)
+            spelling = term.term_src
+            if not any(spelling in source for source in sources):
+                pattern = re.compile(re.escape(spelling), re.IGNORECASE)
+                spelling = next(
+                    (match[0] for source in sources if (match := pattern.search(source))), None
+                )
+                if spelling is None:
+                    continue
+            key = (spelling.casefold(), term.local_context)
+            if key not in existing:
+                terms.append(term.model_copy(update={"term_src": spelling}))
+                existing.add(key)
         title = data.get("translated_title") or None
         if title is not None and not isinstance(title, str):
             raise ValueError("Invalid translated title")
@@ -111,8 +133,11 @@ class ChapterTitleTask:
     def estimated_output_tokens(self):
         return max(12, len(self.title))
 
-    def messages(self):
-        return [ChatMessage("system", CHAPTER_TITLE_PROMPT), ChatMessage("user", self.title)]
+    def messages(self, book_prefix):
+        return [
+            ChatMessage("system", book_prefix.book_prefix.decode()),
+            ChatMessage("user", f"{CHAPTER_TITLE_PROMPT}\n\n{self.title}"),
+        ]
 
     def save(self, repo, book_id, content, auto_approve=False):
         title = unfence(content).strip()
@@ -121,19 +146,23 @@ class ChapterTitleTask:
         repo.save_chapter_title(self.chapter_id, title, previous_title=self.previous_title)
 
 
-def prep_tasks(repo, book_id, work, *, preset):
-    prepare_context = preset != PresetName.ECO
-    if prepare_context and any(target.paragraphs for target in work):
+def book_prep_task(repo, book_id, work, *, preset, translate_references=False):
+    if preset != PresetName.ECO and any(target.paragraphs for target in work):
         book = repo.get_book(book_id)
         if not book.brief_prepared and not (
             book.profile != BookProfile() and repo.list_glossary_terms(book_id)
         ):
-            yield PrepTask(RunStage.GLOSSARY, book_id, book.title, book_samples(repo, book_id))
+            samples = book_samples(repo, book_id, translate_references=translate_references)
+            return PrepTask(RunStage.GLOSSARY, book_id, book.title, samples)
+    return None
+
+
+def chapter_prep_tasks(repo, work, *, preset, translate_references=False):
+    prepare_context = preset != PresetName.ECO
     for target in work:
         chapter = target.chapter
         if chapter.needs_title_translation:
             yield ChapterTitleTask(chapter.id, chapter.title_src, chapter.title_tgt)
         if prepare_context and target.paragraphs and not chapter.summary.strip():
-            yield PrepTask(
-                RunStage.SUMMARY, chapter.id, chapter.title, chapter_samples(repo, chapter.id)
-            )
+            samples = chapter_samples(repo, chapter.id, translate_references=translate_references)
+            yield PrepTask(RunStage.SUMMARY, chapter.id, chapter.title, samples)

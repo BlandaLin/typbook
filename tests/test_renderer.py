@@ -1,5 +1,6 @@
 """Offline export and PDF proofing regressions. All books and tools are temporary."""
 
+import json
 import os
 import re
 import subprocess
@@ -70,14 +71,14 @@ def manuscript_id(repo):
 
 
 def test_typst_escapes_untrusted_paragraph_text(repo, book, tmp_path):
-    special = r"#panic $price *bold* _em_ <p> @ref C:\docs [x] `code` /*comment"
+    special = r"#panic $price *bold* _em_ <p> @ref C:\docs [x] `code` /*comment [^1].field[^2](text)"
     repo.update_translation("p1", special, "drafted")
     output = tmp_path / "manuscript.typ"
     TypstRenderer().render(repo, book.id, output, format="typst", allow_partial=True)
     text = output.read_text(encoding="utf-8")
     for escaped in (
         r"\#panic", r"\$price", r"\*bold\*", r"\_em\_", r"\<p\>", r"\@ref", r"\\docs",
-        r"\[x\]", r"\`code\`", r"\/\*comment",
+        r"\[x\]", r"\`code\`", r"\/\*comment", "#noteref[1];.field#noteref[2];(text)",
     ):
         assert escaped in text
     assert special not in text
@@ -141,6 +142,103 @@ def test_detached_typst_footnote_preserves_label_without_automatic_anchor(repo, 
     assert r"#note-block[7\. 印刷附注。]" in source
     assert "#fn[" not in source
     assert "#let note-block(body)" in output.with_name("zh-book-v1.typ").read_text(encoding="utf-8")
+
+
+@pytest.fixture
+def print_edition(repo):
+    book = repo.create_book(BookRecord(title="Collected Echoes", approved_title="回声集", author="林泉"))
+    chapter = ChapterRecord(
+        book_id=book.id, position=1, title="Chapter 2: The Echo (Lin)", title_tgt="第二章 回声",
+    )
+    repo.add_chapters([chapter])
+    body = "An echo.[^1] The bells sounded.[^*] The chimes answered.[^†]"
+    rows = [
+        ("body", "Chapter 2.", ""),
+        ("heading_2", "The Echo", ""),
+        ("body", body, "恐惧。[^1]铃声。[^*]回响。[^†]"),
+        ("footnote", "1. Printed note.", "第一条注。"),
+        ("footnote", "* Publisher's note.", "出版附注。"),
+        ("footnote", "† Author's note.", "作者附注。"),
+        ("heading_2", "References", "参考文献"),
+        ("reference", "Lin, Q. The Echo. River Press.", ""),
+    ]
+    repo.add_paragraphs([
+        ParagraphRecord(
+            chapter_id=chapter.id, position=i, role=role, source_text=source, text_final=target,
+            status="drafted" if target else "pending", page_start=1,
+            note_refs_json=json.dumps([
+                {"label": label, "page": 1, "offset": body.index(f"[^{label}]")}
+                for label in ("1", "*", "†")
+            ]) if source == body else "[]",
+        )
+        for i, (role, source, target) in enumerate(rows, 1)
+    ])
+    return book.id
+
+
+def test_typst_print_edition(repo, print_edition, tmp_path):
+    output = tmp_path / "edition.typ"
+    result = TypstRenderer().render(repo, print_edition, output, format="typst")
+    source = output.read_text(encoding="utf-8")
+    assert '#chapter[第二章 回声]' in source
+    assert "Chapter 2." not in source and "#heading(level: 2)[The Echo]" not in source
+    assert "恐惧。#noteref[1]" in source and source.count("#noteref[1]") == 1
+    assert r"铃声。#noteref[\*]回响。#noteref[†]" in source
+    assert source.count("#notes-group[") == 1
+    assert source.count("#note-block[") == 3
+    assert source.index("#notes-group[") < source.index("第一条注。") < source.index("参考文献")
+    assert "#bib-entry[Lin, Q. The Echo. River Press.]" in source
+    assert result.fallback_count == 0
+    assert 'title: "回声集"' in source and 'author: "林泉"' in source
+    assert 'original-title: "Collected Echoes"' in source
+    template = output.with_name("zh-book-v1.typ").read_text(encoding="utf-8")
+    assert "super(typographic: true, size: 0.72em, body)" in template
+    assert "par(first-line-indent: 0pt, hanging-indent: 2em" in template
+
+
+def test_typst_bilingual_translated_reference(repo, book, tmp_path):
+    repo.add_paragraphs([ParagraphRecord(
+        chapter_id="c1", position=3, role="reference", source_text="Park, T. Survey.",
+        text_final="帕克，《调查报告》。", status="drafted",
+    )])
+    output = tmp_path / "bilingual.typ"
+    TypstRenderer().render(
+        repo, book.id, output, format="typst", mode="bilingual", allow_partial=True,
+    )
+    assert "#bib-entry(source: [Park, T. Survey.])[帕克，《调查报告》。]" in output.read_text(
+        encoding="utf-8"
+    )
+
+
+@pytest.mark.parametrize("mode", ["monolingual", "bilingual", "source"])
+def test_markdown_preserves_inline_notes_and_bibliography(repo, print_edition, tmp_path, mode):
+    output = tmp_path / "edition.md"
+    TypstRenderer().render(repo, print_edition, output, format="markdown", mode=mode)
+    markdown = output.read_text(encoding="utf-8")
+    assert "Lin, Q. The Echo. River Press." in markdown
+    assert ("An echo.[^1]" in markdown) == (mode != "monolingual")
+    assert ("恐惧。[^1]铃声。[^*]回响。[^†]" in markdown) == (mode != "source")
+    if mode == "source":
+        new_db = tmp_path / "reimported.db"
+        result = CliRunner().invoke(app, ["parse", str(output), "--db", str(new_db)])
+        assert result.exit_code == 0, result.output
+        with connect(new_db, read_only=True) as db:
+            imported = BookRepository(db)
+            (book,) = imported.list_books()
+            (chapter,) = imported.chapters(book.id)
+            (reference,) = [p for p in imported.paragraphs(chapter.id) if p.role == "reference"]
+            assert reference.source_text == "Lin, Q. The Echo. River Press."
+
+
+def test_source_markdown_keeps_canonical_note_definitions(repo, book, tmp_path):
+    repo.add_paragraphs([
+        ParagraphRecord(chapter_id="c1", position=3, source_text="The river rose.[^12]"),
+        ParagraphRecord(chapter_id="c1", position=4, role="footnote", source_text="[^12]: x < y"),
+    ])
+    output = tmp_path / "source.md"
+    TypstRenderer().render(repo, book.id, output, format="markdown", mode="source")
+    markdown = output.read_text(encoding="utf-8")
+    assert "The river rose.[^12]" in markdown and r"[^12]: x \< y" in markdown
 
 
 def test_incomplete_manuscript_rejected_before_writing(repo, manuscript_id, tmp_path):

@@ -9,6 +9,7 @@ from typer.testing import CliRunner
 
 from typbook.cli.main import app
 from typbook.domain.errors import ScanOnlyPdfError, StorageError, TypbookError
+from typbook.parser.geometry import font_family
 from typbook.parser.pymupdf_parser import PyMuPDFBookParser
 from typbook.storage.db import connect, init_db
 from typbook.storage.repository import BookRepository
@@ -24,8 +25,8 @@ def pdf(tmp_path, pages, *, toc=(), rotation=0, password=None):
     with fitz.open() as doc:
         for rows in pages:
             page = doc.new_page(width=400, height=600)
-            for x, y, text, size in rows:
-                page.insert_text((x, y), text, fontsize=size)
+            for x, y, text, size, *font in rows:
+                page.insert_text((x, y), text, fontsize=size, fontname=font[0] if font else "helv")
             page.set_rotation(rotation)
         if toc:
             doc.set_toc(list(toc))
@@ -89,7 +90,7 @@ def test_detached_marker_attaches_to_unique_touching_host(tmp_path):
     parsed = PARSER.parse(source)
     host, = [p for p in parsed.paragraphs if refs(p)]
     ref, = refs(host)
-    assert host.source_text == text
+    assert host.source_text == text + "[^9]"
     assert (ref["page"], ref["offset"], ref["resolved"]) == (1, len(text), True)
 
 
@@ -130,7 +131,7 @@ def test_inline_note_offset_after_join(tmp_path, first, second, expected):
     x = 40 + fitz.get_text_length(second, fontsize=12)
     source = pdf(tmp_path, [[(40, 160, first, 12), (40, 175, second, 12), (x, 171, "1", 7)]])
     para, = PARSER.parse(source).paragraphs
-    assert para.source_text == expected
+    assert para.source_text == expected + "[^1]"
     ref, = refs(para)
     assert (ref["label"], ref["offset"], ref["page"]) == ("1", len(expected), 1)
 
@@ -139,6 +140,176 @@ def test_superscript_cannot_split_year(tmp_path):
     x = 40 + fitz.get_text_length("In 202", fontsize=12)
     para, = PARSER.parse(pdf(tmp_path, [[(40, 160, "In 202", 12), (x, 156, "4", 7)]])).paragraphs
     assert para.source_text == "In 2024" and refs(para) == []
+
+
+def test_inline_markers_attach_tightly_and_index_the_stored_text(tmp_path):
+    before = "An observation."
+    following = " A second observation."
+    x1 = 40 + fitz.get_text_length(before, fontsize=12) + 2
+    x2 = x1 + fitz.get_text_length("12", fontsize=7)
+    x3 = x2 + fitz.get_text_length(following, fontsize=12)
+    para, = PARSER.parse(pdf(tmp_path, [[
+        (40, 160, before, 12), (x1, 156, "12", 7), (x2, 160, following, 12), (x3, 156, "*", 7),
+    ]])).paragraphs
+    assert para.source_text == "An observation.[^12] A second observation.[^*]"
+    assert [(ref["label"], ref["offset"]) for ref in refs(para)] == [
+        ("12", para.source_text.index("[^12]")), ("*", para.source_text.index("[^*]")),
+    ]
+
+
+@pytest.mark.parametrize("x, y", [(49, 130), (53, 130), (49, 55)])
+def test_page_start_superscript_is_independent_of_prose(tmp_path, x, y):
+    parsed = PARSER.parse(pdf(tmp_path, [
+        [(40, 455, "An unfinished passage across the page break", 12)],
+        [(39, y - 4, "27", 7), (x, y, "continues here.", 12)],
+    ]))
+    paragraph, marker = parsed.paragraphs
+    assert paragraph.source_text == "An unfinished passage across the page break continues here."
+    assert (paragraph.page_start, paragraph.page_end, paragraph.continues_from_prev) == (1, 2, True)
+    assert marker.source_text == "[^27]" and (marker.page_start, marker.page_end) == (2, 2)
+    ref, = refs(marker)
+    assert (ref["label"], ref["offset"], ref["resolved"]) == ("27", 0, False)
+
+
+def test_italic_and_bold_font_variants_stay_in_one_paragraph(tmp_path):
+    start = "She named "
+    italic = "The synthetic story of the midnight watch"
+    regular_x = 40 + fitz.get_text_length(start, fontname="tiro", fontsize=12)
+    italic_x = regular_x + fitz.get_text_length(italic, fontname="tiit", fontsize=12)
+    rows = [(40, 130, start, 12, "tiro"), (regular_x, 130, italic, 12, "tiit"),
+            (italic_x, 130, " in her notes", 12, "tiro"),
+            (40, 145, "before the interview", 12, "tibo"),
+            (40, 160, "with the editor.", 12, "tiro")]
+    para, = PARSER.parse(pdf(tmp_path, [rows])).paragraphs
+    assert para.source_text == f"{start}{italic} in her notes before the interview with the editor."
+    assert para.role == "body"
+
+
+def test_separate_pdf_blocks_with_same_baseline_join_through_inline_italic(tmp_path):
+    start = "She named "
+    italic = "The Midnight Watch"
+    x1 = 40 + fitz.get_text_length(start, fontname="tiro", fontsize=12)
+    x2 = x1 + fitz.get_text_length(italic, fontname="tiit", fontsize=12)
+    rows = [(40, 130, start, 12, "tiro"), (40, 370, "Unrelated later prose.", 12, "tiro"),
+            (x1, 130, italic, 12, "tiit"), (x2, 130, " in her notes.", 12, "tiro")]
+    parsed = PARSER.parse(pdf(tmp_path, [rows]))
+    assert [p.source_text for p in parsed.paragraphs] == [
+        "She named The Midnight Watch in her notes.", "Unrelated later prose.",
+    ]
+
+
+def test_pdf_subset_and_postscript_style_suffixes_share_family():
+    assert font_family("ABCDEF+TimesNewRomanPSMT") == font_family("BCDEFA+TimesNewRomanPS-BoldItalicMT")
+    assert font_family("ABCDEF+BookFaceRoman") == font_family("BookFaceOblique")
+
+
+@pytest.mark.parametrize("label", ["1", "1.1", "I."])
+def test_standalone_section_number_and_styled_title_are_one_heading(tmp_path, label):
+    rows = [(40, 100, "An opening paragraph sets the book's plain text style.", 12),
+            (40, 155, label, 12), (40, 171, "Evidence and interpretation", 12, "hebo"),
+            (40, 185, "A short prose paragraph follows.", 12)]
+    parsed = PARSER.parse(pdf(tmp_path, [rows]))
+    assert [(p.role, p.source_text) for p in parsed.paragraphs] == [
+        ("body", rows[0][2]), ("heading_3", f"{label} {rows[2][2]}"), ("body", rows[3][2]),
+    ]
+
+
+@pytest.mark.parametrize("label", ["1", "1.1", "I."])
+@pytest.mark.parametrize("heading_y", [55, 90])
+def test_same_row_section_number_precedes_cross_page_continuation(tmp_path, label, heading_y):
+    tail = "An unfinished sentence at the bottom of the first page"
+    title = "Section Title"
+    body = "A new paragraph begins below the section heading."
+    title_x = 40 + fitz.get_text_length(label, fontname="hebo", fontsize=11) + 30
+    parsed = PARSER.parse(pdf(tmp_path, [
+        [(40, 490, tail, 11)],
+        [(40, heading_y, label, 11, "hebo"), (title_x, heading_y, title, 11, "hebo"),
+         (40, 137, body, 11)],
+    ]))
+    assert [(p.role, p.source_text, p.page_start, p.page_end) for p in parsed.paragraphs] == [
+        ("body", tail, 1, 1), ("heading_3", f"{label} {title}", 2, 2), ("body", body, 2, 2),
+    ]
+    assert parsed.diagnostics.cross_page_merges == 0
+
+
+@pytest.mark.parametrize(("font", "gap"), [("helv", 30), ("hebo", 70)])
+def test_same_row_number_requires_heading_style_and_bounded_gap(tmp_path, font, gap):
+    title_x = 40 + fitz.get_text_length("1", fontname=font, fontsize=11) + gap
+    rows = [(40, 90, "1", 11, font), (title_x, 90, "Short title", 11, font),
+            (40, 137, "An ordinary paragraph sets the size of the body text.", 11)]
+    parsed = PARSER.parse(pdf(tmp_path, [rows]))
+    assert [(p.role, p.source_text) for p in parsed.paragraphs] == [
+        ("body", row[2]) for row in rows
+    ]
+
+
+def test_reference_hanging_indents_join_on_and_across_pages_then_exit_at_index(tmp_path):
+    source = pdf(tmp_path, [
+        [(40, 95, "A study of ordinary typesetting", 18),
+         (40, 130, "This synthetic narrative establishes the text size and left margin.", 12),
+         (40, 380, "References", 12, "hebo"),
+         (40, 405, "Arden, M. 2015. A Study for Readers.", 12),
+         (54, 421, "One University Press.", 12),
+         (40, 437, "Baker, A. 2020. Photographs and Plates.", 12)],
+        [(54, 100, "Second University Press.", 12),
+         (40, 117, "Cross, E. 2022. A Third Book.", 12),
+         (40, 145, "Index", 12, "hebo"), (40, 172, "Antenna, 19, 30, 45", 12)],
+    ])
+    parsed = PARSER.parse(source)
+    assert [c.title for c in parsed.chapters] == ["A study of ordinary typesetting"]
+    assert [(p.role, p.source_text) for p in parsed.paragraphs[2:]] == [
+        ("heading_2", "References"),
+        ("reference", "Arden, M. 2015. A Study for Readers. One University Press."),
+        ("reference", "Baker, A. 2020. Photographs and Plates. Second University Press."),
+        ("reference", "Cross, E. 2022. A Third Book."),
+        ("heading_2", "Index"), ("body", "Antenna, 19, 30, 45"),
+    ]
+    assert (parsed.paragraphs[4].page_start, parsed.paragraphs[4].page_end) == (1, 2)
+    assert PARSER.parse(source, pages=(2, 2)).paragraphs[0].role == "reference"
+
+
+def test_reference_region_ends_at_next_top_level_chapter(tmp_path):
+    rows = [(40, 110, "Bibliography", 12, "hebo"),
+            (40, 140, "A. Reader. 2025. The Open Library.", 12),
+            (40, 175, "A new chapter", 18),
+            (40, 205, "This prose no longer belongs to the bibliography section.", 12)]
+    parsed = PARSER.parse(pdf(tmp_path, [rows]))
+    assert [p.role for p in parsed.paragraphs] == ["heading_2", "reference", "heading_1", "body"]
+
+
+def test_reference_region_ends_at_nested_chapter_in_same_part(tmp_path):
+    first_body = "The first chapter establishes the normal prose style."
+    second_body = "The second chapter begins with normal prose again."
+    first_entry = "A. Reader. 2025. The First Book."
+    second_entry = "B. Reader. 2026. The Second Book."
+    source = pdf(tmp_path, [
+        [(40, 90, "Part 1", 21), (40, 135, "Chapter 1", 16), (40, 180, first_body, 12),
+         (40, 360, "Bibliography", 12, "hebo"), (40, 395, first_entry, 12)],
+        [(40, 90, "Chapter 2", 16), (40, 150, second_body, 12),
+         (40, 360, "Bibliography", 12, "hebo"), (40, 395, second_entry, 12)],
+    ])
+    parsed = PARSER.parse(source)
+    expected = [
+        ("heading_2", "Chapter 2"), ("body", second_body),
+        ("heading_2", "Bibliography"), ("reference", second_entry),
+    ]
+    assert [(p.role, p.source_text) for p in parsed.paragraphs] == [
+        ("heading_1", "Part 1"), ("heading_2", "Chapter 1"), ("body", first_body),
+        ("heading_2", "Bibliography"), ("reference", first_entry), *expected,
+    ]
+    assert [(p.role, p.source_text) for p in PARSER.parse(source, pages=(2, 2)).paragraphs] == expected
+
+
+def test_reference_hanging_indent_is_relative_to_the_new_page_margin(tmp_path):
+    source = pdf(tmp_path, [
+        [(40, 145, "Works Cited", 12, "hebo"), (40, 170, "First Reader. 2019. A Book.", 12)],
+        [(57, 144, "Second Reader. 2020. A Book.", 12),
+         (57, 159, "Third Reader. 2021. A Book.", 12)],
+    ])
+    parsed = PARSER.parse(source)
+    assert [p.source_text for p in parsed.paragraphs if p.role == "reference"] == [
+        "First Reader. 2019. A Book.", "Second Reader. 2020. A Book.", "Third Reader. 2021. A Book.",
+    ]
 
 
 @pytest.mark.parametrize(("blank", "joined"), [(True, False), (False, True)])
@@ -166,6 +337,62 @@ def test_continuation_requires_length_open_sentence_and_left_edge(tmp_path, tail
     source = pdf(tmp_path, [[(40, 490, tail, 12)], [(x, 100, "continues here.", 12),
                                                     (40, 320, "Other paragraph.", 12)]])
     assert PARSER.parse(source).diagnostics.cross_page_merges == int(joined)
+
+
+def test_same_span_note_markers_use_physical_page_notes_and_stop_continuation(tmp_path):
+    first = "The synthetic word.1 precedes 3.14, a date in 1921. and p. 207."
+    last = "The closing line ends with a quote’.2"
+    next_body = "A new page repeats the quote’.2 without a corresponding note."
+    # The built-in Helvetica font takes the WinAnsi byte for a right curly quote.
+    source = pdf(tmp_path, [
+        [(40, 135, first, 11), (40, 400, last.replace("’", "\x92"), 11),
+         (40, 480, "1 Explanation of the synthetic word.", 9),
+         (40, 510, "2 Explanation of the synthetic quotation.", 9)],
+        [(40, 100, next_body.replace("’", "\x92"), 11)],
+    ])
+    with fitz.open(source) as doc:
+        spans = [span for block in doc[0].get_text("dict")["blocks"]
+                 for line in block["lines"] for span in line["spans"]]
+        assert [(s["text"], s["size"]) for s in spans[:2]] == [(first, 11), (last, 11)]
+    parsed = PARSER.parse(source)
+    first_para, last_para, next_para = [p for p in parsed.paragraphs if p.role == "body"]
+    assert [p.source_text for p in (first_para, last_para, next_para)] == [
+        first.replace("word.1", "word.[^1]"), "The closing line ends with a quote’.[^2]", next_body,
+    ]
+    assert (last_para.page_start, last_para.page_end) == (1, 1)
+    assert parsed.diagnostics.cross_page_merges == 0
+    for para, label in [(first_para, "1"), (last_para, "2")]:
+        ref, = refs(para)
+        assert (ref["label"], ref["page"], ref["resolved"], ref["offset"]) == (
+            label, 1, True, para.source_text.index(f"[^{label}]"),
+        )
+    assert refs(next_para) == []
+    assert [p.source_text for p in parsed.paragraphs if p.role == "footnote"] == [
+        "1 Explanation of the synthetic word.", "2 Explanation of the synthetic quotation.",
+    ]
+
+
+def test_same_span_note_markers_in_blockquote_are_unique_and_increasing(tmp_path):
+    last = "The decimal 3.14 and out of order mark.2 stay."
+    raised_x = 65 + fitz.get_text_length(last, fontsize=11)
+    rows = [
+        (40, 120, "A wide body line establishes both sides of the prose column for this page.", 11),
+        (40, 135, "A second body line confirms the width of the ordinary paragraph.", 11),
+        (65, 235, "A quotation begins here.1", 11),
+        (65, 250, "It repeats a marker.1 and starts in 1902.14", 11),
+        (65, 265, last, 11), (raised_x, 261, "15", 7),
+        (40, 465, "1 First quotation note.", 9), (40, 500, "2 A later reference.", 9),
+        (40, 535, "14 A note attached to a year.", 9), (40, 565, "15 A raised reference.", 9),
+    ]
+    parsed = PARSER.parse(pdf(tmp_path, [rows]))
+    quote, = [p for p in parsed.paragraphs if p.role == "blockquote"]
+    assert quote.source_text == (
+        "A quotation begins here.1 It repeats a marker.1 and starts in 1902.[^14] "
+        f"{last}[^15]"
+    )
+    assert [(r["label"], r["page"], r["offset"], r["resolved"]) for r in refs(quote)] == [
+        (label, 1, quote.source_text.index(f"[^{label}]"), True) for label in ("14", "15")
+    ]
 
 
 def image_pdf(tmp_path, page_number=False, body=""):

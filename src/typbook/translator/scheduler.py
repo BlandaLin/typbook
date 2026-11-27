@@ -5,13 +5,19 @@ from decimal import Decimal
 from functools import partial
 
 from typbook.domain.errors import BatchAlignmentError
-from typbook.domain.models import ParagraphStatus, PresetName, RunStage, TranslationRunRecord
+from typbook.domain.models import (
+    ParagraphRole,
+    ParagraphStatus,
+    PresetName,
+    RunStage,
+    TranslationRunRecord,
+)
 from typbook.translator.batcher import batch_prompt, batches, parse_batch, parse_single
 from typbook.translator.client import ChatMessage, LLMClient
 from typbook.translator.planning import plan_work
 from typbook.translator.postclean import postclean
-from typbook.translator.prefix import build_chapter_prefix, translation_prefix
-from typbook.translator.prep import prep_tasks
+from typbook.translator.prefix import ChapterPrefix, build_chapter_prefix, translation_prefix
+from typbook.translator.prep import ChapterTitleTask, book_prep_task, chapter_prep_tasks
 from typbook.translator.pricing import DEFAULT_SLOTS, charge, model_rates, price_for
 
 
@@ -70,7 +76,9 @@ class _Session:
             reasoning_tokens=response.reasoning_tokens,
             cost_usd=cost,
             book_prefix_sha256=prefix.book_prefix_sha256 if prefix else None,
-            chapter_prefix_sha256=prefix.chapter_prefix_sha256 if prefix else None,
+            chapter_prefix_sha256=(
+                prefix.chapter_prefix_sha256 if isinstance(prefix, ChapterPrefix) else None
+            ),
         )
         try:
             with self.repo.atomic():
@@ -92,6 +100,14 @@ class _Session:
                 self.progress(stage, self.result)
 
         return outcome
+
+    def prepare(self, task, auto_approve_glossary, prefix=None):
+        self.request(
+            task.stage,
+            task.messages(prefix) if prefix else task.messages(),
+            partial(task.save, self.repo, self.book_id, auto_approve=auto_approve_glossary),
+            prefix,
+        )
 
     def translate_batch(self, prefix, group, polish):
         stage = RunStage.POLISH if polish else RunStage.DRAFT
@@ -156,6 +172,7 @@ def translate_book(
     paragraph_ids=None,
     retry_failed=False,
     retranslate=False,
+    translate_references=False,
     auto_approve_glossary=False,
     max_cost_usd=None,
     max_batch_chars=2400,
@@ -178,12 +195,15 @@ def translate_book(
         paragraph_ids,
         retry_failed=retry_failed,
         retranslate=retranslate,
+        translate_references=translate_references,
     )
     try:
         session.check_budget()
         # Validate all rates before any reset or paid call.
-        preparation = list(prep_tasks(repo, book_id, work, preset=preset))
-        if preparation or any(target.for_stage() for target in work):
+        prep_options = {"preset": preset, "translate_references": translate_references}
+        book_task = book_prep_task(repo, book_id, work, **prep_options)
+        chapter_tasks = list(chapter_prep_tasks(repo, work, **prep_options))
+        if book_task or chapter_tasks or any(target.for_stage() for target in work):
             price_for(session.rates, slots.fast_model)
         if preset == PresetName.LITERARY and any(target.paragraphs for target in work):
             price_for(session.rates, slots.smart_model)
@@ -193,16 +213,19 @@ def translate_book(
             )
         elif retry_failed or preset == PresetName.LITERARY:
             repo.queue_for_polish(
-                book_id, chapter_seq_indices, paragraph_ids, retry_failed=retry_failed
+                book_id,
+                chapter_seq_indices,
+                paragraph_ids,
+                retry_failed=retry_failed,
+                exclude_role=None if translate_references else ParagraphRole.REFERENCE,
             )
-        for task in preparation:
-            session.request(
-                task.stage,
-                task.messages(),
-                partial(task.save, repo, book_id, auto_approve=auto_approve_glossary),
-            )
+        if book_task:
+            session.prepare(book_task, auto_approve_glossary)
         session.terms = repo.approved_terms(book_id)
         book_prefix = translation_prefix(repo.get_book(book_id), session.terms, preset)
+        for task in chapter_tasks:
+            prefix = book_prefix if isinstance(task, ChapterTitleTask) else None
+            session.prepare(task, auto_approve_glossary, prefix)
         summaries = {c.id: c.summary for c in repo.chapters(book_id)}
         for target in work:
             if not target.paragraphs:

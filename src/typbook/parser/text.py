@@ -11,12 +11,13 @@ MARKER = re.compile(r"(?:[0-9]{1,3}|[*†‡§])")
 NOTE_LABEL_PATTERN = r"(?:\[(\d+)\]|(\d+)[.)]?|[*†‡§])"
 NOTE_LABEL = re.compile(NOTE_LABEL_PATTERN)
 NOTE = re.compile(rf"^{NOTE_LABEL_PATTERN}\s+(?=\S)")
+REFERENCE_HEADINGS = {"references", "bibliography", "works cited", "参考文献"}
 
 
 @dataclass(frozen=True)
 class NoteRef:
     label: str
-    offset: int  # insertion point in the normalized paragraph, including len(text)
+    offset: int  # code point index of the anchor in the corresponding text
     page: int
     bbox: tuple[float, ...]
     resolved: bool = True
@@ -28,6 +29,8 @@ class LineText:
     visible: str
     right_edges: tuple[float, ...]
     refs: tuple[NoteRef, ...]
+    starts_space: bool = False
+    ends_space: bool = False
 
 
 def read_spans(spans, main, page: int) -> LineText:
@@ -82,7 +85,7 @@ def read_spans(spans, main, page: int) -> LineText:
             continue
         visible.extend(raw[cursor:start])
         visible_edges.extend(edges[cursor:start])
-        if visible and visible[-1] == " " and (end == len(raw) or raw[end] == " "):
+        if visible and visible[-1] == " ":
             visible.pop()
             visible_edges.pop()
         refs.append(NoteRef(label, len(visible), page, bbox))
@@ -94,7 +97,8 @@ def read_spans(spans, main, page: int) -> LineText:
     trim = len(joined) - len(joined.lstrip())
     text = joined.strip()
     refs = [replace(ref, offset=min(len(text), max(0, ref.offset - trim))) for ref in refs]
-    return LineText(raw, text, tuple(visible_edges[trim:trim+len(text)]), tuple(refs))
+    return LineText(raw, text, tuple(visible_edges[trim:trim+len(text)]), tuple(refs),
+                    spans[0]["chars"][0]["c"].isspace(), bool(chars and chars[-1] == " "))
 
 
 def cjk(char: str) -> bool:
@@ -103,9 +107,11 @@ def cjk(char: str) -> bool:
             or "\U00020000" <= char <= "\U000323af" or "\uff00" <= char <= "\uffef")
 
 
-def join_text(left, left_refs, right, right_refs):
+def join_text(left, left_refs, right, right_refs, *, separator=None):
     """Choose the actual prefix first, then translate both sets of insertion points."""
-    if re.search(r"[A-Za-z]-$", left) and re.match(r"[a-z]", right):
+    if separator is not None:
+        prefix = left + separator
+    elif re.search(r"[A-Za-z]-$", left) and re.match(r"[a-z]", right):
         prefix = left[:-1]
     elif left and right and not (cjk(left[-1]) and cjk(right[0])):
         prefix = left + " "
@@ -114,3 +120,18 @@ def join_text(left, left_refs, right, right_refs):
     refs = [replace(ref, offset=min(ref.offset, len(prefix))) for ref in left_refs]
     refs.extend(replace(ref, offset=len(prefix) + ref.offset) for ref in right_refs)
     return prefix + right, refs
+
+
+def insert_note_markers(value: str, refs: list[NoteRef]) -> tuple[str, list[NoteRef]]:
+    parts, indexed = [], []
+    cursor = shift = 0
+    for ref in sorted(refs, key=lambda ref: ref.offset):
+        parts.append(value[cursor:ref.offset])
+        indexed.append(replace(ref, offset=ref.offset + shift))
+        if ref.resolved:
+            marker = f"[^{ref.label}]"
+            parts.append(marker)
+            shift += len(marker)
+        cursor = ref.offset
+    parts.append(value[cursor:])
+    return "".join(parts), indexed

@@ -5,6 +5,8 @@ import re
 from collections import defaultdict
 from collections.abc import Callable, Collection
 from dataclasses import dataclass, replace
+from difflib import SequenceMatcher
+from unicodedata import normalize
 
 from typbook.domain.errors import RenderError
 from typbook.domain.models import BookRecord, ParagraphRecord, ParagraphRole, ParagraphStatus
@@ -79,16 +81,33 @@ class Manuscript:
 # Both bracketed and unbracketed markers occur in the text layer; the translated
 # paragraph can retain the marker, change its punctuation, or omit it entirely.
 _NOTE_PREFIX = re.compile(
-    r"^\s*(?:[\[【(（](\d+|[*†‡§])[\]】)）]|(\d+|[*†‡§])(?:[.)）、．:：]|\s))\s*"
+    r"^\s*(?:\[\^([0-9]{1,3}|[*†‡§])\]:|[\[【(（](\d+|[*†‡§])[\]】)）]"
+    r"|(\d+|[*†‡§])(?:[.)）、．:：]|\s))\s*"
 )
 _TRANSLATOR_NOTE = re.compile(
     r"^(?:[【\[(（]?译(?:者)?注|translator[’']?s?\s+note\b)", re.IGNORECASE
 )
+INLINE_NOTE = re.compile(r"\[\^([0-9]{1,3}|[*†‡§])\]")
+_CHAPTER_NUMBER = re.compile(
+    r"^\W*(?:chapter\s+([0-9]+|[ivxlcdm]+)\b|第\s*([0-9零〇一二两三四五六七八九十百千]+)\s*章)"
+)
+
+
+def format_inline_notes(
+    text: str, escape: Callable[[str], str], marker: Callable[[re.Match[str]], str],
+) -> str:
+    parts = []
+    start = 0
+    for match in INLINE_NOTE.finditer(text):
+        parts.extend((escape(text[start:match.start()]), marker(match)))
+        start = match.end()
+    parts.append(escape(text[start:]))
+    return "".join(parts)
 
 
 def _split_note(text: str) -> tuple[str, str, str]:
     if match := _NOTE_PREFIX.match(text):
-        return match[1] or match[2], text[match.end():], match[0].strip()
+        return next(group for group in match.groups() if group), text[match.end():], match[0].strip()
     return "", text, ""
 
 
@@ -114,7 +133,42 @@ def _reference_keys(row: ParagraphRecord):
         if not label or not isinstance(label, str) or (page is not None and not isinstance(page, int)):
             continue
         if isinstance(offset, int) and 0 <= offset <= len(row.source_text):
+            # The text already contains this anchor. Keep its printed note at its IR position.
+            marker = INLINE_NOTE.match(row.source_text, offset)
+            if marker and marker[1] == label:
+                continue
             yield (page, label), offset
+
+
+def _title_key(text: str) -> tuple[str, str]:
+    text = normalize("NFKC", text).casefold().strip()
+    number = ""
+    if match := _CHAPTER_NUMBER.match(text):
+        number = match[1] or match[2]
+        text = text[match.end():]
+    return number, "".join(char for char in text if char.isalnum())
+
+
+def _opening_duplicates(title: str, rows: list[ParagraphRecord]) -> set[str]:
+    number, key = _title_key(title)
+    duplicates, number_rows = set(), []
+    for row in rows[:2]:
+        row_number, row_key = _title_key(row.source_text)
+        if row_number and not row_key:
+            if number == row_number:
+                duplicates.add(row.id)
+            elif not number:
+                number_rows.append(row.id)
+            continue
+        if (not key or not row_key or row.role not in {ParagraphRole.HEADING_1, ParagraphRole.HEADING_2}
+                or (number and row_number and number != row_number)):
+            continue
+        if row_key in key or (min(len(key), len(row_key)) >= 6
+                              and SequenceMatcher(None, row_key, key).ratio() >= 0.86):
+            duplicates.add(row.id)
+    if duplicates:
+        duplicates.update(number_rows)
+    return duplicates
 
 
 def _assemble_chapter(
@@ -158,11 +212,9 @@ def _assemble_chapter(
     # Native PDF outlines commonly repeat the first printed heading as chapter metadata.
     display_name = title_src or f"第 {index} 章"
     title = Passage(ParagraphRole.HEADING_1, TextPair(display_name, title_tgt or display_name))
-    if paragraphs and paragraphs[0].role == ParagraphRole.HEADING_1:
-        first = paragraphs[0].text.source
-        if not title_src or first.casefold().split() == title_src.casefold().split():
-            heading = paragraphs.pop(0)
-            title = replace(heading, text=TextPair(first, title_tgt or title_src or first))
+    if not title_src and paragraphs and paragraphs[0].role == ParagraphRole.HEADING_1:
+        heading = paragraphs.pop(0)
+        title = replace(heading, text=TextPair(heading.text.source, title_tgt or heading.text.target))
     return Chapter(title, tuple(paragraphs), tuple(endnotes))
 
 
@@ -177,22 +229,26 @@ def read_manuscript(
     for index, chapter in enumerate(repository.chapters(book_id), 1):
         if chapter_seq_indices is not None and index not in chapter_seq_indices:
             continue
+        selected_rows = [
+            row for row in repository.paragraphs(chapter.id)
+            if row.status != ParagraphStatus.SKIPPED
+        ]
+        duplicates = _opening_duplicates(chapter.title, selected_rows)
         rows = []
-        for row in repository.paragraphs(chapter.id):
-            if row.status == ParagraphStatus.SKIPPED:
+        for row in selected_rows:
+            target = ""
+            if not source_only:
+                versions = (row.text_final, row.text_polished, row.text_draft)
+                target = next((v for v in versions if v.strip()), "")
+                if target:
+                    translated += 1
+            if row.id in duplicates:
                 continue
-            if source_only:
-                rows.append((row, TextPair(row.source_text, row.source_text)))
-                continue
-            versions = (row.text_final, row.text_polished, row.text_draft)
-            target = next((v for v in versions if v.strip()), "")
-            if target:
-                translated += 1
-            else:
+            if not source_only and not target and row.role != ParagraphRole.REFERENCE:
                 fallback += 1
                 first_missing = first_missing or row.id
             rows.append((row, TextPair(row.source_text, target or row.source_text)))
-        if rows:
+        if selected_rows:
             title_tgt = "" if source_only else chapter.title_tgt.strip()
             chapters.append(_assemble_chapter(chapter.title.strip(), title_tgt, index, rows))
     if fallback and not allow_partial:

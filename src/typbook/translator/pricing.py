@@ -17,7 +17,7 @@ from typbook.storage.repository import BookRepository
 from typbook.translator.batcher import batch_prompt, batches
 from typbook.translator.planning import plan_work
 from typbook.translator.prefix import build_chapter_prefix, translation_prefix
-from typbook.translator.prep import prep_tasks
+from typbook.translator.prep import ChapterTitleTask, book_prep_task, chapter_prep_tasks
 
 # Historical V3/R1 USD per million, configurable via estimate_book(pricing=...) or CLI --pricing.
 # https://api-docs.deepseek.com/news/news1226/ and https://api-docs.deepseek.com/news/news250120/
@@ -102,6 +102,17 @@ class _Budget:
         self.output += output
         self.cost += charge(rate, hit, miss, output)
 
+    def preparation(self, rate, task, prefix=None):
+        messages = task.messages(prefix) if prefix else task.messages()
+        inputs = sum(estimate_tokens(m.content) for m in messages)
+        hit = 0
+        if prefix:
+            warm = self.warm.setdefault(rate.model, set())
+            hit = estimate_tokens(messages[0].content) if warm else 0
+            warm.add(prefix.book_prefix)
+        self.prep_requests += 1
+        self.add(rate, hit, inputs - hit, task.estimated_output_tokens)
+
     def batch(self, rate, prefix, group, terms, polish):
         warm = self.warm.setdefault(rate.model, set())
         book = estimate_tokens(prefix.book_prefix.decode())
@@ -134,6 +145,7 @@ def estimate_book(
     preset=None,
     retry_failed=False,
     retranslate=False,
+    translate_references=False,
     max_batch_chars=2400,
     max_batch_items=8,
 ) -> list[DryRunEstimate]:
@@ -151,12 +163,16 @@ def estimate_book(
             paragraph_ids,
             retry_failed=retry_failed,
             retranslate=retranslate,
+            translate_references=translate_references,
         )
         prefix = translation_prefix(book, terms, mode)
-        for task in prep_tasks(repository, book_id, work, preset=mode):
-            miss = sum(estimate_tokens(m.content) for m in task.messages())
-            budget.prep_requests += 1
-            budget.add(price_for(rates, slots.fast_model), 0, miss, task.estimated_output_tokens)
+        prep_options = {"preset": mode, "translate_references": translate_references}
+        book_task = book_prep_task(repository, book_id, work, **prep_options)
+        if book_task:
+            budget.preparation(price_for(rates, slots.fast_model), book_task)
+        for task in chapter_prep_tasks(repository, work, **prep_options):
+            title_prefix = prefix if isinstance(task, ChapterTitleTask) else None
+            budget.preparation(price_for(rates, slots.fast_model), task, title_prefix)
         for target in work:
             summary = "" if mode == PresetName.ECO else target.chapter.summary
             if mode != PresetName.ECO and not summary.strip():

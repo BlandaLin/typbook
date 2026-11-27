@@ -141,6 +141,44 @@ def test_notes_are_classified_before_unescaping_non_code_text():
     ]
 
 
+@pytest.mark.parametrize("heading", ["References", "Bibliography", "Works Cited", "参考文献"])
+def test_markdown_reference_entries_keep_their_role_across_page_anchors(heading):
+    markdown = (
+        "<!-- typbook:page 1 -->\n# Chapter\n\nA printed statement.[^12]\n\n"
+        f"## {heading}\n\n"
+        "Arden, M. 2015. A Study for Readers.\nOne University Press.\n\n"
+        "<!-- typbook:page 2 -->\n"
+        "- Baker, A. 2020. Photographs and Plates.\n  Second University Press.\n"
+        "- Cross, E. 2022. A Third Book.\n\n"
+        "[^12]: A page footnote\n\n"
+        "## Index\n\nAntenna, 19, 30, 45\n\n"
+        "# A new chapter\n\nNormal prose."
+    )
+    parsed = parse_markdown(markdown)
+    assert [c.title for c in parsed.chapters] == ["Chapter", "A new chapter"]
+    assert [(p.role, p.source_text) for p in parsed.paragraphs] == [
+        ("heading_1", "Chapter"), ("body", "A printed statement.[^12]"), ("heading_2", heading),
+        ("reference", "Arden, M. 2015. A Study for Readers. One University Press."),
+        ("reference", "- Baker, A. 2020. Photographs and Plates. Second University Press."),
+        ("reference", "- Cross, E. 2022. A Third Book."), ("footnote", "[^12]: A page footnote"),
+        ("heading_2", "Index"), ("body", "Antenna, 19, 30, 45"),
+        ("heading_1", "A new chapter"), ("body", "Normal prose."),
+    ]
+    partial = PARSER.parse_text(markdown, book=parsed.book, pages=(2, 2))
+    assert [p.role for p in partial.paragraphs[:3]] == ["reference", "reference", "footnote"]
+
+
+@pytest.mark.parametrize("next_heading", ["## A new chapter", "### Notes", "### Endnotes"])
+def test_markdown_reference_region_ends_at_chapter_or_notes_heading(next_heading):
+    parsed = parse_markdown(
+        "# Part One\n\n## Chapter One\n\nOpening prose.\n\n"
+        "# Bibliography\n\nArden, M. 2015. A Study for Readers.\n\n"
+        f"{next_heading}\n\nMore prose."
+    )
+    assert parsed.paragraphs[-3].role == "reference"
+    assert parsed.paragraphs[-1].role == "body"
+
+
 @pytest.mark.parametrize("next_page", [2, 3])
 def test_page_anchor_continuations_require_adjacent_physical_pages(next_page):
     parsed = parse_markdown(
@@ -216,6 +254,7 @@ def test_capitalized_page_continuation_completes_unclosed_blockquote_before_foot
     [
         ("> A pri-", 3, "vate file."),
         ("> She said “wait.”", 2, "then she left."),
+        ("> She said “wait.”[^1][^2]", 2, "then she left."),
         ("> Her answer:", 2, "then she left."),
         ("> Her answer", 2, "Then she left."),
         ("> “The council named him a", 3, "Minister before dawn.”"),

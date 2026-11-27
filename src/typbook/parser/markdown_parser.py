@@ -11,7 +11,7 @@ from typbook.domain.errors import TypbookError
 from typbook.domain.models import BookRecord, ChapterRecord, CleanAuditRecord, ParagraphRecord
 from typbook.domain.models import ParagraphRole as Role
 from typbook.parser.base import BookParser, PageDiagnostics, ParseDiagnostics, ParseResult
-from typbook.parser.text import cjk, join_text
+from typbook.parser.text import REFERENCE_HEADINGS, cjk, join_text
 
 ANCHOR = re.compile(r"^[ \t]*<!--[ \t]*typbook:page[ \t]+([1-9][0-9]*)[ \t]*-->[ \t]*$")
 FENCE = re.compile(r"^[ \t]*(`{3,})([^`]*)$")
@@ -30,7 +30,7 @@ IMAGE = re.compile(r"^[ \t]*!\[[^\]]*\](?:\(.*\)|\[[^\]]*\])[ \t]*$")
 RULE = re.compile(r"^[ \t]*(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$")
 TABLE_RULE = re.compile(r"^[ \t]*\|?[ \t]*:?-+:?(?:[ \t]*\|[ \t]*:?-+:?)+[ \t]*\|?[ \t]*$")
 CLOSERS = "\"'”’»）)」』】]》〉"
-STOP = re.compile(rf"[.!?。！？:：…][{re.escape(CLOSERS)}]*$")
+STOP = re.compile(rf"[.!?。！？:：…][{re.escape(CLOSERS)}]*(?:\[\^[^\]]+\])*$")
 CONTINUATION = re.compile(r"[a-z—…]|--|\.{3}")
 UNFINISHED_CLAUSE = re.compile(
     r"(?:[,;—]|--|(?<![\w'’-])(?:a|an|the|of|in|on|at|to|for|from|by|with|into|"
@@ -250,6 +250,43 @@ def _starts_table(lines: list[str], i: int) -> bool:
     return "|" in lines[i] and i + 1 < len(lines) and TABLE_RULE.fullmatch(lines[i + 1]) is not None
 
 
+def _reference_entries(text: str):
+    entry = ""
+    for line in text.splitlines():
+        if LIST.match(line):
+            if entry:
+                yield Block(entry, Role.REFERENCE)
+            entry = line.strip()
+        else:
+            entry, _ = join_text(entry, (), line.strip(), ())
+    if entry:
+        yield Block(entry, Role.REFERENCE)
+
+
+def _batches(pages):
+    reference_level = None
+    for page, lines in pages:
+        blocks = []
+        for block in _blocks(lines):
+            if block.role in HEADINGS:
+                level = 1 + HEADINGS.index(block.role)
+                name = " ".join(block.text.casefold().split())
+                if name in REFERENCE_HEADINGS:
+                    reference_level = level
+                elif reference_level is not None and (
+                    level <= max(reference_level, 2) or name in {"index", "notes", "endnotes", "end notes"}
+                ):
+                    reference_level = None
+            elif reference_level is not None and block.role == Role.BODY:
+                if block.prose:
+                    block = Block(block.text, Role.REFERENCE)
+                elif LIST.match(block.text):
+                    blocks.extend(_reference_entries(block.text))
+                    continue
+            blocks.append(block)
+        yield page, blocks
+
+
 def _continuation(left: str, right: str) -> str | None:
     if STOP.search(left):
         return None
@@ -333,7 +370,7 @@ class MarkdownBookParser(BookParser):
         lo, hi = pages or (1, total)
         if not 1 <= lo <= hi <= total:
             raise TypbookError(f"Invalid page range {lo}-{hi}; Markdown reaches page {total}.")
-        batches = [(page, list(_blocks(lines))) for page, lines in all_pages if lo <= (page or 1) <= hi]
+        batches = [(page, blocks) for page, blocks in _batches(all_pages) if lo <= (page or 1) <= hi]
         roles = {block.role for _, blocks in batches for block in blocks}
         top_heading = next((role for role in HEADINGS if role in roles), None)
         chapters, paragraphs, merges = _assemble(batches, book, top_heading)

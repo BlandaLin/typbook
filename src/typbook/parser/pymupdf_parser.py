@@ -56,6 +56,8 @@ class PyMuPDFBookParser(BookParser):
         codes = tuple((f"U+{ord(c):04X}", count) for c, count in pua.most_common())
         diagnostics = check_text(details, total, allow_low_text, codes)
         excluded = {p.page for p in details if p.kind in {"cover", "image", "blank"}}
-        chapters, paragraphs, merges = assemble(selected, profile, outline, book.id, excluded)
+        preceding = [page for page in geometry[:numbers.start - 1] if page.number not in covers]
+        chapters, paragraphs, merges = assemble(selected, profile, outline, book.id, excluded,
+                                                preceding=preceding)
         return ParseResult(book, chapters, paragraphs, replace(diagnostics, cross_page_merges=merges),
                            tuple(logs))

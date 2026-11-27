@@ -4,31 +4,39 @@ import json
 import re
 import unicodedata
 from collections import Counter, defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import pymupdf
 
 from typbook.domain.errors import TypbookError
 from typbook.domain.models import CleanAuditRecord
 from typbook.parser.base import PageDiagnostics
-from typbook.parser.text import FORMAT_CONTROLS, MARKER, NOTE_LABEL, LineText, read_spans
+from typbook.parser.text import FORMAT_CONTROLS, MARKER, NOTE_LABEL, LineText, NoteRef, read_spans
 
 ROMAN = re.compile(r"M{0,3}(?:CM|CD|D?C{0,3})(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3})",
                    re.IGNORECASE | re.ASCII)
+SECTION_NUMBER = re.compile(r"[0-9]{1,3}(?:\.[0-9]{1,3})*\.?")
 DOI = re.compile(r"\b(?:doi:\s*10\.|doi\.org/10\.)", re.IGNORECASE)
 YEAR = re.compile(r"\b[0-9]{4}\b")
 NOTE_ZONE_START = 0.72
 NOTE_SIZE_RATIO = 0.94
+SUBSET_FONT = re.compile(r"^[A-Z]{6}\+")
+FONT_STYLE = re.compile(
+    r"[-_, ]?(?:bold[- ]?italic|bold[- ]?oblique|italic|bold|oblique|roman|regular)$",
+    re.IGNORECASE,
+)
 
 
 @dataclass
 class Line:
     page: int
     block: int
-    index: int
+    index: int | str
     box: pymupdf.Rect
     size: float
-    font: str
+    family: str
+    baseline: float
+    emphasized: bool
     text: LineText
     zone: str
     inset: bool
@@ -37,6 +45,31 @@ class Line:
     @property
     def atom(self):
         return f"{self.page}.{self.block}.{self.index}"
+
+
+def font_family(name: str) -> str:
+    base = SUBSET_FONT.sub("", name).removesuffix("MT")
+    return FONT_STYLE.sub("", base).casefold() or base.casefold()
+
+
+def section_number(text):
+    return len(text) <= 8 and (SECTION_NUMBER.fullmatch(text) is not None or (
+        len(text) > 1 and text.endswith(".") and ROMAN.fullmatch(text[:-1]) is not None
+    ))
+
+
+def horizontal_heading_pair(label, title, body_size):
+    size = max(label.size, title.size)
+    styled = label.emphasized and title.emphasized or (
+        label.family == title.family and abs(label.size - title.size) <= 0.6
+        and min(label.size, title.size) >= 1.18 * body_size
+    )
+    return (label.page == title.page and not label.inset and not title.inset
+            and styled
+            and abs(label.box.y0 - title.box.y0) <= 0.5 * size
+            and 0 < title.box.x0 - label.box.x1 <= 6 * size
+            and section_number(label.text.visible)
+            and any(c.isalpha() for c in title.text.visible))
 
 
 @dataclass
@@ -127,7 +160,11 @@ def extract_page(native) -> Page:
                 zone = "top"
             elif rect.y0 > 0.90 * page.height:
                 zone = "bottom"
-            page.lines.append(Line(page.number, index, n, rect, *main_style, text, zone, inset, styles))
+            size, font = main_style
+            emphasis = pymupdf.TEXT_FONT_BOLD | pymupdf.TEXT_FONT_ITALIC
+            page.lines.append(Line(page.number, index, n, rect, size, font_family(font),
+                                   main["origin"][1], bool(main["flags"] & emphasis),
+                                   text, zone, inset, styles))
     return page
 
 
@@ -156,6 +193,50 @@ def bottom_note_labels(page, lines, body_size):
             matches[host_atom] = marker
             attached.add(marker_atom)
     return matches
+
+
+def page_start_marks(lines, body_size):
+    head = min((line for line in lines if line.zone != "bottom" and not line.inset
+                and line.size >= 0.8 * body_size and any(c.isalpha() for c in line.text.visible)),
+               key=lambda line: (line.baseline, line.box.x0), default=None)
+    if head is None:
+        return None, []
+    candidates = []
+    for line in lines:
+        if not MARKER.fullmatch(line.text.raw):
+            continue
+        gap = head.box.x0 - line.box.x1
+        lift = head.baseline - line.baseline
+        if (-0.5 <= gap <= 0.9 * head.size and -0.1 * head.size <= lift <= 0.7 * head.size
+                and (line.size < 0.8 * head.size or lift > 0.25 * head.size)):
+            candidates.append(line)
+    return head, candidates
+
+
+def split_page_start_marks(lines, body_size):
+    head, candidates = page_start_marks(lines, body_size)
+    if head is None:
+        return lines, []
+    detached = []
+    for line in candidates:
+        ref = NoteRef(line.text.raw, 0, line.page, tuple(line.box), resolved=False)
+        detached.append(replace(line, text=LineText(ref.label, f"[^{ref.label}]", (), (ref,))))
+    anchored = []
+    raw = head.text.raw
+    for ref in head.text.refs:
+        if ref.offset:
+            anchored.append(ref)
+        else:
+            detached.append(replace(head, index=f"{head.index}:note{len(detached)}",
+                                    box=pymupdf.Rect(ref.bbox), text=LineText(
+                                        ref.label, f"[^{ref.label}]", (), (replace(ref, resolved=False),),
+                                    )))
+            raw = raw.removeprefix(ref.label).lstrip()
+    if len(anchored) < len(head.text.refs):
+        head.text = replace(head.text, raw=raw, refs=tuple(anchored))
+    detached_atoms = {line.atom for line in detached}
+    return ([line for line in lines if line.atom not in detached_atoms],
+            sorted(detached, key=lambda line: line.box.x0))
 
 
 def dominant_size(lines):
@@ -199,6 +280,16 @@ def strip_marginals(pages, book_id):
         for marker in bottom_note_labels(page, near_notes, body_size).values():
             if rules.get(marker.atom) == "page_number":
                 rules.pop(marker.atom)
+        for marker in page_start_marks(near_notes, body_size)[1]:
+            if rules.get(marker.atom) == "page_number":
+                rules.pop(marker.atom)
+        # A hanging section number can touch the top band on a page-opening heading.
+        for label in page.lines:
+            if label.zone != "top" or label.atom not in rules or not section_number(label.text.visible):
+                continue
+            if any(title.atom not in rules and len(title.text.visible) <= 160
+                   and horizontal_heading_pair(label, title, body_size) for title in page.lines):
+                rules.pop(label.atom)
         keep = []
         for line in page.lines:
             rule = rules.get(line.atom)
@@ -247,12 +338,12 @@ def build_profile(pages):
     for page in pages:
         prev = None
         for line in sorted(page.lines, key=lambda x: (x.box.y0, x.box.x0)):
-            if prev and prev.font == line.font and abs(prev.size - line.size) <= 0.6:
-                step = line.box.y0 - prev.box.y0
+            if prev and prev.family == line.family and abs(prev.size - line.size) <= 0.6:
+                step = line.baseline - prev.baseline
                 if (min(prev.box.x1, line.box.x1) > max(prev.box.x0, line.box.x0)
                         and 0.9 * line.size <= step <= 2.2 * line.size):
-                    distances[line.font, line.size][round(step)] += len(line.text.visible)
-                    observations[line.font, line.size][round(step)] += 1
+                    distances[line.family, line.size][round(step)] += len(line.text.visible)
+                    observations[line.family, line.size][round(step)] += 1
             prev = line
     leading = {}
     for style, hist in distances.items():

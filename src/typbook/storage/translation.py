@@ -146,7 +146,13 @@ class TranslationRepositoryMixin:
         )
 
     def queue_for_polish(
-        self, book_id, chapter_seq_indices=None, paragraph_ids=None, *, retry_failed=False
+        self,
+        book_id,
+        chapter_seq_indices=None,
+        paragraph_ids=None,
+        *,
+        retry_failed=False,
+        exclude_role=None,
     ):
         chapters = self.selected_chapters(book_id, chapter_seq_indices)
         ids = None if paragraph_ids is None else json.dumps(list(paragraph_ids))
@@ -155,6 +161,7 @@ class TranslationRepositoryMixin:
                 """UPDATE paragraphs SET status=CASE WHEN text_draft<>'' THEN 'drafted'
                 ELSE 'pending' END, error_message='' WHERE chapter_id IN (SELECT value FROM json_each(?))
                 AND (? IS NULL OR id IN (SELECT value FROM json_each(?)))
+                AND role <> coalesce(?, '')
                 AND ((status='pending' AND text_draft<>'') OR (status='failed' AND ?))""",
-                (json.dumps([c.id for c in chapters]), ids, ids, retry_failed),
+                (json.dumps([c.id for c in chapters]), ids, ids, exclude_role, retry_failed),
             ).rowcount

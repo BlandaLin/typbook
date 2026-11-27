@@ -17,6 +17,7 @@ from typbook.cli.translation import (
     ChapterSelection,
     FastModelOption,
     SmartModelOption,
+    TranslateReferencesOption,
     chapters,
     glossary,
     selected_book,
@@ -84,6 +85,7 @@ def estimate(
     ] = None,
     fast_model: FastModelOption = None,
     smart_model: SmartModelOption = None,
+    translate_references: TranslateReferencesOption = False,
 ) -> None:
     """Compare three offline whole-book budgets using the configured model slots."""
     with cli_errors(), connect(db_path) as db:
@@ -114,7 +116,14 @@ def estimate(
                 title=Text(f"{book.title} · Offline dry-run"),
                 title_justify="left",
             )
-            for item in estimate_book(repo, book.id, pricing=rates, slots=slots, retranslate=True):
+            for item in estimate_book(
+                repo,
+                book.id,
+                pricing=rates,
+                slots=slots,
+                retranslate=True,
+                translate_references=translate_references,
+            ):
                 table.add_row(
                     item.preset.value.title(),
                     str(item.input_cache_hit_tokens),
@@ -125,7 +134,8 @@ def estimate(
                 )
             console.print(table)
         console.print("Eco uses a fast draft. Balanced adds preparation. Literary also polishes.")
-        console.print("Full book except skipped paragraphs. Cache starts cold per model.")
+        omitted = "skipped paragraphs" if translate_references else "skipped paragraphs and references"
+        console.print(f"Full book except {omitted}. Cache starts cold per model.")
         console.print("Token planning margin ±30%. Actual reuse and output length may vary.")
 
 

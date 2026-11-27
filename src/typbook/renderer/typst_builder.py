@@ -1,16 +1,36 @@
 """Turn an ordered manuscript into editable, escaped Typst markup."""
 
+import re
+from itertools import groupby
+
 from typbook.domain.models import ParagraphRole
-from typbook.renderer.manuscript import Manuscript, Note, Passage, Reference, TextPair
+from typbook.renderer.manuscript import (
+    Manuscript,
+    Note,
+    Passage,
+    Reference,
+    TextPair,
+    format_inline_notes,
+)
 from typbook.renderer.typst_escape import escape_typst, typst_string
 
 TEMPLATE_NAME = "zh-book-v1.typ"
 
 
+def _noteref(match: re.Match[str]) -> str:
+    # Keep adjacent punctuation from becoming a Typst field access or call.
+    suffix = ";" if match.string[match.end():match.end() + 1] in {".", "("} else ""
+    return f"#noteref[{escape_typst(match[1])}]{suffix}"
+
+
+def _text(text: str) -> str:
+    return format_inline_notes(text, escape_typst, _noteref)
+
+
 def _pair(text: TextPair, mode: str) -> str:
-    target = escape_typst(text.target)
+    target = _text(text.target)
     if mode == "bilingual" and text.source != text.target:
-        return f"#bilingual-pair[{escape_typst(text.source)}][{target}]"
+        return f"#bilingual-pair[{_text(text.source)}][{target}]"
     return target
 
 
@@ -22,7 +42,7 @@ def _footnote(note: Note, mode: str) -> str:
 def _label(ref: Reference) -> str:
     # The literal text after an IR anchor may begin with ".field" or "(".
     # Terminate the expression before Typst can parse either as code.
-    return f"#super[{escape_typst(ref.label)}];"
+    return f"#noteref[{escape_typst(ref.label)}];"
 
 
 def _body(passage: Passage, mode: str) -> str:
@@ -33,11 +53,11 @@ def _body(passage: Passage, mode: str) -> str:
         return _footnote(ref.note, mode) + ";" if ref.note else _label(ref)
 
     if passage.text.source == passage.text.target:
-        return passage.marked_source(escape_typst, marker)
+        return passage.marked_source(_text, marker)
     # Translations can reorder clauses. Only the source has valid IR offsets.
-    target = escape_typst(passage.text.target) + "".join(map(marker, passage.references))
+    target = _text(passage.text.target) + "".join(map(marker, passage.references))
     if mode == "bilingual":
-        return f"#bilingual-pair[{passage.marked_source(escape_typst, _label)}][{target}]"
+        return f"#bilingual-pair[{passage.marked_source(_text, _label)}][{target}]"
     return target
 
 
@@ -45,6 +65,12 @@ def _role(passage: Passage, mode: str) -> str:
     if passage.role == ParagraphRole.FOOTNOTE:
         text = passage.detached_note.labeled_text if passage.detached_note else passage.text
         return f"#note-block[{_pair(text, mode)}]"
+    if passage.role == ParagraphRole.REFERENCE:
+        target = _body(passage, "monolingual")
+        if mode == "bilingual" and passage.text.source != passage.text.target:
+            source = passage.marked_source(_text, _label)
+            return f"#bib-entry(source: [{source}])[{target}]"
+        return f"#bib-entry[{target}]"
     body = _body(passage, mode)
     if passage.role.startswith("heading_"):
         return f"#heading(level: {passage.role[-1]})[{body}]"
@@ -59,22 +85,30 @@ def build_typst(
     manuscript: Manuscript, *, mode: str = "monolingual", template_name: str = TEMPLATE_NAME
 ) -> str:
     title = typst_string(manuscript.title)
+    original_title = (
+        f"  original-title: {typst_string(manuscript.book.title)},\n"
+        if manuscript.title != manuscript.book.title else ""
+    )
     preamble = (
         f"#import {typst_string(template_name)}: *\n"
         f"#show: book.with(\n  title: {title},\n"
         f"  author: {typst_string(manuscript.book.author)},\n"
-        f"  running-title: {title},\n  mode: {typst_string(mode)},\n)"
+        f"  running-title: {title},\n{original_title}  mode: {typst_string(mode)},\n)"
     )
     blocks = [preamble]
     for chapter in manuscript.chapters:
         heading = _body(chapter.title, mode)
-        short = escape_typst(chapter.title.text.target)
+        short = _text(chapter.title.text.target)
         if heading == short:
             blocks.append(f"#chapter[{heading}]")
         else:
             blocks.append(f"#chapter([{heading}], short-title: [{short}])")
-        for passage in chapter.paragraphs:
-            blocks.append(_role(passage, mode))
+        for notes, passages in groupby(chapter.paragraphs, lambda p: p.role == ParagraphRole.FOOTNOTE):
+            group = [_role(passage, mode) for passage in passages]
+            if notes:
+                blocks.append("#notes-group[\n" + "\n".join(group) + "\n]")
+            else:
+                blocks.extend(group)
         if chapter.endnotes:
             items = "\n".join(
                 f"  (n: [{escape_typst(note.label)}], body: [{_pair(note.text, mode)}]),"

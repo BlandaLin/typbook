@@ -19,6 +19,7 @@ from typbook.domain.models import (
     GlossaryTerm,
     ModelPricing,
     ModelSlotConfig,
+    ParagraphRole,
     ParagraphStatus,
     PresetName,
 )
@@ -40,6 +41,9 @@ FastModelOption = Annotated[
 ]
 SmartModelOption = Annotated[
     str | None, typer.Option(help="Polish model. Defaults to TYPBOOK_SMART_MODEL or deepseek-chat.")
+]
+TranslateReferencesOption = Annotated[
+    bool, typer.Option("--translate-references", help="Include bibliography entries in translation.")
 ]
 TSV_FIELDS = ("id", "term_src", "term_tgt", "local_context", "sort_key", "approved")
 
@@ -195,6 +199,7 @@ def translate(
     auto_approve_glossary: bool = False,
     retry_failed: bool = False,
     retranslate: bool = False,
+    translate_references: TranslateReferencesOption = False,
     dry_run: bool = False,
     book: BookOption = None,
     pricing: Annotated[
@@ -219,6 +224,7 @@ def translate(
             "paragraph_ids": ids,
             "retry_failed": retry_failed,
             "retranslate": retranslate,
+            "translate_references": translate_references,
             "slots": ModelSlotConfig.from_env(fast_model=fast_model, smart_model=smart_model),
             "pricing": rates,
         }
@@ -238,7 +244,13 @@ def translate(
             return
         if not estimate.requests:
             if retry_failed:
-                repo.queue_for_polish(record.id, seq, ids, retry_failed=True)
+                repo.queue_for_polish(
+                    record.id,
+                    seq,
+                    ids,
+                    retry_failed=True,
+                    exclude_role=None if translate_references else ParagraphRole.REFERENCE,
+                )
             typer.echo("No pending work in this scope.")
             return
         with (

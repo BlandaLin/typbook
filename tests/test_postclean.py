@@ -48,6 +48,10 @@ def test_protect_before_rewriting_and_replay_audit():
         ("Western text: can't, really... (yes!)", "Western text: can't, really... (yes!)"),
         ("中，See A, B; C! 完。", "中，See A, B; C！ 完。"),
         ("源(https://example.com/a(b))见注[1]。", "源（https://example.com/a(b)）见注[1]。"),
+        (
+            "他说:原文。[^12]之后，短注。[^*]旁注。[^†][^‡][^§]",
+            "他说：原文。[^12]之后，短注。[^*]旁注。[^†][^‡][^§]",
+        ),
         ("原\ufdd00\ufdd1文 A. B 汉 字", "原\ufdd00\ufdd1文 A. B 汉字"),
     ],
 )

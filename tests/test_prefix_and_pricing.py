@@ -62,11 +62,11 @@ def test_same_book_different_requests(repo, book):
         book_a.book_prefix = b"modified"
 
 
-def test_phase_one_wire_format_snapshot(book):
+def test_book_prefix_wire_format_snapshot(book):
     snapshot = build_chapter_prefix(build_book_prefix(book, []), "概要")
     snapshot.verify(
-        book_prefix_sha256="443613d7a908eb9c558b4475a6d3fcdfb05e014cd110eec3a3e5ccdd3ff3473a",
-        chapter_prefix_sha256="1c691dce89ffee09af6ee65cbf856c23e08095e5c61ca307c7ea379e27d7e04a",
+        book_prefix_sha256="50c407a4a6fcdb038cff122e40c253f50a8253bc6e448e0d6b12de78bdef5084",
+        chapter_prefix_sha256="d570ae88fca9b068ae05586f1947b5eea79f2d218d4e534d1ae120236e897b9d",
     )
 
 

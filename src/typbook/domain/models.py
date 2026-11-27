@@ -24,6 +24,7 @@ class ParagraphRole(StrEnum):
     FOOTNOTE = "footnote"
     ENDNOTE = "endnote"
     INSET = "inset"
+    REFERENCE = "reference"
 
 
 class ParagraphStatus(StrEnum):
