@@ -3,6 +3,7 @@ import json
 from contextlib import nullcontext
 from decimal import Decimal
 from hashlib import sha256
+from threading import Event
 
 import httpx
 import pymupdf
@@ -194,7 +195,7 @@ def test_export_and_ingest_keep_the_next_page_outside_a_truncated_fence(scan, tm
     exported = tmp_path / "review.md"
     first = "````python\n    print('one')\n\n    print('two')\n"
     _use_fake(monkeypatch, FakeOCR(first, "Second page."))
-    _run_scan(scan, database, "--pages", "1-2", "--export-md", str(exported))
+    _run_scan(scan, database, "--pages", "1-2", "--export-md", str(exported), "--concurrency", "1")
     assert first + "````\n\n<!-- typbook:page 2 -->" in exported.read_text(encoding="utf-8")
     with connect(database) as db:
         repo = BookRepository(db)
@@ -215,7 +216,7 @@ def test_ocr_retry_export_ingest_and_status(scan, tmp_path, monkeypatch):
     )
     first = FakeOCR(grounded, TypbookError("Simulated vision failure"), "The third page.")
     _use_fake(monkeypatch, first)
-    _run_scan(scan, database, "--no-ingest")
+    _run_scan(scan, database, "--no-ingest", "--concurrency", "1")
     assert len(set(first.images)) == 3
 
     with connect(database) as db:
@@ -269,7 +270,7 @@ def test_ocr_budget_checkpoints_and_resume(scan, tmp_path, monkeypatch):
     _use_fake(monkeypatch, fake)
     output = _run_scan(
         scan, database, "--max-cost-usd", "0.0004", "--no-ingest",
-        "--input-usd-per-1m", "0.20", "--output-usd-per-1m", "0.70",
+        "--input-usd-per-1m", "0.20", "--output-usd-per-1m", "0.70", "--concurrency", "1",
     )
     assert "stopped at the run budget" in output
     assert len(fake.images) == 1
@@ -289,19 +290,24 @@ def test_ocr_budget_checkpoints_and_resume(scan, tmp_path, monkeypatch):
 
 def test_ocr_commits_before_the_next_page_and_preserves_progress_on_interrupt(scan, tmp_path):
     database = tmp_path / "interrupt.db"
+    checkpointed = Event()
+
+    def progress(_):
+        with connect(database, read_only=True) as db:
+            repo = BookRepository(db)
+            book, = repo.list_books()
+            assert repo.ocr_page_numbers(book.id, OCRPageStatus.DONE) == {1}
+        checkpointed.set()
 
     class InterruptedOCR(FakeOCR):
         def recognize(self, jpeg_bytes):
             if not self.images:
                 return super().recognize(jpeg_bytes)
-            with connect(database, read_only=True) as db:
-                repo = BookRepository(db)
-                book, = repo.list_books()
-                assert repo.ocr_page_numbers(book.id, OCRPageStatus.DONE) == {1}
+            assert checkpointed.is_set()
             raise KeyboardInterrupt
 
     with pytest.raises(KeyboardInterrupt):
-        run_ocr(scan, database, client=InterruptedOCR("First page."))
+        run_ocr(scan, database, client=InterruptedOCR("First page."), concurrency=1, progress=progress)
     report = run_ocr(scan, database, dry_run=True)
     assert report.skipped_done_pages == 1
     assert report.pending_pages == 2

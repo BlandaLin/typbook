@@ -35,6 +35,8 @@ class LLMClient(Protocol):
 
 
 class OpenAICompatibleClient:
+    """Share one thread-safe HTTP connection pool across translation workers."""
+
     def __init__(
         self,
         *,
@@ -44,7 +46,10 @@ class OpenAICompatibleClient:
         temperature=0.2,
         timeout=90.0,
         sleep=time.sleep,
+        concurrency: int = 3,
     ):
+        if concurrency < 1:
+            raise ValueError("Concurrency must be positive")
         key = (
             api_key
             or os.getenv("TYPBOOK_API_KEY")
@@ -59,6 +64,7 @@ class OpenAICompatibleClient:
             transport=transport,
             headers={"Authorization": f"Bearer {key}"},
             timeout=timeout,
+            limits=httpx.Limits(max_connections=concurrency, max_keepalive_connections=concurrency),
         )
         self.temperature = temperature
         self.sleep = sleep

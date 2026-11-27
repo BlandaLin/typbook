@@ -1,16 +1,18 @@
 """Offline planning, page checkpoints, and handoff of OCR text to the IR."""
 
 from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack
 from dataclasses import dataclass, replace
 from decimal import ROUND_HALF_UP, Decimal
 from hashlib import file_digest
 from pathlib import Path
+from queue import SimpleQueue
 from typing import Any
 
 from typbook.domain.errors import TypbookError
 from typbook.domain.models import BookRecord, OCRPageRecord, OCRPageStatus
-from typbook.ocr.client import OCRClient, OpenAIVisionOCRClient
+from typbook.ocr.client import OCRClient, OCRPageResult, OpenAIVisionOCRClient
 from typbook.ocr.rasterizer import PDFRasterizer
 from typbook.storage.db import connect, init_db
 from typbook.storage.repository import BookRepository
@@ -55,27 +57,41 @@ class OCRRunReport:
     budget_stopped: bool = False
 
 
-def _recognize_page(
+def _submit_page(
+    executor: ThreadPoolExecutor,
     rasterizer: PDFRasterizer,
     page_num: int,
-    book: BookRecord,
+    book_id: str,
     client: OCRClient,
+) -> tuple[Future[OCRPageResult], OCRPageRecord]:
+    page = OCRPageRecord(book_id=book_id, page_num=page_num, status=OCRPageStatus.FAILED)
+    try:
+        image, digest, _, _ = rasterizer.rasterize_page(page_num)
+    except Exception as exc:  # noqa: BLE001 - checkpoint an unreadable page like a failed request
+        failed: Future[OCRPageResult] = Future()
+        failed.set_exception(exc)
+        return failed, page
+    return executor.submit(client.recognize, image), page.model_copy(update={"image_sha256": digest})
+
+
+def _finish_page(
+    page: OCRPageRecord,
+    future: Future[OCRPageResult],
+    book: BookRecord,
     pricing: OCRPricing,
     clean_markdown: Callable[[str, int, BookRecord], str] | None,
 ) -> OCRPageRecord:
-    page = OCRPageRecord(book_id=book.id, page_num=page_num, status=OCRPageStatus.FAILED)
     try:
-        image, digest, _, _ = rasterizer.rasterize_page(page_num)
-        page = page.model_copy(update={"image_sha256": digest})
-        result = client.recognize(image)
+        result = future.result()
         raw = result.raw_markdown
         page = OCRPageRecord(
-            book_id=book.id, page_num=page_num, status=OCRPageStatus.FAILED,
-            image_sha256=digest, raw_markdown=raw, model=result.model, input_tokens=result.input_tokens,
+            book_id=book.id, page_num=page.page_num, status=OCRPageStatus.FAILED,
+            image_sha256=page.image_sha256, raw_markdown=raw, model=result.model,
+            input_tokens=result.input_tokens,
             output_tokens=result.output_tokens,
             cost_usd=pricing.charge(result.input_tokens, result.output_tokens),
         )
-        cleaned = clean_markdown(raw, page_num, book) if clean_markdown is not None else raw
+        cleaned = clean_markdown(raw, page.page_num, book) if clean_markdown is not None else raw
         if not isinstance(cleaned, str):
             raise TypeError("OCR cleaner must return text")
         return page.model_copy(update={"status": OCRPageStatus.DONE, "cleaned_markdown": cleaned})
@@ -98,12 +114,16 @@ def run_ocr(
     jpeg_quality: int = 85,
     pricing: OCRPricing = OCRPricing(),
     max_cost_usd: Decimal | None = None,
+    concurrency: int = 3,
     retry_failed: bool = False,
     force: bool = False,
     dry_run: bool = False,
     clean_markdown: Callable[[str, int, BookRecord], str] | None = None,
+    progress: Callable[[OCRRunReport], None] | None = None,
 ) -> OCRRunReport:
     """Checkpoint each page. Stop dispatching once observed charges reach the run budget."""
+    if concurrency < 1:
+        raise ValueError("OCR concurrency must be at least 1")
     if max_cost_usd is not None:
         _validate_nonnegative(max_cost_usd, "OCR budget")
     if client is not None and client_factory is not None:
@@ -136,7 +156,9 @@ def run_ocr(
         )
         with ExitStack() as lifetime:
             if client is None:
-                client = lifetime.enter_context((client_factory or OpenAIVisionOCRClient)())
+                client = lifetime.enter_context(
+                    client_factory() if client_factory else OpenAIVisionOCRClient(concurrency=concurrency)
+                )
             db_path.parent.mkdir(parents=True, exist_ok=True)
             if not db_path.exists():
                 init_db(db_path)
@@ -144,7 +166,7 @@ def run_ocr(
             book = repo.get_or_create_ocr_book(book)
             return _process_pages(
                 rasterizer, pending, book, repo, client, pricing, max_cost_usd,
-                force, retry_failed, clean_markdown, report,
+                concurrency, force, retry_failed, clean_markdown, replace(report, book=book), progress,
             )
 
 
@@ -165,29 +187,40 @@ def _checkpoints(
 
 def _process_pages(
     rasterizer, pending, book, repo, client, pricing, max_cost_usd,
-    force, retry_failed, clean_markdown, report,
+    concurrency, force, retry_failed, clean_markdown, report, progress,
 ) -> OCRRunReport:
-    cost = Decimal(0)
-    budget_stopped = False
-    processed = failed = 0
-    for page_num in pending:
-        if max_cost_usd is not None and cost >= max_cost_usd:
-            budget_stopped = True
-            break
-        status = repo.ocr_page_status(book.id, page_num)
-        if not force and status == OCRPageStatus.DONE:
-            continue
-        if retry_failed and status != OCRPageStatus.FAILED:
-            continue
-        page = _recognize_page(rasterizer, page_num, book, client, pricing, clean_markdown)
-        repo.upsert_ocr_page(page, preserve_done=not force)
-        cost += page.cost_usd
-        processed += 1
-        failed += page.status == OCRPageStatus.FAILED
-    return replace(
-        report, book=book, processed_pages=processed, failed_pages=failed,
-        cost_usd=cost, budget_stopped=budget_stopped,
-    )
+    pages = iter(pending)
+    in_flight: dict[Future[OCRPageResult], OCRPageRecord] = {}
+    completed: SimpleQueue[Future[OCRPageResult]] = SimpleQueue()
+    with ThreadPoolExecutor(max_workers=concurrency) as executor:
+        while True:
+            # Prefer ready checkpoints over refilling the window, including when draining a budget stop.
+            while not report.budget_stopped and len(in_flight) < concurrency and completed.empty():
+                page_num = next(pages, None)
+                if page_num is None:
+                    break
+                status = repo.ocr_page_status(book.id, page_num)
+                if not force and status == OCRPageStatus.DONE:
+                    continue
+                if retry_failed and status != OCRPageStatus.FAILED:
+                    continue
+                future, page = _submit_page(executor, rasterizer, page_num, book.id, client)
+                in_flight[future] = page
+                future.add_done_callback(completed.put)
+            if not in_flight:
+                break
+            future = completed.get()
+            page = _finish_page(in_flight.pop(future), future, book, pricing, clean_markdown)
+            repo.upsert_ocr_page(page, preserve_done=not force)
+            cost = report.cost_usd + page.cost_usd
+            report = replace(
+                report, processed_pages=report.processed_pages + 1,
+                failed_pages=report.failed_pages + (page.status == OCRPageStatus.FAILED),
+                cost_usd=cost, budget_stopped=max_cost_usd is not None and cost >= max_cost_usd,
+            )
+            if progress:
+                progress(report)
+    return report
 
 
 def export_ocr_markdown(

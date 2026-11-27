@@ -240,7 +240,7 @@ def render(
     ] = None,
     book: BookOption = None,
 ) -> None:
-    """Export a book to PDF, portable Typst source, or Markdown."""
+    """Export a book to PDF, EPUB 3, portable Typst source, or Markdown."""
     with selected_book(db_path, book, read_only=True) as (repo, record):
         seq = selected_chapter_indices(repo, record.id, chapters)
         result = TypstRenderer().render(

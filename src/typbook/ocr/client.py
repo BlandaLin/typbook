@@ -43,6 +43,8 @@ class OCRPageResult:
 
 
 class OCRClient(Protocol):
+    """Recognize page images. Concurrent runs share one client across requests."""
+
     def recognize(self, jpeg_bytes: bytes) -> OCRPageResult: ...
 
 
@@ -56,9 +58,12 @@ class OpenAIVisionOCRClient:
         prompt_style: PromptStyle | str = PromptStyle.DEEPSEEK_OCR,
         prompt: str | None = None,
         timeout: float = 90.0,
+        concurrency: int = 3,
         transport: httpx.BaseTransport | None = None,
         sleep=time.sleep,
     ):
+        if concurrency < 1:
+            raise ValueError("OCR concurrency must be at least 1")
         self.model = model or getenv("TYPBOOK_OCR_MODEL") or DEFAULT_MODEL
         url = base_url or getenv("TYPBOOK_OCR_BASE_URL") or DEFAULT_BASE_URL
         key = (
@@ -87,6 +92,7 @@ class OpenAIVisionOCRClient:
             transport=transport,
             headers={"Authorization": f"Bearer {key}"},
             timeout=timeout,
+            limits=httpx.Limits(max_connections=concurrency, max_keepalive_connections=concurrency),
         )
 
     def __enter__(self):

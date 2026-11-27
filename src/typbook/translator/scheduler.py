@@ -1,11 +1,16 @@
-"""Synchronous, crash-resumable translation with per-response billing."""
+"""Crash-resumable translation with bounded network I/O and one writer."""
 
+import re
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from decimal import Decimal
 from functools import partial
+from queue import SimpleQueue
+from threading import Event
 
 from typbook.domain.errors import BatchAlignmentError
 from typbook.domain.models import (
+    ParagraphRecord,
     ParagraphRole,
     ParagraphStatus,
     PresetName,
@@ -13,12 +18,15 @@ from typbook.domain.models import (
     TranslationRunRecord,
 )
 from typbook.translator.batcher import batch_prompt, batches, parse_batch, parse_single
-from typbook.translator.client import ChatMessage, LLMClient
+from typbook.translator.client import ChatMessage, LLMClient, LLMResponse
 from typbook.translator.planning import plan_work
 from typbook.translator.postclean import postclean
 from typbook.translator.prefix import ChapterPrefix, build_chapter_prefix, translation_prefix
 from typbook.translator.prep import ChapterTitleTask, book_prep_task, chapter_prep_tasks
 from typbook.translator.pricing import DEFAULT_SLOTS, charge, model_rates, price_for
+
+_SENTENCE_SUFFIX = r"""(?:["'”’」』）】)\]]|[ \t]*\[\^[^\]\r\n]+\])*"""
+_SENTENCE_END = re.compile(rf"[。！？…]+{_SENTENCE_SUFFIX}|[.!?]+{_SENTENCE_SUFFIX}(?=\s|$)")
 
 
 @dataclass
@@ -41,6 +49,66 @@ class _BudgetReached(Exception):
     pass
 
 
+@dataclass(frozen=True)
+class _BatchResponse:
+    response: LLMResponse
+    translations: tuple[tuple[ParagraphRecord, str], ...] = ()
+    failure: tuple[ParagraphRecord, str] | None = None
+
+
+def _batch_responses(client, model, system, group, polish, terms, anchor, stop_retries):
+    def request(paragraphs):
+        messages = [
+            system,
+            ChatMessage("user", batch_prompt(paragraphs, polish=polish, terms=terms, anchor=anchor)),
+        ]
+        return client.chat(messages, model=model)
+
+    multiple = len(group) > 1
+    if multiple:
+        response = request(group)
+        try:
+            values = parse_batch(response.content, [p.id for p in group])
+        except BatchAlignmentError:
+            yield _BatchResponse(response)
+        else:
+            yield _BatchResponse(response, tuple((p, values[p.id]) for p in group))
+            return
+
+    for paragraph in group:
+        for attempt in range(2):
+            if (multiple or attempt) and stop_retries.is_set():
+                return
+            response = request([paragraph])
+            try:
+                value = parse_single(response.content)
+            except BatchAlignmentError as exc:
+                failure = (paragraph, str(exc)) if attempt else None
+                yield _BatchResponse(response, failure=failure)
+            else:
+                yield _BatchResponse(response, ((paragraph, value),))
+                break
+
+
+def _collect_batch_responses(responses):
+    # Retain responses already received if a later isolation request fails.
+    collected = []
+    try:
+        collected.extend(responses)
+    except BaseException as exc:  # noqa: BLE001 - re-raised after paid responses are saved
+        return collected, exc
+    return collected, None
+
+
+def _last_sentence(text):
+    text = text.strip()
+    start = 0
+    for punctuation in _SENTENCE_END.finditer(text):
+        if punctuation.end() < len(text):
+            start = punctuation.end()
+    return text[start:].strip()
+
+
 class _Session:
     def __init__(self, repo, book_id, client, preset, slots, rates, limit, progress):
         self.repo, self.book_id, self.client = repo, book_id, client
@@ -48,17 +116,14 @@ class _Session:
         self.limit, self.progress = limit, progress
         self.result = RunSummary()
         self.terms = []
+        self.stop_retries = Event()
 
     def check_budget(self):
         if self.limit is not None and self.result.cost_usd >= self.limit:
             self.result.budget_reached = True
             raise _BudgetReached
 
-    def request(self, stage, messages, save, prefix=None):
-        self.check_budget()
-        model = self.slots.smart_model if stage == RunStage.POLISH else self.slots.fast_model
-        rate = price_for(self.rates, model)
-        response = self.client.chat(messages, model=model)
+    def save_response(self, stage, response, rate, save, prefix):
         hit, miss, output = (
             response.cache_hit_tokens,
             response.cache_miss_tokens,
@@ -82,7 +147,7 @@ class _Session:
         )
         try:
             with self.repo.atomic():
-                outcome = save(response.content)
+                outcome = save()
                 self.repo.record_run(run)
         except Exception:
             # Rejected output still incurred this charge. Its partial writes rolled back.
@@ -96,69 +161,118 @@ class _Session:
             self.result.budget_reached = (
                 self.limit is not None and self.result.cost_usd >= self.limit
             )
+            if self.result.budget_reached:
+                self.stop_retries.set()
             if self.progress:
                 self.progress(stage, self.result)
 
         return outcome
 
     def prepare(self, task, auto_approve_glossary, prefix=None):
-        self.request(
-            task.stage,
-            task.messages(prefix) if prefix else task.messages(),
-            partial(task.save, self.repo, self.book_id, auto_approve=auto_approve_glossary),
-            prefix,
+        self.check_budget()
+        model = self.slots.fast_model
+        rate = price_for(self.rates, model)
+        response = self.client.chat(task.messages(prefix) if prefix else task.messages(), model=model)
+        save = partial(
+            task.save, self.repo, self.book_id, response.content, auto_approve=auto_approve_glossary
         )
+        self.save_response(task.stage, response, rate, save, prefix)
 
-    def translate_batch(self, prefix, group, polish):
-        stage = RunStage.POLISH if polish else RunStage.DRAFT
+    def save_batch_response(self, stage, prefix, rate, result):
+        polish = stage == RunStage.POLISH
         save_result = self.repo.save_polish_result if polish else self.repo.save_draft_result
-        single = len(group) == 1
-        messages = [
-            ChatMessage("system", prefix.chapter_prefix.decode()),
-            ChatMessage("user", batch_prompt(group, polish=polish, terms=self.terms)),
-        ]
 
-        def save(content, *, isolate):
-            try:
-                values = (
-                    {group[0].id: parse_single(content)} if single
-                    else parse_batch(content, [p.id for p in group])
-                )
-            except BatchAlignmentError as exc:
-                if not isolate:
-                    raise
-                paragraph = group[0]
+        def save():
+            if result.failure:
+                paragraph, error = result.failure
                 self.repo.mark_paragraph_failed(
-                    paragraph.id, str(exc), expected_status=paragraph.status
+                    paragraph.id, error, expected_status=paragraph.status
                 )
-                return False
-            for p in group:
-                raw = values[p.id]
+            final = ""
+            for p, raw in result.translations:
                 final, events = postclean(
                     raw, book_id=self.book_id, paragraph_id=p.id, page=p.page_start, stage=stage
                 )
                 save_result(p.id, raw, final, preset=self.preset)
                 for event in events:
                     self.repo.log_cleaning(event)
-            return True
+            return final
 
-        for attempt in range(2 if single else 1):
-            try:
-                accepted = self.request(
-                    stage, messages, partial(save, isolate=attempt == 1), prefix
-                )
-            except BatchAlignmentError:
-                continue
-            else:
-                if not accepted:
-                    self.result.failed += 1
-                elif polish:
-                    self.result.polished += len(group)
-                else:
-                    self.result.drafted += len(group)
-                return
-        for paragraph in group:
-            self.translate_batch(prefix, [paragraph], polish)
+        final = self.save_response(stage, result.response, rate, save, prefix)
+        self.result.failed += int(result.failure is not None)
+        if polish:
+            self.result.polished += len(result.translations)
+        else:
+            self.result.drafted += len(result.translations)
+        return final
+
+    def translate_stage(self, prefix, groups, *, polish, concurrency):
+        first = next(groups, None)
+        if first is None:
+            return
+        stage = RunStage.POLISH if polish else RunStage.DRAFT
+        model = self.slots.smart_model if polish else self.slots.fast_model
+        rate = price_for(self.rates, model)
+        system = ChatMessage("system", prefix.chapter_prefix.decode())
+
+        def responses(group, anchor=None):
+            return _batch_responses(
+                self.client, model, system, group, polish, self.terms, anchor, self.stop_retries
+            )
+
+        def sequential(group, anchor=None):
+            attempts = responses(group, anchor)
+            final = ""
+            while True:
+                self.check_budget()
+                result = next(attempts, None)
+                if result is None:
+                    return _last_sentence(final)
+                final = self.save_batch_response(stage, prefix, rate, result) or final
+
+        anchor = sequential(first)
+        if concurrency == 1:
+            for group in groups:
+                anchor = sequential(group, anchor)
+            return
+
+        # Warm the fixed prefix and commit its results before any parallel request starts.
+        self.translate_parallel(stage, prefix, rate, groups, responses, concurrency)
+
+    def translate_parallel(self, stage, prefix, rate, groups, responses, concurrency):
+        completed = SimpleQueue()
+        error = None
+        with ThreadPoolExecutor(max_workers=concurrency) as executor:
+            def submit():
+                group = next(groups, None)
+                if group is None:
+                    return False
+                future = executor.submit(_collect_batch_responses, responses(group))
+                future.add_done_callback(completed.put)
+                return True
+
+            in_flight = 0
+            while True:
+                while (
+                    error is None
+                    and not self.result.budget_reached
+                    and in_flight < concurrency
+                    and completed.empty()
+                    and submit()
+                ):
+                    in_flight += 1
+                if not in_flight:
+                    break
+                results, worker_error = completed.get().result()
+                in_flight -= 1
+                for result in results:
+                    try:
+                        self.save_batch_response(stage, prefix, rate, result)
+                    except Exception as exc:  # noqa: BLE001 - defer failure until the pool drains
+                        error = error or exc
+                error = error or worker_error
+        if error is not None:
+            raise error
 
 
 def translate_book(
@@ -177,6 +291,7 @@ def translate_book(
     max_cost_usd=None,
     max_batch_chars=2400,
     max_batch_items=8,
+    concurrency: int = 3,
     pricing=None,
     progress=None,
 ):
@@ -186,6 +301,8 @@ def translate_book(
         raise ValueError("Budget must be finite and nonnegative")
     if min(max_batch_chars, max_batch_items) < 1:
         raise ValueError("Batch limits must be positive")
+    if concurrency < 1:
+        raise ValueError("Concurrency must be positive")
     session = _Session(repo, book_id, client, preset, slots, model_rates(pricing), limit, progress)
     work = plan_work(
         repo,
@@ -234,8 +351,12 @@ def translate_book(
             prefix = build_chapter_prefix(
                 book_prefix, "" if preset == PresetName.ECO else summaries[chapter_id]
             )
-            for group in batches(target.for_stage(), max_batch_chars, max_batch_items):
-                session.translate_batch(prefix, group, False)
+            session.translate_stage(
+                prefix,
+                batches(target.for_stage(), max_batch_chars, max_batch_items),
+                polish=False,
+                concurrency=concurrency,
+            )
             if preset == PresetName.LITERARY:
                 selected = {p.id for p in target.paragraphs}
                 drafts = (
@@ -243,8 +364,12 @@ def translate_book(
                     for p in repo.paragraphs(chapter_id, status=ParagraphStatus.DRAFTED)
                     if p.id in selected and p.text_draft
                 )
-                for group in batches(drafts, max_batch_chars, max_batch_items, polish=True):
-                    session.translate_batch(prefix, group, True)
+                session.translate_stage(
+                    prefix,
+                    batches(drafts, max_batch_chars, max_batch_items, polish=True),
+                    polish=True,
+                    concurrency=concurrency,
+                )
     except _BudgetReached:
         pass
     return session.result

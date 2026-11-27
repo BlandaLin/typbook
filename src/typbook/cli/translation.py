@@ -275,7 +275,12 @@ def translate(
         str | None, typer.Option(help="Chat API URL. Defaults to TYPBOOK_BASE_URL or DeepSeek.")
     ] = None,
     api_key: Annotated[str | None, typer.Option(help="API key override. Prefer TYPBOOK_API_KEY.")] = None,
-    max_cost_usd: Annotated[float | None, typer.Option(min=0)] = None,
+    max_cost_usd: Annotated[
+        float | None, typer.Option(min=0, help="Stop dispatching at the run budget (USD).")
+    ] = None,
+    concurrency: Annotated[
+        int, typer.Option("--concurrency", min=1, help="Maximum concurrent batch requests.")
+    ] = 3,
     auto_approve_glossary: bool = False,
     retry_failed: bool = False,
     retranslate: bool = False,
@@ -334,7 +339,9 @@ def translate(
             typer.echo("No pending work in this scope.")
             return
         with (
-            OpenAICompatibleClient(base_url=base_url, api_key=api_key) as client,
+            OpenAICompatibleClient(
+                base_url=base_url, api_key=api_key, concurrency=concurrency
+            ) as client,
             Progress() as progress,
         ):
             task = progress.add_task("Preparing translation", total=estimate.requests)
@@ -352,6 +359,7 @@ def translate(
                 record.id,
                 client,
                 **options,
+                concurrency=concurrency,
                 max_cost_usd=max_cost_usd,
                 auto_approve_glossary=auto_approve_glossary,
                 progress=update,

@@ -1,4 +1,4 @@
-"""Publish an IR book and its portable Typst sources into the requested directory."""
+"""Publish an IR book in the requested output format."""
 
 import os
 from collections.abc import Collection, Sequence
@@ -9,6 +9,7 @@ from tempfile import NamedTemporaryFile
 
 from typbook.domain.errors import RenderError
 from typbook.renderer.base import BookRenderer, RenderFormat, RenderMode, RenderResult
+from typbook.renderer.epub_renderer import write_epub
 from typbook.renderer.manuscript import read_manuscript
 from typbook.renderer.markdown_renderer import build_markdown
 from typbook.renderer.typst_builder import TEMPLATE_NAME, build_typst
@@ -88,7 +89,10 @@ class TypstRenderer(BookRenderer):
         database = repository.database_path
         original = manuscript.book.source_path
 
-        if format == RenderFormat.MARKDOWN:
+        if format == RenderFormat.EPUB:
+            _validate_paths([output], database, original)
+            write_epub(manuscript, output, mode=mode)
+        elif format == RenderFormat.MARKDOWN:
             _validate_paths([output], database, original)
             content = build_markdown(manuscript, mode=mode)
             output.parent.mkdir(parents=True, exist_ok=True)

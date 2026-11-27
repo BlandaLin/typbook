@@ -2,7 +2,12 @@
 
 **Book translation and Chinese typesetting with a local SQLite intermediate representation**
 
-Typbook 将 PDF 或 Markdown 拆成有角色的段落，按章翻译，再用 Typst 排成可印刷的 A5 中文阅读版。原文、术语表、各版译文和用量记录保存在本地 SQLite 文件里。可以中途退出、只重译一章，或用同一份译稿同时制作单语 PDF 和双语 Markdown。
+Typbook 将书籍拆成按章组织的段落，把原文、术语表、各版译文和用量记录保存在本地 SQLite。可以随时从检查点续跑，也可以只处理指定章节或段落。
+
+- **原生 PDF 与扫描 PDF 双轨导入**。带文本层的 PDF 直接解析，扫描 PDF 支持逐页 OCR，也可导入外部工具生成的 Markdown。
+- **翻译和 OCR 受控并发**。用 `--concurrency N` 控制同时在途的请求数，默认 3。达到本次运行的费用阈值后，停止派发并保存已在途的结果。
+- **零 AI 译文质检**。`typbook audit` 离线检查英文残留、注号、数字和全局术语，可定位并重新排队待修段落。
+- **三种阅读格式**。同一份译稿可导出 Typst A5 PDF、带阅读器原生脚注的 EPUB 3，以及便于校对的 Markdown，均支持单语和双语。
 
 ```mermaid
 flowchart LR
@@ -17,6 +22,7 @@ flowchart LR
     T <--> API[聊天补全 API]
     DB --> R[渲染层 · 单语 / 双语]
     R --> MD[Markdown]
+    R --> EPUB[原生 EPUB 3]
     R --> S[Typst 书稿与模板]
     S -->|Typst CLI| PDF[A5 PDF]
 ```
@@ -38,7 +44,7 @@ uv sync --locked
 uv run typbook --help
 ```
 
-## 从 PDF 到译稿
+## 从原生 PDF 到译稿
 
 以下示例把本地的 `source.pdf` 解析到 `work/book.db`。先查看章节编号与三个预设的离线预算。内置费率对应历史 V3/R1 模型。
 
@@ -61,27 +67,27 @@ uv run typbook estimate .\work\book.db
 $models = @('--fast-model', 'deepseek-flash', '--smart-model', 'deepseek-v4-pro', '--pricing', '.\work\rates.json')
 uv run typbook translate .\work\book.db --preset balanced @models --dry-run
 $env:DEEPSEEK_API_KEY = Read-Host 'DeepSeek API key' -MaskInput
-uv run typbook translate .\work\book.db --preset balanced @models
-uv run typbook render .\work\book.db --format markdown --output .\out\book.md
+uv run typbook translate .\work\book.db --preset balanced --concurrency 3 @models
+uv run typbook render .\work\book.db --format epub --output .\out\book.epub
 ```
 
 `translate --chapters 1,3-5` 只处理指定章节。译稿中断后可用相同参数续跑。想先审阅样章，可在 `render` 后加 `--allow-partial`，缺译段落保留原文，摘要列出回退数。通过 `skip-chapter` 跳过的段落会从导出稿省略。数据库含多本书时用 `render --book <ID>` 选书。
 
-### 无文字层/扫描 PDF 处理
+## 从扫描 PDF 到译稿
 
-**轨道 B · 导入现有 Markdown。** 用外部工具转出 UTF-8 `.md` 或 `.markdown`，然后直接导入。同一个源文件以 SHA-256 判重，明确需要覆盖时使用 `--replace`。如转换器提供 `<!-- typbook:page 12 -->` 形式的页标记，Typbook 会将页码写入段落记录。
+**导入现有 Markdown。** 用外部工具转出 UTF-8 `.md` 或 `.markdown`，然后直接导入。同一个源文件以 SHA-256 判重，明确需要覆盖时使用 `--replace`。如转换器提供 `<!-- typbook:page 12 -->` 形式的页标记，Typbook 会将页码写入段落记录。
 
 ```powershell
 uv run typbook parse .\scan.md --db .\work\book.db --title '书名' --source-lang en --target-lang zh-CN
 ```
 
-**轨道 C · 用 DeepSeek-OCR 逐页识别。** 默认模型是 `deepseek-ai/DeepSeek-OCR`。先离线查看目标页、可跳过页和费用估算，再配置提供兼容 `/chat/completions` 接口的视觉服务。正式运行会把目标页的 JPEG 发给该服务。
+**用 DeepSeek-OCR 逐页识别。** 默认模型是 `deepseek-ai/DeepSeek-OCR`。先离线查看目标页、可跳过页和费用估算，再配置提供兼容 `/chat/completions` 接口的视觉服务。正式运行会把目标页的 JPEG 发给该服务。
 
 ```powershell
 uv run typbook ocr .\scan.pdf --db .\work\scan.db --pages 1-20 --dry-run
 $env:TYPBOOK_OCR_BASE_URL = 'https://api.siliconflow.cn/v1'
 $env:TYPBOOK_OCR_API_KEY = Read-Host 'OCR API key' -MaskInput
-uv run typbook ocr .\scan.pdf --db .\work\scan.db --pages 1-20 --export-md .\work\ocr.md
+uv run typbook ocr .\scan.pdf --db .\work\scan.db --pages 1-20 --concurrency 3 --export-md .\work\ocr.md
 uv run typbook status .\work\scan.db
 ```
 
@@ -89,7 +95,7 @@ uv run typbook status .\work\scan.db
 
 用 `--base-url`、`--model` 和 `--api-key` 指定本次调用的配置，优先级高于 `TYPBOOK_OCR_BASE_URL`、`TYPBOOK_OCR_MODEL` 和 `TYPBOOK_OCR_API_KEY`。密钥还支持 `SILICONFLOW_API_KEY` 与 `OPENAI_API_KEY` 回退。通用视觉模型可用 `--prompt-style generic`，也可用 `--prompt` 指定文本。栅格化默认使用 150 DPI 灰度 JPEG，`--color` 切换彩色。
 
-按服务商费率设置 `--input-usd-per-1m` 和 `--output-usd-per-1m`。默认记账费率均为每百万 token 0.10 美元，离线估算按每页 1,500 输入 token 和 1,500 输出 token 计算。`--max-cost-usd` 按本次运行的已记账费用熔断。单页费用在响应后才能确定，触发熔断的最后一页可能使账面费用超过阈值。
+按服务商费率设置 `--input-usd-per-1m` 和 `--output-usd-per-1m`。默认记账费率均为每百万 token 0.10 美元，离线估算按每页 1,500 输入 token 和 1,500 输出 token 计算。`--max-cost-usd` 按本次运行的已记账费用熔断。在途页仍会识别并保存，因此最终费用可能超过阈值。用 `--concurrency 1` 可逐页串行执行。
 
 ## 预设与 DeepSeek Prefix Caching
 
@@ -100,6 +106,8 @@ uv run typbook status .\work\scan.db
 | `literary` | 在 balanced 流程上增加智能模型逐批润色 | 准备交付、需要打磨行文的译稿 |
 
 Balanced 和 Literary 将书级规则、核定书名和已批准的全局术语按固定顺序编码，接着追加章摘要，最后放本批段落和局部术语。同书、同章的请求因此具有相同的起始内容，服务端可复用已缓存的前缀。离线估算按模型从冷缓存起算，实际命中与未命中 token 取自服务端响应并记录在 SQLite 中。通过 `typbook glossary` 可审阅候选术语。[DeepSeek 上下文缓存](https://api-docs.deepseek.com/guides/kv_cache/)
+
+并发初译和润色时，每章先完成并保存该阶段的首批结果，为后续并发批次预热前缀缓存。用 `--concurrency 1` 可串行翻译并保留跨批尾句锚点。`--max-cost-usd` 达到阈值后，已派发的批次仍会完成并保存，最终费用可能超过阈值。
 
 ## 本地译文质检
 
@@ -113,9 +121,18 @@ uv run typbook translate .\work\book.db --chapters 3
 
 `--requeue` 会清空命中高优先级问题的段落译文与错误状态，并将段落重置为待译。加 `--requeue-severity medium` 可一并重置命中中等级别问题的段落。章标题问题需要通过报告定位处理。若只想重译指定段落，可从 JSON 取出对应的 `paragraph_id`，用逗号分隔传给 `translate --paragraphs`。
 
-## Typst 排版与外挂字体
+## EPUB 3、Markdown 与 Typst A5 PDF
 
-导出 PDF 时需要外部 Typst CLI。Windows 可运行 `winget install typst`，也可以用 `--typst` 指定可执行文件。查找顺序为 `--typst`、`TYPBOOK_TYPST`、`PATH`、项目的 `.tools/typst/`。导出 Typst 源稿和 Markdown 只需要安装 Typbook。[Typst CLI 安装指南](https://typst.app/open-source/)
+EPUB 3 由 Typbook 直接生成，包含封面、章节目录和阅读器原生脚注。Markdown 便于校阅，可用 Typora 或 Obsidian 打开。两种格式均只需安装 Typbook。
+
+```powershell
+uv run typbook render .\work\book.db --format epub --mode bilingual --output .\out\parallel.epub
+uv run typbook render .\work\book.db --format markdown --mode bilingual --output .\out\parallel.md
+```
+
+### Typst 排版与外挂字体
+
+导出 PDF 时需要外部 Typst CLI。Windows 可运行 `winget install typst`，也可以用 `--typst` 指定可执行文件。查找顺序为 `--typst`、`TYPBOOK_TYPST`、`PATH`、项目的 `.tools/typst/`。导出 Typst 源稿只需安装 Typbook。[Typst CLI 安装指南](https://typst.app/open-source/)
 
 正文使用 **Source Han Serif SC / Noto Serif CJK SC**，标题使用 **Source Han Sans SC / Noto Sans CJK SC**，块引文优先使用 **LXGW WenKai GB**。字体由读者安装在系统中或存放于项目外的目录。模板已用 Typst 0.15.1 实编译。严格校样时应备齐所用样式声明的家族，包括备用家族。将下例路径改为自己的字体目录，用 `typst fonts` 核对家族名。
 
@@ -125,7 +142,6 @@ typst fonts --font-path D:\Fonts\SourceHan --font-path D:\Fonts\Noto --font-path
 uv run typbook render .\work\book.db --output .\out\book.pdf
 uv run typbook render .\work\book.db --toc --latin-font 'Source Serif 4' --output .\out\book.pdf
 uv run typbook render .\work\book.db --format typst --mode bilingual --output .\out\parallel.typ
-uv run typbook render .\work\book.db --format markdown --mode bilingual --output .\out\parallel.md
 ```
 
 PDF 和 Typst 源稿均支持 `--toc` 和 `--latin-font`。前者在封面后加入无页眉和页码的两级目录，正文从第 1 页开始。后者将已安装的西文衬线字体加入正文和注释的首选字体，中文引号、破折号和省略号仍使用中文衬线字体。两项默认关闭。
@@ -138,4 +154,11 @@ Typst 书稿随附同目录的 `zh-book-v1.typ`。如果目录中已有同名的
 typst compile --root .\out --font-path D:\Fonts\SourceHan --font-path D:\Fonts\Noto --font-path D:\Fonts\LXGW .\out\parallel.typ .\out\parallel.pdf
 ```
 
-Markdown 可直接交给 Typora、Obsidian 或 EPUB 转换工具。项目代码与模板使用 [MIT 许可证](LICENSE)。
+## Roadmap
+
+v0.5+ 可选方向
+
+- 按章为长书后半段动态注入局部术语。
+- 轻量回嵌正文插图。
+
+项目代码与模板使用 [MIT 许可证](LICENSE)。

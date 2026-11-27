@@ -11,10 +11,11 @@ class RenderFormat(StrEnum):
     PDF = "pdf"
     TYPST = "typst"
     MARKDOWN = "markdown"
+    EPUB = "epub"
 
     @property
     def suffix(self) -> str:
-        return {self.PDF: ".pdf", self.TYPST: ".typ", self.MARKDOWN: ".md"}[self]
+        return {self.PDF: ".pdf", self.TYPST: ".typ", self.MARKDOWN: ".md", self.EPUB: ".epub"}[self]
 
 
 class RenderMode(StrEnum):

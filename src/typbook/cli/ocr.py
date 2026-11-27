@@ -3,11 +3,18 @@ from pathlib import Path
 from typing import Annotated
 
 import typer
+from rich.progress import Progress
 
 from typbook.cli.common import cli_errors, page_range
 from typbook.domain.models import BookRecord
 from typbook.ocr.client import OpenAIVisionOCRClient, PromptStyle
-from typbook.ocr.runner import OCRPricing, export_ocr_markdown, ingest_ocr_to_ir, run_ocr
+from typbook.ocr.runner import (
+    OCRPricing,
+    OCRRunReport,
+    export_ocr_markdown,
+    ingest_ocr_to_ir,
+    run_ocr,
+)
 from typbook.parser.markdown_parser import MarkdownBookParser, clean_grounding, close_page_fence
 from typbook.storage.db import connect
 from typbook.storage.repository import BookRepository
@@ -47,7 +54,10 @@ def ocr(
     prompt: Annotated[str | None, typer.Option(help="Override the OCR prompt text.")] = None,
     dpi: Annotated[int, typer.Option(min=1)] = 150,
     color: Annotated[bool, typer.Option("--color", help="Rasterize in color.")] = False,
-    max_cost_usd: Annotated[str | None, typer.Option(help="Stop at the run budget (USD).")] = None,
+    concurrency: Annotated[int, typer.Option(min=1, help="Maximum in-flight OCR requests.")] = 3,
+    max_cost_usd: Annotated[
+        str | None, typer.Option(help="Stop dispatching at the run budget (USD).")
+    ] = None,
     input_usd_per_1m: Annotated[str, typer.Option(help="USD per million input tokens.")] = str(
         DEFAULT_PRICING.input_per_1m
     ),
@@ -77,14 +87,24 @@ def ocr(
         def client_factory():
             return OpenAIVisionOCRClient(
                 base_url=base_url, api_key=api_key, model=model,
-                prompt_style=prompt_style, prompt=prompt,
+                prompt_style=prompt_style, prompt=prompt, concurrency=concurrency,
             )
 
-        report = run_ocr(
-            pdf_path, db, client_factory=client_factory, pages=page_range(pages),
-            dpi=dpi, grayscale=not color, pricing=pricing, max_cost_usd=budget,
-            retry_failed=retry_failed, force=force, dry_run=dry_run, clean_markdown=_clean_page,
-        )
+        with Progress(transient=True, disable=dry_run or budget == 0) as progress:
+            task = progress.add_task("Preparing OCR", total=None)
+
+            def update(report: OCRRunReport) -> None:
+                progress.update(
+                    task, completed=report.processed_pages, total=report.pending_pages,
+                    description=f"OCR | failed {report.failed_pages} | USD {report.cost_usd:.9f}",
+                )
+
+            report = run_ocr(
+                pdf_path, db, client_factory=client_factory, pages=page_range(pages),
+                dpi=dpi, grayscale=not color, pricing=pricing, max_cost_usd=budget,
+                concurrency=concurrency, retry_failed=retry_failed, force=force, dry_run=dry_run,
+                clean_markdown=_clean_page, progress=update,
+            )
         typer.echo(
             f"Target pages {report.total_target_pages} | skipped done {report.skipped_done_pages} "
             f"| planned {report.pending_pages} | estimated USD {report.estimated_cost_usd:.9f}"
