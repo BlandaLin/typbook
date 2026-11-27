@@ -204,7 +204,7 @@ def _continuation(left: str, right: str) -> str | None:
     return None
 
 
-def _assemble(batches, book, top_heading):
+def _assemble(batches, book, top_heading, asset_root):
     chapters, paragraphs = [], []
     assets = {}
     image_cache = {}
@@ -241,7 +241,7 @@ def _assemble(batches, book, top_heading):
                 elif book.source_type == SourceType.MARKDOWN:
                     if block.asset_ref not in image_cache:
                         image_cache[block.asset_ref] = local_asset(
-                            block.asset_ref, Path(book.source_path), book.id, page,
+                            block.asset_ref, Path(book.source_path), book.id, page, root=asset_root,
                         )
                     if asset := image_cache[block.asset_ref]:
                         assets.setdefault(asset.sha256, asset)
@@ -269,6 +269,7 @@ class MarkdownBookParser(BookParser):
         self, source: Path, *, pages: tuple[int, int] | None = None,
         title: str | None = None, author: str | None = None,
         source_lang: str = "en", target_lang: str = "zh-CN", allow_low_text: bool = False,
+        asset_root: Path | None = None,
     ) -> ParseResult:
         source = Path(source).resolve()
         raw = source.read_bytes()
@@ -278,10 +279,11 @@ class MarkdownBookParser(BookParser):
             source_type=SourceType.MARKDOWN,
             author=author or "", source_language=source_lang, target_language=target_lang,
         )
-        return self.parse_text(raw.decode("utf-8-sig"), book=book, pages=pages)
+        return self.parse_text(raw.decode("utf-8-sig"), book=book, pages=pages, asset_root=asset_root)
 
     def parse_text(
         self, markdown: str, *, book: BookRecord, pages: tuple[int, int] | None = None,
+        asset_root: Path | None = None,
     ) -> ParseResult:
         cleaned, logs = clean_grounding(markdown, book=book)
         all_pages = list(_pages(cleaned))
@@ -292,7 +294,9 @@ class MarkdownBookParser(BookParser):
         batches = [(page, blocks) for page, blocks in _batches(all_pages) if lo <= (page or 1) <= hi]
         roles = {block.role for _, blocks in batches for block in blocks}
         top_heading = next((role for role in HEADINGS if role in roles), None)
-        chapters, paragraphs, merges, assets = _assemble(batches, book, top_heading)
+        chapters, paragraphs, merges, assets = _assemble(
+            batches, book, top_heading, asset_root.resolve() if asset_root is not None else None,
+        )
         details = []
         for page, blocks in batches:
             text = "\n".join(block.text for block in blocks)

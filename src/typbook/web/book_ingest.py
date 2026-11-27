@@ -1,0 +1,152 @@
+"""Import sources into managed databases using the shared native parsers."""
+
+import re
+from hashlib import file_digest
+from pathlib import Path, PureWindowsPath
+from shutil import copyfileobj
+from tempfile import mkdtemp
+
+import pymupdf
+from fastapi import HTTPException
+from pydantic import AliasChoices, BaseModel, Field
+
+from typbook.domain.errors import ScanOnlyPdfError, TypbookError
+from typbook.domain.models import BookRecord, SourceType
+from typbook.parser.markdown_parser import MarkdownBookParser
+from typbook.parser.pymupdf_parser import PyMuPDFBookParser
+from typbook.storage.db import connect, init_db
+from typbook.storage.repository import BookRepository
+from typbook.web.book_catalog import book_summary, catalog, workspace_path
+
+SOURCE_SUFFIXES = {".pdf", ".md", ".markdown"}
+
+
+class IngestOptions(BaseModel):
+    path: str | None = Field(default=None, validation_alias=AliasChoices("path", "local_path"))
+    title: str | None = None
+    author: str | None = None
+    source_language: str = Field(default="en", min_length=1)
+    target_language: str = Field(default="zh-CN", min_length=1)
+    allow_low_text: bool = False
+
+
+def _source_suffix(source):
+    suffix = source.suffix.lower()
+    if suffix not in SOURCE_SUFFIXES:
+        raise HTTPException(400, "Select a PDF or UTF-8 Markdown file")
+    return suffix
+
+
+def _stage(state, upload):
+    name = PureWindowsPath(upload.filename or "").name
+    suffix = _source_suffix(Path(name))
+    stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", Path(name).stem).rstrip(". ")
+    if not stem or re.fullmatch(r"(?i:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\..*)?", stem):
+        stem = "source"
+    directory = workspace_path(state.workspace, Path(".typbook/sources"))
+    directory.mkdir(parents=True, exist_ok=True)
+    path = Path(mkdtemp(dir=directory)) / (stem[:120] + suffix)
+    try:
+        with path.open("xb") as file:
+            copyfileobj(upload.file, file)
+    except OSError:
+        _discard_upload(path)
+        raise
+    return path
+
+
+def _discard_upload(path):
+    path.unlink(missing_ok=True)
+    path.parent.rmdir()
+
+
+def _pdf_metadata(source):
+    # An invalid PDF opened by filename can retain a MuPDF file handle on Windows.
+    # Open the preflight from bytes so a failed upload can be removed immediately.
+    try:
+        with pymupdf.open(stream=source.read_bytes(), filetype="pdf") as document:
+            metadata = document.metadata or {}
+            if document.needs_pass or document.is_encrypted or metadata.get("encryption"):
+                raise TypbookError("Encrypted PDFs are unsupported")
+            if not document.is_pdf or not len(document):
+                raise TypbookError("The source must be a PDF with at least one page")
+            return metadata
+    except (RuntimeError, ValueError) as exc:
+        raise TypbookError("The source is not a readable PDF") from exc
+
+
+def _parse(source, options, asset_root):
+    args = {
+        "title": options.title, "author": options.author,
+        "source_lang": options.source_language, "target_lang": options.target_language,
+        "allow_low_text": options.allow_low_text,
+    }
+    if source.suffix.lower() != ".pdf":
+        parsed = MarkdownBookParser().parse(source, asset_root=asset_root, **args)
+        return parsed.book, parsed, None
+    meta = _pdf_metadata(source)
+    try:
+        parsed = PyMuPDFBookParser().parse(source, **args)
+        return parsed.book, parsed, None
+    except ScanOnlyPdfError as exc:
+        with source.open("rb") as stream:
+            digest = file_digest(stream, "sha256").hexdigest()
+        book = BookRecord(
+            id=digest, source_sha256=digest, source_path=str(source), source_type=SourceType.OCR,
+            title=options.title or meta.get("title") or source.stem,
+            author=options.author if options.author is not None else meta.get("author") or "",
+            source_language=options.source_language, target_language=options.target_language,
+        )
+        return book, None, exc.diagnostics
+
+
+def _save(state, candidate, parsed):
+    database = workspace_path(state.workspace, Path(".typbook/books") / f"{candidate.id}.db")
+    with state.jobs.writer(database):
+        database.parent.mkdir(parents=True, exist_ok=True)
+        if not database.exists():
+            init_db(database)
+        with connect(database) as connection:
+            repo = BookRepository(connection)
+            book = repo.find_book_by_source_sha256(candidate.source_sha256)
+            if book is None:
+                if parsed is None:
+                    repo.create_book(candidate)
+                else:
+                    repo.save_parsed_book(parsed)
+                book = candidate
+    return database, book
+
+
+def ingest(state, options, upload=None):
+    if (upload is None) == (options.path is None):
+        raise HTTPException(400, "Provide either an uploaded file or a local workspace path")
+    source = _stage(state, upload) if upload else workspace_path(state.workspace, Path(options.path))
+    keep_source = upload is None
+    try:
+        _source_suffix(source)
+        if not source.is_file():
+            raise HTTPException(404, "Source file not found")
+        candidate, parsed, scan = _parse(source, options, source.parent if upload else state.workspace)
+        if parsed is not None and not parsed.paragraphs:
+            raise TypbookError("No paragraphs or preserved elements found in the source")
+        database, book = _save(state, candidate, parsed)
+        keep_source = keep_source or book.source_path == str(source)
+    finally:
+        if not keep_source:
+            _discard_upload(source)
+    public_id = next(
+        (key for key, path, record in catalog(state) if path == database and record.id == book.id),
+        book.id,
+    )
+    with connect(database, read_only=True) as connection:
+        summary = book_summary(BookRepository(connection), database, book, public_id)
+    result = {"book": summary, "book_id": public_id, "source_type": summary["source_type"]}
+    if scan is not None and summary["source_type"] == "scanned_pdf":
+        prefs = state.config.preferences()
+        result["ocr_suggestion"] = {
+            "page_count": scan.total_pages, "pages": [1, scan.total_pages], "dpi": 150,
+            "concurrency": prefs.get("concurrency", 3), "purpose": prefs.get("ocr_purpose"),
+            "ocr_api_style": prefs.get("ocr_api_style"), "ocr_model": prefs.get("ocr_model"),
+        }
+    return result

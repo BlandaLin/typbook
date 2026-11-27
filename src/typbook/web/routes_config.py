@@ -1,0 +1,36 @@
+"""Configuration endpoints expose preferences and credential sources."""
+
+from fastapi import APIRouter, HTTPException, Request
+
+from typbook.web.state import OCR_PROFILES, PROVIDERS, ConfigPatch
+
+router = APIRouter(prefix="/api/config")
+
+
+def _profiles(config):
+    return {
+        **config,
+        "providers": {
+            name: {field: item[field] for field in ("base_url", "fast_model", "smart_model")}
+            for name, item in PROVIDERS.items()
+        },
+        "ocr_profiles": {
+            name: {"ocr_base_url": url, "ocr_model": model}
+            for name, (url, model, _) in OCR_PROFILES.items()
+        },
+    }
+
+
+@router.get("")
+def get_config(request: Request):
+    return _profiles(request.app.state.workbench.config.public())
+
+
+@router.patch("")
+def patch_config(request: Request, payload: ConfigPatch):
+    try:
+        return _profiles(request.app.state.workbench.config.update(payload))
+    except ValueError:
+        raise HTTPException(422, "Use dedicated fields for API credentials") from None
+    except OSError:
+        raise HTTPException(500, "Could not save workbench preferences") from None

@@ -25,9 +25,11 @@ class BatchResponse:
     failure: tuple[ParagraphRecord, str] | None = None
 
 
-def batch_responses(client, model, system, group, polish, terms, anchor, stop_retries, aborted):
+def batch_responses(
+    client, model, system, group, polish, terms, anchor, stop_retries, aborted, stopping,
+):
     def request(prompt):
-        if aborted.is_set():
+        if stopping():
             return None
         try:
             return client.chat([system, ChatMessage("user", prompt)], model=model)
@@ -186,7 +188,7 @@ def translate_parallel(session, stage, prefix, rate, groups, responses, concurre
         while True:
             while (
                 error is None
-                and not session.aborted.is_set()
+                and not session.stopping()
                 and not session.result.budget_reached
                 and len(pending) < concurrency
                 and completed.empty()
@@ -200,7 +202,7 @@ def translate_parallel(session, stage, prefix, rate, groups, responses, concurre
             if future.cancelled():
                 continue
             results, worker_error = future.result()
-            if session.aborted.is_set():
+            if session.stopping():
                 for outstanding in pending:
                     outstanding.cancel()
             for result in results:

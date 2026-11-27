@@ -1,0 +1,519 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>typbook Studio</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+  <script src="/static/app.js" defer></script>
+</head>
+<body class="bg-[var(--background)] text-[var(--foreground)] antialiased min-h-screen flex flex-col">
+
+  <!-- ==================== SWISS / RAMS INSTRUMENT HEADER ==================== -->
+  <header class="sticky top-0 z-20 border-b border-[var(--border)] bg-[var(--background)]">
+    <div class="max-w-7xl mx-auto px-6 h-14 flex items-center justify-between gap-6">
+
+      <!-- Left: Editorial Wordmark + Active Specimen -->
+      <div class="flex items-center gap-4 min-w-0">
+        <div class="flex items-center gap-2.5 shrink-0">
+          <span class="w-2.5 h-2.5 bg-[var(--primary)] inline-block transition-transform duration-300"></span>
+          <span class="font-semibold text-sm tracking-tight uppercase">typbook</span>
+          <span class="text-xs font-mono text-[var(--muted-foreground)]">STUDIO / v0.6</span>
+        </div>
+
+        <span class="h-4 w-px bg-[var(--border)] shrink-0"></span>
+
+        <select id="bookSwitcher" aria-label="选择书目" class="text-xs bg-transparent border-b border-[var(--border)] py-1 pr-4 max-w-[260px] truncate cursor-pointer focus:outline-none focus:border-[var(--primary)] font-medium transition-colors"><option value="">选择书目</option></select>
+      </div>
+
+      <!-- Center: Sliding Precision Ruler Navigation -->
+      <nav id="desktopNav" class="hidden md:flex relative items-stretch h-14 gap-6" aria-label="工作流阶段">
+        <button data-step="1" class="step-tab flex items-center gap-2 text-xs font-medium transition-colors cursor-pointer">
+          <span class="font-mono text-[var(--muted-foreground)]">01</span>
+          <span>建书与预算</span>
+        </button>
+        <button data-step="2" class="step-tab flex items-center gap-2 text-xs font-medium transition-colors cursor-pointer">
+          <span class="font-mono text-[var(--muted-foreground)]">02</span>
+          <span>翻译与术语</span>
+        </button>
+        <button data-step="3" class="step-tab flex items-center gap-2 text-xs font-medium transition-colors cursor-pointer">
+          <span class="font-mono text-[var(--muted-foreground)]">03</span>
+          <span>校样与出书</span>
+        </button>
+        <div id="navRuler" class="nav-ruler absolute bottom-0 left-0 h-[2px] bg-[var(--primary)] pointer-events-none"></div>
+      </nav>
+
+      <!-- Right: Live Metering Instrument + Settings -->
+      <div class="flex items-center gap-4 shrink-0 text-xs">
+        <div class="hidden sm:flex items-center gap-3 font-mono tabular-nums">
+          <span class="flex items-center gap-1.5 text-[var(--muted-foreground)]">
+            <span id="headerDot" class="w-1.5 h-1.5 rounded-full bg-[var(--success)] transition-colors"></span>
+            <span id="headerProvider">—</span>
+          </span>
+          <span class="h-3 w-px bg-[var(--border)]"></span>
+          <span id="headerBudget" class="text-[var(--foreground)]">—</span>
+        </div>
+        <button id="openSettingsBtn" class="px-3 py-1.5 border border-[var(--border)] bg-[var(--card)] hover:border-[var(--foreground)] text-xs font-medium cursor-pointer transition-colors">
+          接口设置
+        </button>
+        <button id="themeToggle" class="utility-button" type="button" aria-label="切换亮暗主题">主题</button>
+      </div>
+    </div>
+
+    <!-- Mobile Nav -->
+    <div class="md:hidden border-t border-[var(--border)] px-4 flex gap-4">
+      <button data-step="1" class="step-tab-m flex-1 py-2 text-xs font-medium border-b-2 cursor-pointer transition-colors">01 建书</button>
+      <button data-step="2" class="step-tab-m flex-1 py-2 text-xs font-medium border-b-2 cursor-pointer transition-colors">02 翻译</button>
+      <button data-step="3" class="step-tab-m flex-1 py-2 text-xs font-medium border-b-2 cursor-pointer transition-colors">03 出书</button>
+    </div>
+  </header>
+
+  <!-- ==================== MAIN SWISS GRID WORKSPACE ==================== -->
+  <main class="flex-1 max-w-7xl w-full mx-auto px-6 py-6">
+    <p id="workbenchStatus" class="workbench-status hidden" role="status" aria-live="polite"></p>
+
+    <!-- ==================== STEP 1: SPECIMEN, CHAPTER MATRIX & ESTIMATE ==================== -->
+    <section id="panel-step-1" class="step-panel panel-enter">
+      <div class="grid grid-cols-1 lg:grid-cols-12 border border-[var(--border)] bg-[var(--card)]">
+
+        <!-- Left Column (4/12) -->
+        <div class="lg:col-span-4 border-b lg:border-b-0 lg:border-r border-[var(--border)] p-5 flex flex-col justify-between space-y-6">
+          <div class="space-y-5">
+            <div class="space-y-1.5 pb-4 border-b border-[var(--border)]">
+              <div class="flex items-center justify-between text-xs font-mono uppercase tracking-wider text-[var(--muted-foreground)]">
+                <span>SPECIMEN / 底本信息</span>
+                <span id="s1SourceBadge" class="text-[var(--foreground)] font-semibold">—</span>
+              </div>
+              <h1 id="s1BookTitle" class="proof-serif text-lg font-bold leading-snug pt-1">打开底本</h1>
+              <p id="s1BookMeta" class="text-xs text-[var(--muted-foreground)]">上传 PDF 或 Markdown，或在上方选择已有书目。</p>
+            </div>
+
+            <div id="s1OcrNotice" class="hidden border-l-2 border-[var(--warning)] pl-3 py-1 text-xs space-y-1">
+              <div class="font-semibold text-[var(--warning)]">扫描底本 / OCR</div>
+              <p id="s1OcrDetails" class="text-[var(--muted-foreground)] leading-relaxed"></p>
+              <button id="startOcrBtn" class="utility-button">启动 OCR</button>
+            </div>
+
+            <div class="grid grid-cols-3 border border-[var(--border)] divide-x divide-[var(--border)] bg-[var(--background)]">
+              <div class="p-2.5">
+                <div class="text-xs text-[var(--muted-foreground)]">章节</div>
+                <div id="s1StatChapters" class="font-mono text-base font-semibold tabular-nums mt-0.5">—</div>
+              </div>
+              <div class="p-2.5">
+                <div class="text-xs text-[var(--muted-foreground)]">参考免译</div>
+                <div id="s1StatRefs" class="font-mono text-base font-semibold tabular-nums mt-0.5">—</div>
+              </div>
+              <div class="p-2.5">
+                <div class="text-xs text-[var(--muted-foreground)]">跨页合并</div>
+                <div id="s1StatMerges" class="font-mono text-base font-semibold tabular-nums mt-0.5">—</div>
+              </div>
+            </div>
+
+            <div id="assetBadges" class="asset-badges" aria-label="保全资产"></div>
+            <div id="uploadZone" class="grid grid-cols-2 gap-2 text-xs">
+              <input id="uploadFile" type="file" accept=".pdf,.md,.markdown" hidden />
+              <button id="uploadBtn" class="py-2 px-3 border border-[var(--border)] bg-[var(--background)] hover:border-[var(--foreground)] font-medium cursor-pointer transition-colors">
+                选择或拖入底本
+              </button>
+              <button id="autoSkipMatterBtn" class="py-2 px-3 border border-[var(--border)] bg-[var(--background)] hover:border-[var(--foreground)] font-medium cursor-pointer transition-colors">
+                仅留正文+文献
+              </button>
+            </div>
+            <form id="localIngest" class="inline-form text-xs">
+              <label class="sr-only" for="localSourcePath">工作区内底本路径</label>
+              <input class="field" id="localSourcePath" required placeholder="工作区内底本路径" />
+              <button class="utility-button" type="submit">打开</button>
+            </form>
+          </div>
+
+          <!-- Cost Instrument with Tweened Number -->
+          <div class="pt-5 border-t border-[var(--border)] space-y-3.5">
+            <div class="flex items-center justify-between text-xs">
+              <span class="font-mono uppercase tracking-wider text-[var(--muted-foreground)]">DRY-RUN / 离线预估</span>
+              <span class="font-mono text-[var(--muted-foreground)]">$0 估算</span>
+            </div>
+
+            <div class="grid grid-cols-3 border border-[var(--border)] divide-x divide-[var(--border)] bg-[var(--background)]" role="radiogroup">
+              <button data-preset="eco" class="preset-btn py-2 px-2.5 text-left cursor-pointer transition-colors duration-150">
+                <div class="text-xs font-semibold">Eco</div>
+                <div class="text-xs text-[var(--muted-foreground)]">经济速翻</div>
+              </button>
+              <button data-preset="balanced" class="preset-btn py-2 px-2.5 text-left cursor-pointer transition-colors duration-150">
+                <div class="text-xs font-semibold">Balanced</div>
+                <div class="text-xs text-[var(--muted-foreground)]">术语摘要</div>
+              </button>
+              <button data-preset="literary" class="preset-btn py-2 px-2.5 text-left cursor-pointer transition-colors duration-150">
+                <div class="text-xs font-semibold">Literary</div>
+                <div class="text-xs text-[var(--muted-foreground)]">双轮精修</div>
+              </button>
+            </div>
+
+            <div class="space-y-1.5 text-xs pt-1">
+              <div class="flex justify-between">
+                <span class="text-[var(--muted-foreground)]">待译规模</span>
+                <span id="estParas" class="font-mono tabular-nums">—</span>
+              </div>
+              <div class="flex justify-between">
+                <span class="text-[var(--muted-foreground)]">缓存命中 / 冷输入</span>
+                <span id="estTokens" class="font-mono tabular-nums">—</span>
+              </div>
+              <div class="flex justify-between items-baseline pt-2 border-t border-[var(--border)]">
+                <span class="font-medium">预估账单</span>
+                <span id="estUsd" class="font-mono text-lg font-bold tabular-nums text-[var(--primary)]">—</span>
+              </div>
+            </div>
+
+            <label class="flex items-center gap-2 text-xs">
+              <input id="translateReferences" type="checkbox" class="accent-[var(--primary)]" /> 翻译参考文献
+            </label>
+            <p id="estimateNote" class="text-xs text-[var(--warning)]" role="status"></p>
+            <button id="goStep2Btn" class="w-full py-2.5 bg-[var(--primary)] text-[var(--primary-foreground)] text-xs font-semibold tracking-wide hover:opacity-90 cursor-pointer transition-all">
+              确认范围并进入翻译台 →
+            </button>
+          </div>
+        </div>
+
+        <!-- Right Column (8/12) -->
+        <div class="lg:col-span-8 flex flex-col">
+          <div class="px-5 py-3.5 border-b border-[var(--border)] flex flex-wrap items-center justify-between gap-2 bg-[var(--background)]">
+            <div class="text-xs">
+              <span class="font-mono uppercase tracking-wider text-[var(--muted-foreground)] mr-2">INDEX / 章节选译矩阵</span>
+              <span class="text-[var(--muted-foreground)]">勾除章节即跳过，参考文献默认免译</span>
+            </div>
+            <div class="flex items-center gap-3 text-xs font-mono">
+              <button id="selectAllChBtn" class="hover:text-[var(--primary)] underline underline-offset-4 cursor-pointer transition-colors">全选</button>
+              <button id="selectCoreChBtn" class="hover:text-[var(--primary)] underline underline-offset-4 cursor-pointer transition-colors">仅核心章</button>
+            </div>
+          </div>
+
+          <div class="overflow-x-auto flex-1 max-h-[520px] scroll-thin">
+            <table class="w-full text-left border-collapse text-xs">
+              <thead class="sticky top-0 bg-[var(--card)] border-b border-[var(--border)] text-[var(--muted-foreground)] font-mono uppercase">
+                <tr>
+                  <th class="py-2.5 px-4 w-10">译</th>
+                  <th class="py-2.5 px-2 w-10">#</th>
+                  <th class="py-2.5 px-3">标题</th>
+                  <th class="py-2.5 px-3">页码</th>
+                  <th class="py-2.5 px-3 text-right">段数</th>
+                  <th class="py-2.5 px-4">解析特征</th>
+                </tr>
+              </thead>
+              <tbody id="chapterTableBody" class="divide-y divide-[var(--border)]"></tbody>
+            </table>
+          </div>
+        </div>
+
+      </div>
+    </section>
+
+    <!-- ==================== STEP 2: TRANSLATION & GLOSSARY BENCH ==================== -->
+    <section id="panel-step-2" class="step-panel hidden">
+      <div class="border border-[var(--border)] bg-[var(--card)]">
+
+        <div class="px-5 py-3.5 border-b border-[var(--border)] bg-[var(--background)] flex flex-wrap items-center justify-between gap-4">
+          <div class="flex flex-wrap items-center gap-5 text-xs">
+            <label class="flex items-center gap-2.5">
+              <span class="font-mono uppercase text-[var(--muted-foreground)]">CONCURRENCY</span>
+              <input id="concurrencyRange" type="range" min="1" max="32" value="3" class="accent-[var(--primary)] w-24 cursor-pointer" />
+              <span id="concurrencyReadout" class="font-mono tabular-nums font-bold w-4">3</span>
+            </label>
+            <span class="h-4 w-px bg-[var(--border)]"></span>
+            <label class="flex items-center gap-2">
+              <span class="font-mono uppercase text-[var(--muted-foreground)]">BUDGET CAP $</span>
+              <input id="maxCostInput" type="number" step="any" min="0" placeholder="—" class="w-16 px-2 py-1 border border-[var(--border)] bg-[var(--card)] font-mono tabular-nums text-xs" />
+            </label>
+            <span class="h-4 w-px bg-[var(--border)]"></span>
+            <label class="flex items-center gap-1.5 cursor-pointer">
+              <input id="pauseForGlossary" type="checkbox" checked class="accent-[var(--primary)]" />
+              <span>术语审定后批翻</span>
+            </label>
+          </div>
+
+          <div class="flex flex-wrap items-center gap-2">
+            <button id="prepBtn" class="utility-button">抽取术语与风格</button>
+            <button id="cancelJobBtn" class="utility-button hidden">优雅停止</button>
+            <button id="runTranslateBtn" class="px-4 py-1.5 bg-[var(--primary)] text-[var(--primary-foreground)] text-xs font-semibold cursor-pointer hover:opacity-90 transition-all">
+              ▶ 启动批翻
+            </button>
+            <button id="goStep3Btn" class="px-3 py-1.5 border border-[var(--border)] bg-[var(--card)] hover:border-[var(--foreground)] text-xs font-medium cursor-pointer transition-colors">
+              进入校样台 →
+            </button>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-1 lg:grid-cols-12">
+          <!-- Left (7/12): Editable Glossary Sheet -->
+          <div class="lg:col-span-7 border-b lg:border-b-0 lg:border-r border-[var(--border)] flex flex-col">
+            <div class="px-5 py-3 border-b border-[var(--border)] flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <span class="font-mono text-xs uppercase tracking-wider text-[var(--muted-foreground)]">GLOSSARY / 术语一致性审定表</span>
+                <p class="text-xs text-[var(--muted-foreground)] mt-0.5">编辑定译并核准后，可用于本书后续翻译。</p>
+              </div>
+              <div class="flex items-center gap-2">
+                <input id="glossarySearch" type="text" placeholder="过滤术语..." class="px-2.5 py-1 border border-[var(--border)] bg-[var(--background)] text-xs w-32 focus:outline-none focus:border-[var(--primary)] transition-colors" />
+                <button id="approveAllGlossaryBtn" class="px-2.5 py-1 border border-[var(--border)] bg-[var(--background)] hover:border-[var(--foreground)] text-xs font-medium cursor-pointer transition-colors">
+                  全部批准
+                </button>
+              </div>
+            </div>
+
+            <details id="styleCard" class="glossary-form text-xs hidden">
+              <summary class="font-medium">本书风格卡</summary>
+              <dl id="styleCardValues" class="style-card-values mt-0.5"></dl>
+            </details>
+            <form id="addTermForm" class="inline-form glossary-form text-xs">
+              <input id="termSource" aria-label="新增源词" class="field" required placeholder="源词" />
+              <input id="termTarget" aria-label="新增定译" class="field" required placeholder="定译" />
+              <button class="utility-button" type="submit">新增术语</button>
+            </form>
+            <div class="overflow-y-auto max-h-[420px] scroll-thin">
+              <table class="w-full text-left border-collapse text-xs">
+                <thead class="sticky top-0 bg-[var(--background)] border-b border-[var(--border)] text-[var(--muted-foreground)] font-mono uppercase">
+                  <tr>
+                    <th class="py-2 px-4 w-12">核准</th>
+                    <th class="py-2 px-3">源文专名</th>
+                    <th class="py-2 px-3">中文定译（可编辑）</th>
+                    <th class="py-2 px-4">语境出处</th>
+                  </tr>
+                </thead>
+                <tbody id="glossaryTableBody" class="divide-y divide-[var(--border)]"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- Right (5/12): Precision Telemetry + Live Worker Lanes -->
+          <div class="lg:col-span-5 p-5 flex flex-col justify-between space-y-4">
+            <div class="space-y-4">
+              <div class="flex items-center justify-between border-b border-[var(--border)] pb-2.5">
+                <span class="font-mono text-xs uppercase tracking-wider text-[var(--muted-foreground)]">TELEMETRY / 调度遥测</span>
+                <span id="runStatusBadge" class="font-mono text-xs text-[var(--success)] font-semibold">就绪</span>
+              </div>
+
+              <!-- Live Worker Channels (Tactile feedback matching concurrency slider) -->
+              <div class="space-y-1.5">
+                <div class="flex justify-between text-xs font-mono text-[var(--muted-foreground)]">
+                  <span>WORKER LANES</span>
+                  <span id="workerLanesLabel">—</span>
+                </div>
+                <div id="workerLanesGrid" class="grid grid-cols-5 gap-1.5"></div>
+              </div>
+
+              <div class="space-y-1.5">
+                <div class="flex justify-between text-xs font-mono tabular-nums">
+                  <span id="progressLabel" class="text-[var(--muted-foreground)]">—</span>
+                  <span id="progressPct" class="font-semibold">0%</span>
+                </div>
+                <div class="h-1.5 bg-[var(--background)] border border-[var(--border)] overflow-hidden" role="progressbar" aria-label="任务进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+                  <div id="progressBar" class="h-full bg-[var(--primary)] transition-all duration-300 ease-out" style="width: 0%"></div>
+                </div>
+              </div>
+
+              <div class="grid grid-cols-2 border border-[var(--border)] divide-x divide-[var(--border)] bg-[var(--background)]">
+                <div class="p-3">
+                  <div class="text-xs text-[var(--muted-foreground)]">缓存命中率</div>
+                  <div id="liveCacheHit" class="font-mono text-lg font-bold tabular-nums mt-0.5 text-[var(--success)]">—</div>
+                </div>
+                <div class="p-3">
+                  <div class="text-xs text-[var(--muted-foreground)]">本批实付</div>
+                  <div id="liveCostUsd" class="font-mono text-lg font-bold tabular-nums mt-0.5">—</div>
+                </div>
+              </div>
+
+              <div class="space-y-1.5">
+                <div class="text-xs font-mono uppercase tracking-wider text-[var(--muted-foreground)]">EXECUTION LOG</div>
+                <div id="runLogBox" class="border border-[var(--border)] bg-[var(--background)] p-3 font-mono text-xs space-y-1.5 max-h-36 overflow-y-auto scroll-thin text-[var(--code-foreground)]">                </div>
+              </div>
+            </div>
+
+            <div id="jobError" role="alert" class="hidden border-l-2 border-[var(--warning)] pl-3 text-xs text-[var(--warning)] leading-relaxed"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== STEP 3: GALLEY PROOF AUDIT & PUBLISHING PRESS ==================== -->
+    <section id="panel-step-3" class="step-panel hidden">
+      <div class="grid grid-cols-1 lg:grid-cols-12 border border-[var(--border)] bg-[var(--card)]">
+
+        <!-- Left (7/12): Collapsible Galley Audit Items -->
+        <div class="lg:col-span-7 border-b lg:border-b-0 lg:border-r border-[var(--border)] flex flex-col">
+          <div class="px-5 py-3.5 border-b border-[var(--border)] bg-[var(--background)] space-y-3">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <span class="font-mono text-xs uppercase tracking-wider text-[var(--muted-foreground)]">GALLEY AUDIT / 零 AI 校样检查</span>
+                <p class="text-xs text-[var(--muted-foreground)] mt-0.5">按规则筛选问题，编辑段落或将其送回待译队列。</p>
+              </div>
+              <div class="flex flex-wrap gap-2">
+                <button id="requeueRuleBtn" class="utility-button">重排当前规则</button>
+                <button id="requeueSelectedBtn" class="px-3.5 py-1.5 bg-[var(--primary)] text-[var(--primary-foreground)] text-xs font-semibold hover:opacity-90 cursor-pointer transition-all">
+                  重排已选段落
+                </button>
+              </div>
+            </div>
+
+            <div class="flex flex-wrap gap-2 text-xs font-mono" id="auditFilterBar">
+
+            </div>
+          </div>
+
+          <div class="proof-picker">
+            <label class="sr-only" for="proofChapter">校样章节</label>
+            <select id="proofChapter" class="field"><option value="">浏览全要素校样</option></select>
+            <label class="sr-only" for="proofParagraph">校样段落</label>
+            <select id="proofParagraph" class="field" disabled><option value="">选择段落</option></select>
+          </div>
+          <div id="proofEditor" class="hidden proof-editor"></div>
+          <div id="auditCardsList" class="divide-y divide-[var(--border)] max-h-[470px] overflow-y-auto scroll-thin"></div>
+        </div>
+
+        <!-- Right (5/12): Press & Specimen Preview with Compile Ink Sweep -->
+        <div class="lg:col-span-5 p-5 flex flex-col justify-between space-y-5">
+          <div class="space-y-4">
+            <div class="font-mono text-xs uppercase tracking-wider text-[var(--muted-foreground)] border-b border-[var(--border)] pb-2.5">
+              PRESS / 排版与成书出口
+            </div>
+
+            <div class="grid grid-cols-3 border border-[var(--border)] divide-x divide-[var(--border)] bg-[var(--background)] text-xs">
+              <button data-fmt="pdf-mono" class="fmt-btn py-2 px-2 text-center cursor-pointer font-medium transition-colors">A5 中文 PDF</button>
+              <button data-fmt="pdf-bi" class="fmt-btn py-2 px-2 text-center cursor-pointer font-medium transition-colors">A5 双语 PDF</button>
+              <button data-fmt="epub" class="fmt-btn py-2 px-2 text-center cursor-pointer font-medium transition-colors">EPUB 3</button>
+            </div>
+            <div class="grid grid-cols-2 border border-[var(--border)] divide-x divide-[var(--border)] bg-[var(--background)] text-xs">
+              <button data-fmt="typst" class="fmt-btn py-2 px-2 text-center cursor-pointer font-medium transition-colors">Typst</button>
+              <button data-fmt="markdown" class="fmt-btn py-2 px-2 text-center cursor-pointer font-medium transition-colors">Markdown</button>
+            </div>
+
+            <div class="border border-[var(--border)] bg-[var(--background)] p-3.5 space-y-2.5 text-xs">
+              <div class="flex items-center justify-between">
+                <label class="flex items-center gap-2 cursor-pointer">
+                  <input id="optToc" type="checkbox" checked class="accent-[var(--primary)]" />
+                  <span>书前目录页（--toc）</span>
+                </label>
+                <span id="typstStatus" class="font-mono text-[var(--muted-foreground)]"></span>
+              </div>
+              <div class="flex items-center justify-between gap-2">
+                <span class="text-[var(--muted-foreground)]">西文混排字体</span>
+                <select id="optLatinFont" class="px-2 py-1 border border-[var(--border)] bg-[var(--card)] text-xs">
+                  <option value="">排版默认</option>
+                  <option value="Georgia">Georgia</option>
+                  <option value="Source Serif 4">Source Serif 4</option>
+                  <option value="Libertinus Serif">Libertinus Serif</option>
+                </select>
+              </div>
+              <div class="flex items-center justify-between pt-2 border-t border-[var(--border)] text-[var(--muted-foreground)]">
+                <span>本地字体环境</span>
+                <span id="fontStatus" class="font-mono text-[var(--success)]"></span>
+              </div>
+              <label class="flex items-center gap-2 cursor-pointer">
+                <input id="optPartial" type="checkbox" class="accent-[var(--primary)]" /> 允许导出未完成章节
+              </label>
+              <label class="flex items-center gap-2 cursor-pointer">
+                <input id="optSelected" type="checkbox" class="accent-[var(--primary)]" /> 仅导出已勾选章节
+              </label>
+            </div>
+
+            <!-- Editorial A5 Page Specimen with Press Sweep Layer -->
+            <div class="relative overflow-hidden border border-[var(--border)] bg-[var(--background)] p-5 space-y-3">
+              <div id="pressSweepOverlay" class="hidden pointer-events-none absolute inset-y-0 left-0 w-1/2 press-sweep-gradient"></div>
+              <div class="flex items-center justify-between text-xs text-[var(--muted-foreground)] border-b border-[var(--border)] pb-1.5">
+                <span id="previewRunningHeader" class="truncate max-w-[210px]"></span>
+                <span class="font-mono">A5</span>
+              </div>
+              <div class="proof-serif space-y-2.5 pt-1">
+                <div id="previewTitle" class="text-sm font-bold text-center tracking-wide"></div>
+                <p id="previewText" class="text-xs leading-[1.8] indent-4">选择段落时显示文字样张。</p>
+              </div>
+            </div>
+          </div>
+
+          <div class="space-y-2">
+            <button id="exportBookBtn" class="w-full py-2.5 bg-[var(--primary)] text-[var(--primary-foreground)] text-xs font-semibold tracking-wide hover:opacity-90 cursor-pointer transition-all">
+              编译并下载成书
+            </button>
+            <div id="exportToast" class="hidden text-center font-mono text-xs text-[var(--success)] log-entry-in"></div>
+          </div>
+        </div>
+
+      </div>
+    </section>
+
+  </main>
+
+  <!-- ==================== SETTINGS MODAL ==================== -->
+  <div id="settingsModal" class="hidden fixed inset-0 z-50 bg-black/50 flex justify-end">
+    <div id="settingsDialog" class="modal-enter settings-drawer w-full max-w-xl border border-[var(--border)] bg-[var(--card)] overflow-hidden" role="dialog" aria-modal="true" aria-labelledby="settingsHeading">
+      <div class="px-5 py-3.5 border-b border-[var(--border)] bg-[var(--background)] flex items-center justify-between">
+        <span id="settingsHeading" class="font-mono text-xs uppercase tracking-wider font-semibold">SYSTEM CONFIG / 接口、OCR 与本地排版环境</span>
+        <button id="closeSettingsBtn" class="text-xs px-2 py-1 border border-[var(--border)] hover:border-[var(--foreground)] cursor-pointer transition-colors">关闭</button>
+      </div>
+
+      <div class="p-5 space-y-5 text-xs max-h-[75vh] overflow-y-auto scroll-thin">
+        <div class="space-y-2.5">
+          <div class="font-semibold">1. 翻译大模型接口（兼容云端及本地无鉴权模型）</div>
+          <div class="grid grid-cols-5 border border-[var(--border)] divide-x divide-[var(--border)] bg-[var(--background)]">
+            <button data-prov="deepseek" class="prov-btn py-1.5 cursor-pointer transition-colors">DeepSeek</button>
+            <button data-prov="openai" class="prov-btn py-1.5 cursor-pointer transition-colors">OpenAI</button>
+            <button data-prov="anthropic" class="prov-btn py-1.5 cursor-pointer transition-colors">Claude 原生</button>
+            <button data-prov="gemini" class="prov-btn py-1.5 cursor-pointer transition-colors">Gemini</button>
+            <button data-prov="ollama" class="prov-btn py-1.5 cursor-pointer transition-colors">Ollama 本地</button>
+          </div>
+          <div class="grid grid-cols-2 gap-3 pt-1">
+            <label class="space-y-1">
+              <span class="text-[var(--muted-foreground)] font-mono">BASE URL</span>
+              <input id="cfgBaseUrl" type="text" class="w-full px-2.5 py-1.5 border border-[var(--border)] bg-[var(--background)] font-mono text-xs" />
+            </label>
+            <label class="space-y-1">
+              <span class="text-[var(--muted-foreground)] font-mono">API KEY（本地可留空）</span>
+              <input id="cfgApiKey" type="password" autocomplete="new-password" class="w-full px-2.5 py-1.5 border border-[var(--border)] bg-[var(--background)] font-mono text-xs" />
+            </label>
+          </div>
+          <div class="grid grid-cols-2 gap-3">
+            <label class="space-y-1"><span class="config-label">FAST MODEL</span><input id="cfgFastModel" class="field" /></label>
+            <label class="space-y-1"><span class="config-label">SMART MODEL</span><input id="cfgSmartModel" class="field" /></label>
+          </div>
+          <label class="text-[var(--muted-foreground)]"><input id="forgetKey" type="checkbox" /> 清除翻译会话密钥</label>
+          <div id="providerHint" class="text-[var(--muted-foreground)] border-l-2 border-[var(--primary)] pl-2.5"></div>
+        </div>
+
+        <div class="space-y-2 pt-4 border-t border-[var(--border)]">
+          <div class="font-semibold">2. 扫描件 OCR 协议驱动</div>
+          <div class="grid grid-cols-2 gap-3">
+            <label class="space-y-1">
+              <span class="text-[var(--muted-foreground)] font-mono">API STYLE</span>
+              <select id="cfgOcrStyle" class="w-full px-2.5 py-1.5 border border-[var(--border)] bg-[var(--background)] text-xs">
+                <option value="deepseek-tools">DeepSeek Tools</option>
+                <option value="mistral-ocr">Mistral OCR</option>
+                <option value="openai-vision">OpenAI Vision</option>
+              </select>
+            </label>
+            <label class="space-y-1">
+              <span class="config-label" id="ocrKeyLabel">OCR API KEY</span>
+              <input id="cfgOcrKey" type="password" autocomplete="new-password" class="field" />
+            </label>
+            <label class="space-y-1"><span class="config-label">OCR BASE URL</span><input id="cfgOcrUrl" class="field" /></label>
+            <label class="space-y-1"><span class="config-label">OCR MODEL</span><input id="cfgOcrModel" class="field" /></label>
+            <label class="space-y-1"><span class="config-label">OCR PURPOSE</span><input id="cfgOcrPurpose" class="field" /></label>
+            <label class="space-y-1"><span class="config-label">TIMEOUT (s)</span><input id="cfgTimeout" type="number" min="1" max="3600" class="field" /></label>
+          </div>
+          <label class="text-[var(--muted-foreground)]"><input id="forgetOcrKey" type="checkbox" /> 清除 OCR 会话密钥</label>
+          <p id="keySourceList" class="key-source-list"></p>
+        </div>
+
+        <div class="space-y-2 pt-4 border-t border-[var(--border)]">
+          <div class="font-semibold">3. 本地 Typst 与字体目录（自动记忆）</div>
+          <label class="space-y-1"><span class="config-label">TYPST</span><input id="cfgTypst" class="field" placeholder="留空以自动探测 PATH" /></label>
+          <label class="space-y-1"><span class="config-label">FONT PATHS</span><textarea id="cfgFonts" class="field" rows="2" placeholder="每行一个目录"></textarea></label>
+        </div>
+      </div>
+
+      <div class="settings-footer px-5 py-3 border-t border-[var(--border)] bg-[var(--background)] flex justify-end">
+        <p id="settingsStatus" class="text-xs text-[var(--warning)]" role="status"></p>
+        <button id="saveSettingsBtn" class="px-4 py-1.5 bg-[var(--primary)] text-[var(--primary-foreground)] text-xs font-semibold cursor-pointer">
+          保存配置
+        </button>
+      </div>
+    </div>
+  </div>
+
+</body>
+</html>

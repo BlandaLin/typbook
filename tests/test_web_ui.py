@@ -1,0 +1,489 @@
+import builtins
+import json
+import sys
+from contextlib import nullcontext
+from hashlib import sha256
+from io import BytesIO
+from threading import Event
+from xml.etree import ElementTree as ET
+from zipfile import ZIP_STORED, ZipFile
+
+import pymupdf
+import pytest
+from fastapi.testclient import TestClient
+from typer.testing import CliRunner
+
+from typbook.cli.main import app as cli
+from typbook.ocr.client import OCRPageResult
+from typbook.translator.client import FatalLLMError, LLMResponse
+from typbook.web import job_workers
+from typbook.web.app import create_app
+
+TOKEN = "local-test-session"
+AUTH = {"X-Typbook-Token": TOKEN}
+ENV_KEY = "test-key-001"
+SESSION_KEY = "dummy-token-xyz"
+OCR_KEY = "dummy-ocr-token"
+
+
+@pytest.fixture
+def workbench(tmp_path):
+    workspace = tmp_path / "workspace"
+    config_path = tmp_path / "preferences.json"
+    environ = {"DEEPSEEK_API_KEY": ENV_KEY}
+    app = create_app(
+        workspace=workspace, config_path=config_path, session_token=TOKEN, environ=environ,
+    )
+    with TestClient(app) as client:
+        yield client, workspace, config_path
+
+
+def test_web_authorization_and_session_only_keys(workbench):
+    client, workspace, config_path = workbench
+    assert client.get("/api/books").status_code == 403
+    for headers in (
+        {"Host": "untrusted.example"},
+        {"Origin": "https://untrusted.example"},
+        {"Host": "localhost:8765", "Origin": "http://localhost:8766"},
+    ):
+        assert client.get("/api/books", headers=AUTH | headers).status_code == 403
+    same_origin = {"Host": "localhost:8765", "Origin": "http://localhost:8765"}
+    assert client.get("/api/books", headers=AUTH | same_origin).status_code == 200
+
+    initial = client.get("/api/config", headers=AUTH).json()
+    assert initial["key_sources"]["DEEPSEEK_API_KEY"] == "env"
+    response = client.patch("/api/config", headers=AUTH, json={
+        "provider": "deepseek", "concurrency": 2, "typst_path": "typst",
+        "api_key": SESSION_KEY, "ocr_api_key": OCR_KEY,
+    })
+    assert response.status_code == 200, response.text
+    configured = client.get("/api/config", headers=AUTH)
+    assert configured.json()["api_key_source"] == configured.json()["ocr_api_key_source"] == "session"
+    assert configured.json()["concurrency"] == 2
+    saved = config_path.read_text(encoding="utf-8")
+    assert json.loads(saved)["typst_path"] == "typst"
+    for secret in (ENV_KEY, SESSION_KEY, OCR_KEY):
+        assert all(secret not in data for data in (json.dumps(initial), response.text, configured.text, saved))
+    assert "api_key" not in saved
+
+    restarted = create_app(workspace=workspace, config_path=config_path, session_token=TOKEN, environ={})
+    with TestClient(restarted) as fresh:
+        stored = fresh.get("/api/config", headers=AUTH).json()
+        assert stored["concurrency"] == 2
+        assert stored["api_key_source"] == stored["ocr_api_key_source"] == "unset"
+
+
+def test_web_static_resources_and_cookie_bootstrap(workbench):
+    client, _, _ = workbench
+    denied = client.get("/?token=incorrect")
+    assert denied.status_code == 403
+    activated = client.get("/", params={"token": TOKEN})
+    assert activated.status_code == 200, activated.text
+    cookie = next(
+        response.headers["set-cookie"]
+        for response in [*activated.history, activated]
+        if "set-cookie" in response.headers
+    )
+    assert "httponly" in cookie.lower() and "samesite=strict" in cookie.lower()
+    assert client.get("/").status_code == client.get("/api/config").status_code == 200
+    html = activated.text
+    for label in ("建书与预算", "翻译与术语", "校样与出书", "SYSTEM CONFIG"):
+        assert label in html
+    for resource in ("styles.css", "app.js"):
+        path = f"/static/{resource}"
+        assert path in html
+        asset = client.get(path)
+        assert asset.status_code == 200 and len(asset.content) > 200
+    css = client.get("/static/styles.css").text
+    for token in ("tabular-nums", ".leak-highlight", "color-mix(", "prefers-reduced-motion"):
+        assert token in css
+
+
+@pytest.fixture
+def illustrated_book(workbench):
+    client, _, _ = workbench
+    pixels = bytes(channel for y in range(48) for x in range(90) for channel in (2 * x, 5 * y, 130))
+    photo = pymupdf.Pixmap(pymupdf.csRGB, 90, 48, pixels, False)
+    with pymupdf.open() as document:
+        document.set_metadata({"title": "Coastal Survey", "author": "Sample Cartographer"})
+        for index, title in enumerate(("Chapter 1. Estuary", "Chapter 2. Breakwater"), 1):
+            page = document.new_page(width=460, height=680)
+            page.insert_text((42, 70), title, fontsize=19, fontname="hebo")
+            page.insert_text((42, 108), "The coastal survey was conducted in 1964.", fontsize=12)
+            page.insert_text(
+                (42, 130), f"Field team {index} recorded current directions from a moored boat.",
+                fontsize=12,
+            )
+            if index == 1:
+                page.insert_image(pymupdf.Rect(77, 160, 347, 304), pixmap=photo)
+                page.insert_text((90, 325), "Figure 1. Estuary at low tide in 1964.", fontsize=10)
+                page.insert_text((93, 388), "Table 1. Tide readings.", fontsize=10)
+                draw_table(page)
+        pdf = document.tobytes()
+    response = client.post(
+        "/api/books/ingest", headers=AUTH, files={"file": ("survey.pdf", pdf, "application/pdf")},
+    )
+    assert response.is_success, response.text
+    result = response.json()
+    assert result["source_type"] == "native_pdf"
+    return f"/api/books/{result['book_id']}"
+
+
+def draw_table(page):
+    x, y, width, height = 91, 395, 56, 26
+    for index in range(4):
+        page.draw_line((x, y + index * height), (x + 3 * width, y + index * height), width=0.5)
+        page.draw_line((x + index * width, y), (x + index * width, y + 3 * height), width=0.5)
+    cells = (("Harbor", "Morning", "Night"), ("North", "45", "78"), ("South", "50", "81"))
+    for row_index, row in enumerate(cells):
+        for column, value in enumerate(row):
+            page.insert_text((x + column * width + 4, y + row_index * height + 18), value, fontsize=9)
+
+
+def data_frames(response):
+    assert response.status_code == 200, response.text
+    assert response.headers["content-type"].startswith("text/event-stream")
+    return [json.loads(line[6:]) for line in response.iter_lines() if line.startswith("data: ")]
+
+
+class FakeTranslator:
+    def __init__(self, entered, release, *, block_title=True):
+        self.entered = entered
+        self.release = release
+        self.block_title = block_title
+
+    @staticmethod
+    def translation(source):
+        if source.startswith("Figure 1."):
+            return "河口低潮照片。"
+        if source.startswith("The coastal survey"):
+            return "1964年测量了 estuary 的水流。"
+        return "河口调查"
+
+    def chat(self, messages, *, model):
+        prompt = messages[-1].content
+        if self.block_title or "<p id=" in prompt or "\n原文\n" in prompt:
+            self.entered.set()
+            assert self.release.wait(10), "The test never released the offline translation worker"
+        if "输入单元格\n" in prompt:
+            nodes = ET.fromstring("<grid>" + prompt.split("输入单元格\n", 1)[1] + "</grid>")
+            for cell in nodes:
+                cell.text = "测量"
+        elif "<p id=" in prompt:
+            nodes = ET.fromstring("<batch>" + prompt[prompt.index("<p id="):] + "</batch>")
+            for paragraph in nodes:
+                paragraph.text = self.translation(paragraph.text)
+        else:
+            source = prompt.split("\n原文\n", 1)[-1]
+            return LLMResponse(self.translation(source), model, 20, 8, 12, 6)
+        content = "\n".join(ET.tostring(node, encoding="unicode") for node in nodes)
+        return LLMResponse(content, model, 20, 8, 12, 6)
+
+
+def test_web_native_assets_budget_translation_and_proof(workbench, illustrated_book, monkeypatch):
+    client, _, _ = workbench
+    book_url = illustrated_book
+
+    def get(suffix):
+        response = client.get(book_url + suffix, headers=AUTH)
+        assert response.is_success, response.text
+        return response.json()
+
+    def post(suffix, payload):
+        response = client.post(book_url + suffix, headers=AUTH, json=payload)
+        assert response.is_success, response.text
+        return response.json()
+
+    library, = client.get("/api/books", headers=AUTH).json()["books"]
+    assert library["title"] == "Coastal Survey" and library["author"] == "Sample Cartographer"
+    chapters = get("/chapters")
+    assert (chapters["assets"]["figures"], chapters["assets"]["tables"]) == (1, 1)
+    first, second = chapters["chapters"]
+    assert first["figure"] == first["table"] == 1 and first["para_ids"]
+    rows = get(f"/paragraphs?chapter={first['seq_index']}")["paragraphs"]
+    figure, = (row for row in rows if row["role"] == "figure")
+    table, = (row for row in rows if row["role"] == "table")
+    body, = (row for row in rows if row["role"] == "body")
+
+    image_url = f"{book_url}/assets/{figure['asset_sha256']}"
+    assert client.get(image_url).status_code == 403
+    asset = client.get(image_url, params={"token": TOKEN})
+    assert asset.status_code == 200
+    assert asset.headers["content-type"] in {"image/jpeg", "image/png"}
+    assert asset.headers["cache-control"] == "private, max-age=3600"
+    assert sha256(asset.content).hexdigest() == figure["asset_sha256"]
+    assert pymupdf.Pixmap(asset.content).width > 0
+    assert client.get(f"{book_url}/assets/{'0' * 64}", headers=AUTH).status_code == 404
+
+    initial_budget = post("/estimate", {"preset": "eco"})
+    assert initial_budget["offline"]
+    skipped = post("/chapters/skip", {"chapters": [second["seq_index"]], "skipped": True})
+    assert skipped["chapters"][1]["skipped"]
+    reduced_budget = post("/estimate", {"preset": "eco"})
+    assert 0 < float(reduced_budget["estimates"][0]["cost_usd"]) < float(
+        initial_budget["estimates"][0]["cost_usd"]
+    )
+    presets = post("/estimate", {})
+    assert {entry["preset"] for entry in presets["estimates"]} == {"eco", "balanced", "literary"}
+    unpriced = post("/estimate", {"preset": "eco", "fast_model": "offline-model"})
+    assert unpriced["unpriced_models"] == ["offline-model"]
+
+    term = post("/glossary", {"term_src": "breakwater", "term_tgt": "堤坝"})
+    revised = client.patch(
+        f"{book_url}/glossary/{term['id']}", headers=AUTH, json={"term_tgt": "防波堤"},
+    )
+    assert revised.is_success and revised.json()["term_tgt"] == "防波堤"
+    assert post("/glossary/approve-all", {})["approved_count"] == 1
+    assert get("/glossary")["terms"][0]["approved"]
+
+    entered, release = Event(), Event()
+    monkeypatch.setattr(
+        job_workers, "make_translation_client", lambda *args: nullcontext(FakeTranslator(entered, release)),
+    )
+    job = post("/translate", {"preset": "eco", "concurrency": 2})
+    job_url = f"/api/jobs/{job['job_id']}"
+    try:
+        assert entered.wait(10)
+        running = client.get(job_url, headers=AUTH).json()
+        assert running["state"] == "running"
+        assert [lane["id"] for lane in running["lanes"]] == ["W1", "W2"]
+        assert any(lane["active"] for lane in running["lanes"])
+        assert client.post(book_url + "/translate", headers=AUTH, json={"preset": "eco"}).status_code == 409
+    finally:
+        release.set()
+    events = data_frames(client.get(job_url + "/events", params={"token": TOKEN}))
+    assert events[-1]["state"] == "succeeded", events[-1]
+    finished = client.get(job_url, headers=AUTH).json()
+    assert finished["progress"]["completed"] == finished["progress"]["total"] > 0
+    assert finished["cache_hit_rate"] == pytest.approx(0.4)
+    assert float(finished["cost_usd"]) > 0
+    assert get("/status")["translated_count"] >= 3
+
+    report = get("/audit")
+    leak = "untranslated_or_english_leak"
+    mismatch = "number_year_mismatch"
+    assert {issue["paragraph_id"] for issue in report["by_code"][leak]} == {body["id"]}
+    assert {issue["paragraph_id"] for issue in report["by_code"][mismatch]} == {figure["id"]}
+    assert report["by_code"][mismatch][0]["asset_sha256"] == figure["asset_sha256"]
+
+    figure_url = f"/paragraphs/{figure['id']}"
+    edited = client.patch(book_url + figure_url, headers=AUTH, json={"translation": "改订河口低潮图。"})
+    assert edited.is_success, edited.text
+    assert get(figure_url)["text_final"] == "改订河口低潮图。"
+    table_url = f"/paragraphs/{table['id']}"
+    table_patch = {
+        "caption": "潮汐读数", "headers": ["港口", "清晨", "夜间"],
+        "rows": [["北部", "45", "78"], ["南部", "50", "81"]],
+    }
+    table_edit = client.patch(book_url + table_url, headers=AUTH, json={"table": table_patch})
+    assert table_edit.is_success, table_edit.text
+    assert json.loads(get(table_url)["meta_json"])["translated"] == table_patch
+    assert post("/requeue", {"codes": [leak]})["paragraph_ids"] == [body["id"]]
+    assert get(f"/paragraphs/{body['id']}")["status"] == "pending"
+    assert get(figure_url)["text_final"] == "改订河口低潮图。"
+
+    epub = post("/render", {"format": "epub", "allow_partial": True, "toc": True})
+    download = client.get(epub["download_url"], headers=AUTH)
+    assert download.is_success, download.text
+    with ZipFile(BytesIO(download.content)) as archive:
+        first_file = archive.infolist()[0]
+        assert first_file.filename == "mimetype" and first_file.compress_type == ZIP_STORED
+        assert archive.read("mimetype") == b"application/epub+zip"
+        documents = [name for name in archive.namelist() if name.endswith((".xhtml", ".xml", ".opf"))]
+        assert len(documents) >= 4
+        for name in documents:
+            ET.fromstring(archive.read(name))
+        assert any(name.endswith((".jpg", ".png", ".jpeg")) for name in archive.namelist())
+
+    typst = post("/render", {"format": "typst", "allow_partial": True})
+    download = client.get(typst["download_url"], headers=AUTH)
+    assert download.is_success, download.text
+    with ZipFile(BytesIO(download.content)) as archive:
+        sources = [name for name in archive.namelist() if name.endswith(".typ")]
+        assert len(sources) >= 2
+        assert any("改订河口低潮图" in archive.read(name).decode() for name in sources)
+
+
+def test_web_cancel_saves_inflight_translation(workbench, illustrated_book, monkeypatch):
+    client, _, _ = workbench
+    entered, release = Event(), Event()
+    translator = FakeTranslator(entered, release, block_title=False)
+    monkeypatch.setattr(job_workers, "make_translation_client", lambda *args: nullcontext(translator))
+    response = client.post(
+        illustrated_book + "/translate", headers=AUTH, json={"preset": "eco", "concurrency": 1},
+    )
+    assert response.status_code == 202, response.text
+    url = f"/api/jobs/{response.json()['job_id']}"
+    try:
+        assert entered.wait(10)
+        cancelled = client.post(url + "/cancel", headers=AUTH)
+        assert cancelled.is_success and cancelled.json()["cancel_requested"]
+    finally:
+        release.set()
+    result = data_frames(client.get(url + "/events", headers=AUTH))[-1]
+    assert result["state"] == "cancelled" and result["progress"]["completed"] > 0
+    assert not any(lane["active"] for lane in result["lanes"])
+    status = client.get(illustrated_book + "/status", headers=AUTH).json()
+    assert status["translated_count"] > 0 and status["counts"]["pending"] > 0
+
+
+def test_web_auth_failure_summary_omits_provider_detail(workbench, illustrated_book, monkeypatch):
+    client, _, _ = workbench
+
+    class Rejected:
+        def chat(self, messages, *, model):
+            raise FatalLLMError(401, "https://provider.example/v1", f"Rejected {ENV_KEY}")
+
+    monkeypatch.setattr(job_workers, "make_translation_client", lambda *args: nullcontext(Rejected()))
+    response = client.post(illustrated_book + "/translate", headers=AUTH, json={"preset": "eco"})
+    assert response.status_code == 202, response.text
+    events = client.get(f"/api/jobs/{response.json()['job_id']}/events", headers=AUTH)
+    state = data_frames(events)[-1]
+    assert state["state"] == "failed" and state["error"]["status"] == 401
+    assert ENV_KEY not in events.text and "provider.example" not in events.text
+
+
+def test_web_prep_exposes_candidates_before_approval_gated_translation(
+    workbench, illustrated_book, monkeypatch,
+):
+    client, _, _ = workbench
+    prompts = []
+
+    class PreparatoryModel:
+        def chat(self, messages, *, model):
+            prompts.append(messages[-1].content)
+            payload = {
+                "translated_title": "海岸调查",
+                "profile": {"genre": "field survey"},
+                "terms": [{"term_src": "estuary", "term_tgt": "河口"}],
+            }
+            return LLMResponse(json.dumps(payload), model, 20, 0, 20, 6)
+
+    monkeypatch.setattr(job_workers, "make_translation_client", lambda *args: PreparatoryModel())
+
+    def complete(action, options):
+        response = client.post(illustrated_book + action, headers=AUTH, json=options)
+        assert response.status_code == 202, response.text
+        return data_frames(client.get(f"/api/jobs/{response.json()['job_id']}/events", headers=AUTH))[-1]
+
+    prepared = complete("/prep", {})
+    assert prepared["state"] == "succeeded" and len(prompts) == 1
+    status = client.get(illustrated_book + "/status", headers=AUTH).json()
+    assert status["prepared"] and status["translated_count"] == 0
+    term, = client.get(illustrated_book + "/glossary", headers=AUTH).json()["terms"]
+    assert term["term_tgt"] == "河口" and not term["approved"]
+    gated = complete("/translate", {"preset": "balanced", "require_approved_glossary": True})
+    assert gated["state"] == "failed" and gated["error"]["code"] == "glossary_unapproved"
+    assert len(prompts) == 1
+
+
+def test_web_scanned_pdf_promotes_to_ocr_book(workbench, monkeypatch):
+    client, _, _ = workbench
+
+    class OfflineOCR:
+        def recognize(self, jpeg):
+            assert jpeg.startswith(b"\xff\xd8")
+            return OCRPageResult("# Reading rooms\n\nThe archive reopens on Tuesdays.", "offline-ocr", 12, 4)
+
+    monkeypatch.setattr(job_workers, "make_ocr_client", lambda *args: nullcontext(OfflineOCR()))
+    pixels = bytes((60, 100, 150)) * 16
+    bitmap = pymupdf.Pixmap(pymupdf.csRGB, 4, 4, pixels, False)
+    with pymupdf.open() as document:
+        page = document.new_page()
+        page.insert_image(page.rect, pixmap=bitmap, keep_proportion=False)
+        response = client.post(
+            "/api/books/ingest", headers=AUTH,
+            files={"file": ("archive.pdf", document.tobytes(), "application/pdf")},
+        )
+    assert response.is_success, response.text
+    scan = response.json()
+    assert scan["source_type"] == "scanned_pdf" and scan["ocr_suggestion"]["pages"] == [1, 1]
+    url = f"/api/books/{scan['book_id']}"
+    started = client.post(url + "/ocr", headers=AUTH, json={"pages": [1, 1]})
+    assert started.status_code == 202, started.text
+    result = client.get(f"/api/jobs/{started.json()['job_id']}/events", headers=AUTH)
+    state = data_frames(result)[-1]
+    assert state["state"] == "succeeded", state
+    chapters = client.get(url + "/chapters", headers=AUTH).json()
+    assert chapters["book"]["source_type"] == "ocr" and chapters["chapters"][0]["paragraph_count"] > 0
+
+
+def test_web_workspace_paths_existing_database_and_protected_markdown(workbench, tmp_path, db_path, book):
+    client, workspace, config_path = workbench
+    (tmp_path / "outside.md").write_text("Outside the workspace.", encoding="utf-8")
+    response = client.post("/api/books/ingest", headers=AUTH, json={"path": "../outside.md"})
+    assert response.status_code in {400, 403}
+
+    (workspace / "notebook.md").write_text(
+        "# Field notes\n\nDawn falls  \nThe road bends  \nLights fade\n\n"
+        "> [!NOTE] Read the margin.\n\n$$\ny = x^2\n$$\n",
+        encoding="utf-8",
+    )
+    response = client.post("/api/books/ingest", headers=AUTH, json={"path": "notebook.md"})
+    assert response.is_success, response.text
+    result = response.json()
+    assert result["source_type"] == "markdown"
+    assets = result["book"]["assets"]
+    assert (assets["verses"], assets["verbatims"], assets["callouts"]) == (1, 1, 1)
+    url = f"/api/books/{result['book_id']}/paragraphs"
+    rows = client.get(url, headers=AUTH).json()["paragraphs"]
+    verse, = (row for row in rows if row["role"] == "verse")
+    paragraph_url = url + f"/{verse['id']}"
+    detail = client.get(paragraph_url, headers=AUTH).json()
+    assert detail["source_text"].splitlines() == ["Dawn falls", "The road bends", "Lights fade"]
+    corrected = "晨曦降临\n道路转弯\n灯光暗去"
+    response = client.patch(paragraph_url, headers=AUTH, json={"translation": corrected})
+    assert response.is_success and response.json()["text_final"] == corrected
+
+    reopened = create_app(
+        workspace=workspace, db=db_path, config_path=config_path, session_token=TOKEN, environ={},
+    )
+    with TestClient(reopened) as other:
+        library = other.get("/api/books", headers=AUTH).json()["books"]
+        assert {entry["title"] for entry in library} == {result["book"]["title"], book.title}
+
+
+def test_ui_help_and_missing_extra_do_not_eagerly_import_web(monkeypatch):
+    original_import = builtins.__import__
+
+    def missing_extra(name, *args, **kwargs):
+        if name == "uvicorn":
+            raise ModuleNotFoundError("No module named 'uvicorn'", name="uvicorn")
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", missing_extra)
+    monkeypatch.delitem(sys.modules, "typbook.web.server", raising=False)
+    result = CliRunner().invoke(cli, ["ui", "--help"])
+    assert result.exit_code == 0, result.output
+    for option in ("--host", "--port", "--workspace", "--db", "--no-browser"):
+        assert option in result.output
+    assert "typbook.web.server" not in sys.modules
+
+    result = CliRunner().invoke(cli, ["ui", "--no-browser"])
+    assert result.exit_code != 0
+    assert 'pip install "typbook[ui]"' in result.output and "uv sync --extra ui" in result.output
+
+
+def test_ui_cli_forwards_startup_options_and_rejects_nonlocal_hosts(tmp_path, db_path, monkeypatch):
+    from typbook.web import server
+
+    launches = []
+
+    def fake_serve(**options):
+        launches.append(options)
+        options["announce"]("Workbench ready")
+
+    monkeypatch.setattr(server, "serve", fake_serve)
+    runner = CliRunner()
+    rejected = runner.invoke(cli, ["ui", "--host", "0.0.0.0"])
+    assert rejected.exit_code != 0 and not launches
+
+    result = runner.invoke(cli, [
+        "ui", "--host", "localhost", "--port", "8123",
+        "--workspace", str(tmp_path), "--db", str(db_path), "--no-browser",
+    ])
+    assert result.exit_code == 0 and "Workbench ready" in result.output
+    options, = launches
+    assert options["host"] == "localhost" and options["port"] == 8123
+    assert options["workspace"] == tmp_path and options["db"] == db_path
+    assert not options["open_browser"]

@@ -2,7 +2,7 @@
 
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import AbstractContextManager, ExitStack
+from contextlib import AbstractContextManager, ExitStack, nullcontext
 from dataclasses import dataclass, field, replace
 from decimal import ROUND_HALF_UP, Decimal
 from hashlib import file_digest
@@ -83,14 +83,15 @@ class OCRRunReport:
 
 
 def _recognize_page(
-    client: OCRClient, image: bytes, page_num: int, aborted: Event,
+    client: OCRClient, image: bytes, page_num: int, aborted: Event, stopping, activity,
 ) -> OCRPageResult | None:
-    if aborted.is_set():
+    if stopping():
         return None
     try:
-        if isinstance(client, DeepSeekToolsOCRClient):
-            return client.recognize(image, page_num=page_num)
-        return client.recognize(image)
+        with activity() if activity else nullcontext():
+            if isinstance(client, DeepSeekToolsOCRClient):
+                return client.recognize(image, page_num=page_num)
+            return client.recognize(image)
     except FatalOCRError:
         aborted.set()
         raise
@@ -103,6 +104,8 @@ def _submit_page(
     book_id: str,
     client: OCRClient,
     aborted: Event,
+    stopping,
+    activity,
 ) -> tuple[Future[OCRPageResult | None], OCRPageRecord] | None:
     page = OCRPageRecord(book_id=book_id, page_num=page_num, status=OCRPageStatus.FAILED)
     try:
@@ -111,9 +114,9 @@ def _submit_page(
         failed: Future[OCRPageResult | None] = Future()
         failed.set_exception(exc)
         return failed, page
-    if aborted.is_set():
+    if stopping():
         return None
-    future = executor.submit(_recognize_page, client, image, page_num, aborted)
+    future = executor.submit(_recognize_page, client, image, page_num, aborted, stopping, activity)
     return future, page.model_copy(update={"image_sha256": digest})
 
 
@@ -176,6 +179,10 @@ def run_ocr(
     dry_run: bool = False,
     clean_markdown: Callable[[str, int, BookRecord], str] | None = None,
     progress: Callable[[OCRRunReport], None] | None = None,
+    cancel: Event | None = None,
+    activity: Callable[[], AbstractContextManager] | None = None,
+    expected_source_sha256: str | None = None,
+    redact_error: Callable[[str], str] | None = None,
 ) -> OCRRunReport:
     """Checkpoint each page and stop dispatching on a fatal error or at the budget."""
     if concurrency < 1:
@@ -193,6 +200,8 @@ def run_ocr(
         targets = rasterizer.page_numbers(pages)
         with pdf_path.open("rb") as stream:
             digest = file_digest(stream, "sha256").hexdigest()
+        if expected_source_sha256 is not None and digest != expected_source_sha256:
+            raise TypbookError("The OCR source no longer matches the book")
         book, done, failed = _checkpoints(db_path, digest, retry_failed)
         skipped = done.intersection(targets) if retry_failed or not force else set()
         pending = [n for n in targets if n not in skipped and (not retry_failed or n in failed)]
@@ -201,7 +210,7 @@ def run_ocr(
             pages_processed=len(pending),
         )
         report = OCRRunReport(book, len(targets), len(skipped), len(pending), estimate)
-        if dry_run or not pending:
+        if dry_run or not pending or (cancel is not None and cancel.is_set()):
             return report
         if max_cost_usd == 0:
             return replace(report, budget_stopped=True)
@@ -225,6 +234,7 @@ def run_ocr(
             return _process_pages(
                 rasterizer, pending, book, repo, client, pricing, max_cost_usd,
                 concurrency, force, retry_failed, clean_markdown, replace(report, book=book), progress,
+                cancel, activity, redact_error,
             )
 
 
@@ -245,18 +255,22 @@ def _checkpoints(
 
 def _process_pages(
     rasterizer, pending, book, repo, client, pricing, max_cost_usd,
-    concurrency, force, retry_failed, clean_markdown, report, progress,
+    concurrency, force, retry_failed, clean_markdown, report, progress, cancel, activity, redact_error,
 ) -> OCRRunReport:
     pages = iter(pending)
     in_flight: dict[Future[OCRPageResult | None], OCRPageRecord] = {}
     completed: SimpleQueue[Future[OCRPageResult | None]] = SimpleQueue()
     aborted = Event()
     excluded = 0
+
+    def stopping():
+        return aborted.is_set() or (cancel is not None and cancel.is_set())
+
     with ThreadPoolExecutor(max_workers=concurrency) as executor:
         while True:
             # Prefer ready checkpoints over refilling the window, including when draining a budget stop.
             while (
-                not aborted.is_set() and not report.budget_stopped
+                not stopping() and not report.budget_stopped
                 and len(in_flight) < concurrency and completed.empty()
             ):
                 page_num = next(pages, None)
@@ -268,7 +282,9 @@ def _process_pages(
                 ):
                     excluded += 1
                     continue
-                submitted = _submit_page(executor, rasterizer, page_num, book.id, client, aborted)
+                submitted = _submit_page(
+                    executor, rasterizer, page_num, book.id, client, aborted, stopping, activity,
+                )
                 if submitted is None:
                     break
                 future, page = submitted
@@ -276,6 +292,9 @@ def _process_pages(
                 future.add_done_callback(completed.put)
             if not in_flight:
                 break
+            if stopping():
+                for queued in tuple(in_flight):
+                    queued.cancel()
             future = completed.get()
             page = in_flight.pop(future)
             assets = ()
@@ -290,6 +309,8 @@ def _process_pages(
                 page = page.model_copy(update={"error_message": str(exc)})
             if page is None:
                 continue
+            if redact_error and page.error_message:
+                page = page.model_copy(update={"error_message": redact_error(page.error_message)})
             repo.upsert_ocr_page(page, preserve_done=not force, assets=assets)
             cost = report.cost_usd + page.cost_usd
             failed = page.status == OCRPageStatus.FAILED

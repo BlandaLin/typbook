@@ -56,6 +56,43 @@ console = Console()
 
 
 @app.command()
+def ui(
+    host: Annotated[str, typer.Option(help="Loopback host (127.0.0.1 or localhost).")] = "127.0.0.1",
+    port: Annotated[int, typer.Option(min=1, max=65535, help="Local HTTP port.")] = 8765,
+    workspace: Annotated[
+        Path, typer.Option(file_okay=False, help="Directory for the local book library.")
+    ] = Path("."),
+    db: Annotated[
+        Path | None, typer.Option(exists=True, dir_okay=False, help="Open an existing SQLite book database.")
+    ] = None,
+    no_browser: Annotated[
+        bool, typer.Option("--no-browser", help="Print the URL without opening a browser.")
+    ] = False,
+) -> None:
+    """Open the local Web Workbench."""
+    if host not in {"127.0.0.1", "localhost"}:
+        raise typer.BadParameter("Choose 127.0.0.1 or localhost.", param_hint="--host")
+    try:
+        from typbook.web.server import serve
+
+        with cli_errors():
+            serve(
+                host=host, port=port, workspace=workspace, db=db,
+                open_browser=not no_browser, announce=typer.echo,
+            )
+    except ModuleNotFoundError as exc:
+        if (exc.name or "").split(".")[0] not in {
+            "fastapi", "starlette", "uvicorn", "python_multipart", "multipart",
+        }:
+            raise
+        typer.echo(
+            'Install the Web Workbench with pip install "typbook[ui]" or uv sync --extra ui.',
+            err=True,
+        )
+        raise typer.Exit(1) from exc
+
+
+@app.command()
 def init(db_path: Path) -> None:
     """Initialize a SQLite IR database."""
     with cli_errors():

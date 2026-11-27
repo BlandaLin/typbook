@@ -296,7 +296,10 @@ def read_manuscript(
             if row.role == ParagraphRole.FIGURE and row.asset_sha256 and row.asset_sha256 not in assets:
                 assets[row.asset_sha256] = repository.get_asset(book_id, row.asset_sha256)
             if row.translation_exempt:
-                rows.append((row, TextPair(row.source_text, row.source_text)))
+                # A captionless image can receive a caption during manual proofreading.
+                added_caption = row.text_final if row.role == ParagraphRole.FIGURE and not source_only else ""
+                rows.append((row, TextPair(row.source_text, added_caption or row.source_text)))
+                translated += bool(added_caption.strip())
                 continue
             target = ""
             if not source_only:

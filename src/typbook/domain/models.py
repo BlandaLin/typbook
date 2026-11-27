@@ -302,6 +302,7 @@ class CleanAuditRecord(Record):
 
 
 class DryRunEstimate(TokenUsage):
+    paragraphs: int = 0
     draft_batches: int = 0
     polish_batches: int = 0
     prep_requests: int = 0

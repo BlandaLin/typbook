@@ -5,8 +5,10 @@ from pathlib import Path
 import pytest
 
 PACKAGE = Path(__file__).resolve().parents[1] / "src" / "typbook"
+WEB_DEPENDENCIES = {"web", "fastapi", "starlette", "uvicorn"}
 FORBIDDEN = {
     "domain": {"storage", "parser", "ocr", "translator", "renderer", "cli"},
+    "storage": set(),
     "parser": {"ocr", "translator", "renderer", "cli", "httpx", "openai", "anthropic"},
     "ocr": {"translator", "renderer", "cli", "parser", "mistralai"},
     "translator": {"parser", "ocr", "renderer", "cli", "fitz", "pymupdf", "anthropic"},
@@ -15,14 +17,35 @@ FORBIDDEN = {
 
 
 def imports(source, package):
-    for node in ast.walk(ast.parse(source)):
+    for node, name in import_nodes(ast.parse(source), package):
+        yield node.lineno, name
+
+
+def import_nodes(tree, package):
+    for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                yield node.lineno, alias.name
+                yield node, alias.name
         elif isinstance(node, ast.ImportFrom):
             base = resolve_name("." * node.level + (node.module or ""), package)
             for alias in node.names:
-                yield node.lineno, f"{base}.{alias.name}"
+                yield node, f"{base}.{alias.name}"
+
+
+def command_imports(tree, relative):
+    if relative.parts != ("cli", "main.py"):
+        return set()
+    for func in tree.body:
+        if isinstance(func, ast.FunctionDef) and func.name == "ui" and any(
+            isinstance(decorator, ast.Call)
+            and isinstance(decorator.func, ast.Attribute)
+            and decorator.func.attr == "command"
+            and isinstance(decorator.func.value, ast.Name)
+            and decorator.func.value.id == "app"
+            for decorator in func.decorator_list
+        ):
+            return {node for statement in func.body for node in ast.walk(statement)}
+    return set()
 
 
 def test_import_graph():
@@ -30,11 +53,19 @@ def test_import_graph():
     for file in sorted(PACKAGE.rglob("*.py")):
         relative = file.relative_to(PACKAGE)
         package = ".".join(("typbook", *relative.parts[:-1]))
-        forbidden = FORBIDDEN.get(relative.parts[0], set())
-        for line, name in imports(file.read_text(encoding="utf-8"), package):
+        area = relative.parts[0]
+        tree = ast.parse(file.read_text(encoding="utf-8"))
+        forbidden = FORBIDDEN.get(area, set())
+        if area in FORBIDDEN or area == "cli":
+            forbidden = forbidden | WEB_DEPENDENCIES
+        delayed = command_imports(tree, relative)
+        for node, name in import_nodes(tree, package):
             dependency = name.removeprefix("typbook.").split(".")[0]
-            if dependency in forbidden:
-                violations.append(f"{relative}:{line} imports {name}")
+            if dependency not in forbidden:
+                continue
+            if name.startswith("typbook.web") and dependency == "web" and node in delayed:
+                continue
+            violations.append(f"{relative}:{node.lineno} imports {name}")
     assert not violations, "\n".join(violations)
 
 

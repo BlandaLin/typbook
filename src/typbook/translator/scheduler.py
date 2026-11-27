@@ -20,7 +20,13 @@ from typbook.translator.client import ChatMessage, FatalLLMError, LLMClient
 from typbook.translator.planning import plan_work
 from typbook.translator.postclean import postclean
 from typbook.translator.prefix import ChapterPrefix, build_chapter_prefix, translation_prefix
-from typbook.translator.prep import ChapterTitleTask, book_prep_task, chapter_prep_tasks
+from typbook.translator.prep import (
+    ChapterTitleTask,
+    PrepTask,
+    book_prep_task,
+    book_samples,
+    chapter_prep_tasks,
+)
 from typbook.translator.pricing import DEFAULT_SLOTS, charge, model_rates, price_for
 from typbook.translator.tables import save_grid_text
 
@@ -51,6 +57,17 @@ class _BudgetReached(Exception):
     pass
 
 
+class _Cancelled(Exception):
+    pass
+
+
+def _budget_limit(max_cost_usd):
+    limit = Decimal(str(max_cost_usd)) if max_cost_usd is not None else None
+    if limit is not None and (not limit.is_finite() or limit < 0):
+        raise ValueError("Budget must be finite and nonnegative")
+    return limit
+
+
 def _collect_batch_responses(responses):
     # Retain responses already received if a later isolation request fails.
     collected = []
@@ -62,7 +79,7 @@ def _collect_batch_responses(responses):
 
 
 class _Session:
-    def __init__(self, repo, book_id, client, preset, slots, rates, limit, progress):
+    def __init__(self, repo, book_id, client, preset, slots, rates, limit, progress, cancel):
         self.repo, self.book_id, self.client = repo, book_id, client
         self.preset, self.slots, self.rates = preset, slots, rates
         self.limit, self.progress = limit, progress
@@ -70,12 +87,18 @@ class _Session:
         self.terms = []
         self.stop_retries = Event()
         self.aborted = Event()
+        self.cancel = cancel
         self.stage: RunStage | None = None
 
     def check_budget(self):
+        if self.cancel is not None and self.cancel.is_set():
+            raise _Cancelled
         if self.limit is not None and self.result.cost_usd >= self.limit:
             self.result.budget_reached = True
             raise _BudgetReached
+
+    def stopping(self):
+        return self.aborted.is_set() or (self.cancel is not None and self.cancel.is_set())
 
     def save_response(self, stage, response, rate, save, prefix):
         hit, miss, output, write = (
@@ -188,13 +211,14 @@ class _Session:
         def responses(group, anchor=None):
             return batch_responses(
                 self.client, model, system, group, polish, self.terms, anchor,
-                self.stop_retries, self.aborted,
+                self.stop_retries, self.aborted, self.stopping,
             )
 
         def sequential(group, anchor=None):
             attempts = responses(group, anchor)
             final = ""
             while True:
+                # Record the reply already received even if cancellation arrives during the request.
                 self.check_budget()
                 result = next(attempts, None)
                 if result is None:
@@ -242,16 +266,17 @@ def translate_book(
     concurrency: int = 3,
     pricing=None,
     progress=None,
+    cancel: Event | None = None,
 ):
     preset = PresetName(preset)
-    limit = Decimal(str(max_cost_usd)) if max_cost_usd is not None else None
-    if limit is not None and (not limit.is_finite() or limit < 0):
-        raise ValueError("Budget must be finite and nonnegative")
+    limit = _budget_limit(max_cost_usd)
     if min(max_batch_chars, max_batch_items) < 1:
         raise ValueError("Batch limits must be positive")
     if concurrency < 1:
         raise ValueError("Concurrency must be positive")
-    session = _Session(repo, book_id, client, preset, slots, model_rates(pricing), limit, progress)
+    session = _Session(
+        repo, book_id, client, preset, slots, model_rates(pricing), limit, progress, cancel
+    )
     work = plan_work(
         repo,
         book_id,
@@ -317,7 +342,7 @@ def translate_book(
                     polish=True,
                     concurrency=concurrency,
                 )
-    except _BudgetReached:
+    except (_BudgetReached, _Cancelled):
         pass
     except FatalLLMError as exc:
         result = session.result
@@ -326,4 +351,40 @@ def translate_book(
         finished = result.polished if preset == PresetName.LITERARY else result.drafted
         result.aborted_remaining_paragraphs = sum(len(target.paragraphs) for target in work) - finished
         result.aborted_remaining_prep_requests = remaining_prep
+    return session.result
+
+
+def prepare_book(
+    repo, book_id, client: LLMClient, *, slots=DEFAULT_SLOTS, chapter_seq_indices=None,
+    paragraph_ids=None, translate_references=False, auto_approve_glossary=False,
+    max_cost_usd=None, progress=None, cancel: Event | None = None,
+):
+    """Prepare the book profile and proposed glossary without translating chapters."""
+    book = repo.get_book(book_id)
+    session = _Session(
+        repo, book_id, client, PresetName.BALANCED, slots, model_rates(),
+        _budget_limit(max_cost_usd), progress, cancel,
+    )
+    if book.brief_prepared:
+        return session.result
+    samples = book_samples(
+        repo, book_id, translate_references=translate_references,
+        chapter_seq_indices=chapter_seq_indices, paragraph_ids=paragraph_ids,
+    )
+    if not samples:
+        return session.result
+    try:
+        session.prepare(
+            PrepTask(
+                RunStage.GLOSSARY, book_id, book.title, samples, book.source_type,
+                include_translated_title=False,
+            ),
+            auto_approve_glossary,
+        )
+    except (_BudgetReached, _Cancelled):
+        pass
+    except FatalLLMError as exc:
+        session.result.fatal_error = exc
+        session.result.fatal_stage = session.stage
+        session.result.aborted_remaining_prep_requests = 1
     return session.result

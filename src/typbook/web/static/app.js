@@ -1,0 +1,995 @@
+function moveNavRuler() {
+  const nav = document.getElementById("desktopNav");
+  const ruler = document.getElementById("navRuler");
+  const activeBtn = nav.querySelector(`.step-tab[data-step="${state.step}"]`);
+  if (!activeBtn || !ruler) return;
+  const navRect = nav.getBoundingClientRect();
+  const btnRect = activeBtn.getBoundingClientRect();
+  ruler.style.width = `${btnRect.width}px`;
+  ruler.style.transform = `translateX(${btnRect.left - navRect.left}px)`;
+}
+
+function tweenValue(el, from, to, duration, formatter) {
+  cancelAnimationFrame(tweenFrame);
+  if (window.matchMedia("(prefers-reduced-motion: reduce)").matches || Math.abs(to - from) < 0.00001) {
+    el.textContent = formatter(to);
+    return;
+  }
+  const start = performance.now();
+  function frame(now) {
+    const t = Math.min(1, (now - start) / duration);
+    const eased = 1 - Math.pow(1 - t, 3);
+    el.textContent = formatter(from + (to - from) * eased);
+    if (t < 1) tweenFrame = requestAnimationFrame(frame);
+  }
+  tweenFrame = requestAnimationFrame(frame);
+}
+
+let tweenFrame = 0;
+
+const state = {
+  bookId: "", epoch: 0, step: 1, preset: "balanced", fmt: "pdf-mono", auditFilter: "all",
+  lastUsd: 0, books: [], chapters: [], terms: [], issues: [], selected: new Set(),
+  job: null, stream: null, config: null, provider: "", proof: null,
+};
+const $ = id => document.getElementById(id);
+const all = selector => [...document.querySelectorAll(selector)];
+const reducedMotion = () => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+const html = value => String(value ?? "").replace(/[&<>"\x27]/g, char => ({
+  "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "\x27": "&#39;",
+})[char]);
+const chapterTitle = ch => ch.title_tgt || ch.title_src || `第 ${ch.seq_index} 章`;
+const roleNames = {
+  body: "正文", reference: "文献", figure: "图片", table: "表格", verse: "诗节",
+  verbatim: "代码 / 公式", callout: "侧栏", footnote: "脚注", heading: "标题",
+  endnote: "尾注", divider: "分隔线",
+};
+const skipReasons = {front_matter: "前辅文", back_matter: "尾注或索引"};
+const assetKinds = [
+  ["figures", "图片"], ["tables", "表格"], ["verses", "诗节"],
+  ["verbatims", "代码 / 公式"], ["callouts", "侧栏"], ["assets_count", "存档图片"],
+];
+const ruleNames = {
+  untranslated_or_english_leak: "英文漏译", number_year_mismatch: "数字差异",
+  ocr_fused_year_suspect: "粘连年份", table_structure_mismatch: "表格结构",
+};
+const providerNames = { deepseek: "DeepSeek", openai: "OpenAI", anthropic: "Anthropic", gemini: "Gemini", ollama: "Ollama" };
+const keyHelp = {
+  deepseek: "支持自动前缀缓存。DeepSeek Tools 可复用 DeepSeek 密钥。",
+  openai: "使用 OpenAI 兼容接口，支持前缀缓存遥测。",
+  anthropic: "使用原生 Anthropic Messages 接口与显式前缀缓存。",
+  gemini: "使用 Gemini 的 OpenAI 兼容接口。",
+  ollama: "本地服务可免密钥。请填入本机已安装的模型名。",
+};
+
+async function api(path, {method = "GET", body} = {}) {
+  const isForm = body instanceof FormData;
+  const response = await fetch(`/api${path}`, {
+    method, credentials: "same-origin",
+    headers: body && !isForm ? {"Content-Type": "application/json"} : undefined,
+    body: isForm ? body : body === undefined ? undefined : JSON.stringify(body),
+  });
+  const data = await response.json().catch(() => null);
+  if (!response.ok) {
+    const detail = data?.detail ?? data?.error;
+    throw new Error(typeof detail === "string" ? detail :
+      detail?.message || (response.status === 403 ? "请重新打开启动时的会话链接。" : `请求失败 (${response.status})`));
+  }
+  return data;
+}
+
+const bookPath = (suffix = "") => `/books/${encodeURIComponent(state.bookId)}${suffix}`;
+const checkedChapters = () => state.chapters.filter(ch => !ch.skipped).map(ch => ch.seq_index);
+const jobActive = () => ["queued", "running", "cancelling"].includes(state.job?.state);
+
+function notice(message = "", target = "workbenchStatus") {
+  const node = $(target);
+  node.textContent = message;
+  if (target === "workbenchStatus") node.classList.toggle("hidden", !message);
+}
+
+function handle(node, event, action, target) {
+  $(node).addEventListener(event, async evt => {
+    try { await action(evt); } catch (error) { notice(error.message, target); }
+  });
+}
+
+function switchStep(nextStep) {
+  if (state.step === nextStep) return;
+  state.step = nextStep;
+  renderNavigation(true);
+  refreshStep().catch(error => notice(error.message));
+}
+
+function renderNavigation(animatePanel = false) {
+  all(".step-tab, .step-tab-m").forEach(btn => {
+    const active = Number(btn.dataset.step) === state.step;
+    if (active) btn.setAttribute("aria-current", "step");
+    else btn.removeAttribute("aria-current");
+    btn.classList.toggle("text-[var(--foreground)]", active);
+    btn.classList.toggle("text-[var(--muted-foreground)]", !active);
+    if (btn.classList.contains("step-tab-m")) {
+      btn.classList.toggle("border-[var(--primary)]", active);
+      btn.classList.toggle("border-transparent", !active);
+    }
+  });
+  requestAnimationFrame(moveNavRuler);
+  all(".step-panel").forEach((el, idx) => {
+    const show = idx + 1 === state.step;
+    el.classList.toggle("hidden", !show);
+    if (show && animatePanel) {
+      el.classList.remove("panel-enter");
+      void el.offsetWidth;
+      el.classList.add("panel-enter");
+    }
+  });
+}
+
+async function refreshBooks(preferred = state.bookId) {
+  const {books} = await api("/books");
+  state.books = books;
+  const book = books.find(item => item.id === preferred) || books[0];
+  $("bookSwitcher").replaceChildren(new Option(books.length ? "选择书目" : "暂无书目", ""),
+    ...books.map(item => new Option(item.title, item.id)));
+  await selectBook(book?.id || "");
+}
+
+async function selectBook(id) {
+  const epoch = ++state.epoch;
+  state.bookId = id;
+  $("bookSwitcher").value = id;
+  state.stream?.close();
+  state.stream = null;
+  state.job = null;
+  state.chapters = [];
+  state.terms = [];
+  state.issues = [];
+  state.selected.clear();
+  state.auditFilter = "all";
+  state.proof = null;
+  resetProofChoices();
+  $("proofChapter").value = "";
+  cancelAnimationFrame(tweenFrame);
+  state.lastUsd = 0;
+  for (const field of ["estUsd", "estParas", "estTokens"]) $(field).textContent = "—";
+  $("estimateNote").textContent = "";
+  $("proofEditor").classList.add("hidden");
+  $("styleCard").classList.add("hidden");
+  $("styleCard").open = false;
+  $("exportToast").classList.add("hidden");
+  renderTelemetry();
+  renderGlossary();
+  renderAudits();
+  renderBook(state.books.find(book => book.id === id));
+  if (!id) return;
+  const [catalog, status] = await Promise.all([api(bookPath("/chapters")), api(bookPath("/status"))]);
+  if (epoch !== state.epoch) return;
+  applyCatalog(catalog);
+  if (status.job) watchJob(status.job);
+  await Promise.all([updateEstimate(), refreshStep()]);
+}
+
+function applyCatalog({book, assets, chapters}) {
+  state.chapters = chapters;
+  renderBook({...book, ...assets});
+}
+
+function renderBook(book) {
+  const source = book?.source_type;
+  $("s1SourceBadge").textContent = ({native_pdf: "NATIVE PDF", scanned_pdf: "SCANNED PDF", ocr: "SCANNED PDF", markdown: "MARKDOWN"})[source] || "—";
+  $("s1BookTitle").textContent = book?.title || "打开底本";
+  $("s1BookMeta").textContent = book ? [book.author, book.page_count && `${book.page_count} 页`].filter(Boolean).join(" · ")
+    : "上传 PDF 或 Markdown，或在上方选择已有书目。";
+  const scanned = source === "scanned_pdf" || source === "ocr";
+  $("s1OcrNotice").classList.toggle("hidden", !scanned);
+  $("s1OcrDetails").textContent = scanned ? `${state.config?.ocr_api_style || "OCR"} · ${book.paragraph_count ? "可恢复 OCR" : "等待识别"}` : "";
+  $("s1StatChapters").textContent = book ? book.chapter_count : "—";
+  $("s1StatRefs").textContent = book ? state.chapters.reduce((sum, ch) => sum + (ch.reference || 0), 0) : "—";
+  $("s1StatMerges").textContent = book ? state.chapters.reduce((sum, ch) => sum + (ch.cross_page_merges || 0), 0) : "—";
+  $("assetBadges").innerHTML = book ? assetKinds.map(([key, label]) =>
+    `<span class="asset-badge">${label} <b>${html(book[key] ?? 0)}</b></span>`).join("") : "";
+  $("chapterTableBody").innerHTML = state.chapters.length ? state.chapters.map(ch => {
+    const page = ch.page_start == null ? "—" : ch.page_start === ch.page_end || ch.page_end == null ? ch.page_start : `${ch.page_start}–${ch.page_end}`;
+    const tags = ["reference", "figure", "table", "verse", "verbatim", "callout"]
+      .filter(role => ch[role]).map(role => `${roleNames[role]} ${ch[role]}`);
+    if (ch.suggested_skip) tags.push(skipReasons[ch.skip_reason] || "建议跳过");
+    return `
+      <tr class="hover:bg-[var(--background)]/70 transition-colors">
+        <td class="py-2.5 px-4"><input type="checkbox" aria-label="选译第 ${html(ch.seq_index)} 章" data-ch="${html(ch.seq_index)}" class="ch-check accent-[var(--primary)] cursor-pointer" ${ch.skipped ? "" : "checked"} /></td>
+        <td class="py-2.5 px-2 font-mono text-[var(--muted-foreground)]">${html(String(ch.seq_index).padStart(2, "0"))}</td>
+        <td class="py-2.5 px-3 font-medium">${html(chapterTitle(ch))}</td>
+        <td class="py-2.5 px-3 font-mono text-[var(--muted-foreground)]">${html(page)}</td>
+        <td class="py-2.5 px-3 font-mono tabular-nums text-right">${html(ch.paragraph_count)}</td>
+        <td class="py-2.5 px-4 font-mono text-[var(--muted-foreground)]">${html(tags.join(" · ") || "—")}</td>
+      </tr>`;
+  }).join("") : `<tr><td class="empty-cell" colspan="6">${book ? "暂无已解析章节" : "选择或上传底本后显示章节"}</td></tr>`;
+  const currentChapter = $("proofChapter").value;
+  $("proofChapter").replaceChildren(new Option("浏览全要素校样", ""),
+    ...state.chapters.map(ch => new Option(chapterTitle(ch), ch.seq_index)));
+  $("proofChapter").value = state.chapters.some(ch => String(ch.seq_index) === currentChapter) ? currentChapter : "";
+  if (!$("proofChapter").value) resetProofChoices();
+  renderPreview();
+  updateButtons();
+}
+
+function updateButtons() {
+  const selected = Boolean(state.bookId);
+  const available = selected && state.chapters.length > 0;
+  const running = jobActive();
+  for (const id of ["prepBtn", "runTranslateBtn", "approveAllGlossaryBtn", "exportBookBtn"]) {
+    $(id).disabled = !available || running;
+  }
+  all(".ch-check, #autoSkipMatterBtn, #selectAllChBtn, #selectCoreChBtn").forEach(node => {
+    node.disabled = !available || running || state.changingChapters;
+  });
+  $("startOcrBtn").disabled = !selected || running;
+  $("goStep2Btn").disabled = !available;
+  $("cancelJobBtn").classList.toggle("hidden", !running);
+  $("concurrencyRange").disabled = running;
+  all("#addTermForm button, .g-approve, .g-edit").forEach(node => { node.disabled = !available || running; });
+  $("requeueSelectedBtn").disabled = !state.selected.size || running;
+  $("requeueRuleBtn").disabled = state.auditFilter === "all" || running;
+}
+
+let estimateRevision = 0;
+async function updateEstimate() {
+  const revision = ++estimateRevision;
+  const epoch = state.epoch;
+  all(".preset-btn").forEach(btn => {
+    const active = btn.dataset.preset === state.preset;
+    btn.className = `preset-btn py-2 px-2.5 text-left cursor-pointer transition-colors duration-150 ${active ? "preset-active" : "text-[var(--muted-foreground)] hover:bg-[var(--card)]"}`;
+    btn.setAttribute("role", "radio");
+    btn.setAttribute("aria-checked", active);
+  });
+  if (!state.bookId) return;
+  const result = await api(bookPath("/estimate"), {
+    method: "POST", body: {
+      preset: state.preset, chapters: checkedChapters(), retranslate: false, retry_failed: true,
+      translate_references: $("translateReferences").checked,
+    },
+  });
+  if (epoch !== state.epoch || revision !== estimateRevision) return;
+  const estimate = result.estimates[0];
+  if (!estimate) return;
+  $("estParas").textContent = `${estimate.paragraphs} 段`;
+  const formatTokens = count => count == null ? "—" : `${(count / 1000).toFixed(1)}k`;
+  $("estTokens").textContent = `${formatTokens(estimate.input_cache_hit_tokens)} / ${formatTokens(estimate.input_cache_miss_tokens)}`;
+  const unknown = estimate.unpriced_models || result.unpriced_models || [];
+  $("estimateNote").textContent = unknown.length ? `未定价模型 ${unknown.join("、")} · 金额仅含可定价模型` : "";
+  const next = Number(estimate.cost_usd || 0);
+  tweenValue($("estUsd"), state.lastUsd, next, 220, value => `$${value.toFixed(4)}`);
+  state.lastUsd = next;
+}
+
+async function skipChapters(body) {
+  if (!state.bookId) return;
+  const epoch = state.epoch;
+  state.changingChapters = true;
+  updateButtons();
+  try {
+    const result = await api(bookPath("/chapters/skip"), {method: "POST", body});
+    if (epoch !== state.epoch) return;
+    applyCatalog(result);
+    await updateEstimate();
+  } finally {
+    state.changingChapters = false;
+    updateButtons();
+  }
+}
+
+async function ingest(body) {
+  notice("正在解析底本…");
+  const result = await api("/books/ingest", {method: "POST", body});
+  await refreshBooks(result.book_id || result.book.id);
+  if (result.ocr_suggestion) {
+    const suggested = result.ocr_suggestion;
+    state.ocrSuggestion = {...suggested, bookId: state.bookId};
+    $("s1OcrDetails").textContent = [suggested.ocr_api_style, suggested.purpose,
+      suggested.dpi && `${suggested.dpi} DPI`].filter(Boolean).join(" · ");
+  }
+  notice(result.source_type === "scanned_pdf" ? "检测到扫描件，可启动 OCR。" : "已打开底本。");
+}
+
+async function refreshStep() {
+  if (!state.bookId) return;
+  if (state.step === 2) await Promise.all([loadGlossary(), loadStyleCard()]);
+  if (state.step === 3) await loadAudit();
+}
+
+async function loadStyleCard() {
+  const epoch = state.epoch;
+  const {profile, prepared} = await api(bookPath("/status"));
+  if (epoch !== state.epoch) return;
+  const labels = {genre: "体裁", era: "时代", syntax: "句法", extra_notes: "编辑注记"};
+  const values = Object.entries(labels).filter(([key]) => profile?.[key]);
+  $("styleCard").classList.toggle("hidden", !prepared || !values.length);
+  $("styleCardValues").innerHTML = values.map(([key, label]) =>
+    `<dt>${label}</dt><dd>${html(profile[key])}</dd>`).join("");
+}
+
+async function loadGlossary() {
+  const epoch = state.epoch;
+  const {terms} = await api(bookPath("/glossary"));
+  if (epoch !== state.epoch) return;
+  state.terms = terms;
+  renderGlossary();
+}
+
+function stamp(row, index = 0) {
+  row.classList.remove("row-approved-flash");
+  void row.offsetWidth;
+  if (index && !reducedMotion()) setTimeout(() => row.classList.add("row-approved-flash"), index * 45);
+  else row.classList.add("row-approved-flash");
+}
+
+function renderGlossary() {
+  const q = $("glossarySearch").value.trim().toLowerCase();
+  const rows = state.terms.filter(g => [g.term_src, g.term_tgt].some(text => text.toLowerCase().includes(q)));
+  $("glossaryTableBody").innerHTML = rows.length ? rows.map(g => `
+    <tr data-grow="${html(g.id)}" class="hover:bg-[var(--background)]/70 transition-colors">
+      <td class="py-2 px-4"><input type="checkbox" aria-label="核准 ${html(g.term_src)}" class="g-approve accent-[var(--primary)] cursor-pointer" ${g.approved ? "checked" : ""} /></td>
+      <td class="py-2 px-3 font-mono font-medium">${html(g.term_src)}</td>
+      <td class="py-2 px-3"><input type="text" aria-label="${html(g.term_src)} 的定译" value="${html(g.term_tgt)}" class="g-edit w-full px-2 py-1 border border-[var(--border)] bg-[var(--background)] text-xs focus:outline-none focus:border-[var(--primary)] transition-colors" /></td>
+      <td class="py-2 px-4 text-[var(--muted-foreground)] truncate max-w-[170px]" title="${html(g.local_context)}">${html(g.local_context || "—")}</td>
+    </tr>`).join("") : '<tr><td class="empty-cell" colspan="4">暂无匹配术语</td></tr>';
+  updateButtons();
+}
+
+async function updateTerm(control) {
+  const row = control.closest("[data-grow]");
+  if (!row) return;
+  const id = row.dataset.grow;
+  const original = state.terms.find(term => term.id === id);
+  const isApproval = control.classList.contains("g-approve");
+  const body = isApproval ? {approved: control.checked} : {term_tgt: control.value.trim()};
+  try {
+    const epoch = state.epoch;
+    const term = await api(bookPath(`/glossary/${encodeURIComponent(id)}`), {method: "PATCH", body});
+    if (epoch !== state.epoch) return;
+    state.terms = state.terms.map(item => item.id === id ? term : item);
+    if (isApproval && term.approved) stamp(row);
+  } catch (error) {
+    if (isApproval) control.checked = original.approved;
+    else control.value = original.term_tgt;
+    throw error;
+  }
+}
+
+function renderWorkerLanes() {
+  const configured = Number($("concurrencyRange").value);
+  const lanes = jobActive() && state.job?.lanes?.length ? state.job.lanes :
+    Array.from({length: configured}, (_, i) => ({id: `W${i + 1}`, active: false}));
+  const active = lanes.filter(lane => lane.active).length;
+  const grid = $("workerLanesGrid");
+  $("workerLanesLabel").textContent = `${active} / ${lanes.length} ACTIVE CHANNELS`;
+  grid.style.gridTemplateColumns = `repeat(${Math.min(lanes.length, 8)}, minmax(0, 1fr))`;
+  if (grid.children.length !== lanes.length) {
+    grid.innerHTML = lanes.map(lane => `
+      <div class="border border-[var(--border)] bg-[var(--background)] px-2 py-1 font-mono text-xs flex items-center justify-between">
+        <span class="text-[var(--muted-foreground)]">${html(lane.id)}</span>
+        <span class="w-1.5 h-1.5 rounded-full"></span>
+      </div>`).join("");
+  }
+  lanes.forEach((lane, index) => {
+    const marker = grid.children[index].lastElementChild;
+    marker.classList.toggle("worker-active", lane.active);
+    marker.classList.toggle("bg-[var(--primary)]", lane.active);
+    marker.classList.toggle("bg-[var(--border)]", !lane.active);
+  });
+}
+
+function renderTelemetry() {
+  const job = state.job;
+  const completed = job?.progress?.completed ?? 0;
+  const total = job?.progress?.total ?? 0;
+  const pct = total ? Math.min(100, Math.round(completed * 100 / total)) : 0;
+  const labels = {queued: "排队", running: "运行", succeeded: "完成", failed: "熔断", cancelling: "正在停止", cancelled: "已停止"};
+  const unit = job?.kind === "ocr" ? "页" : "次请求";
+  const cost = Number(job?.cost_usd || 0);
+  const cap = $("maxCostInput").value;
+  $("runStatusBadge").textContent = job ? [
+    labels[job.cancel_requested && jobActive() ? "cancelling" : job.state] || job.state, job.stage,
+  ].filter(Boolean).join(" · ") : "就绪";
+  $("cancelJobBtn").disabled = Boolean(job?.cancel_requested);
+  $("runStatusBadge").classList.toggle("text-[var(--warning)]", Boolean(job?.error));
+  $("headerDot").classList.toggle("worker-active", jobActive());
+  $("progressBar").style.width = `${pct}%`;
+  $("progressBar").parentElement.setAttribute("aria-valuenow", pct);
+  $("progressPct").textContent = `${pct}%`;
+  $("progressLabel").textContent = job ? `${completed} / ${total} ${unit}` : "—";
+  $("liveCacheHit").textContent = job?.cache_hit_rate == null ? "—" : `${(Number(job.cache_hit_rate) * 100).toFixed(1)}%`;
+  $("liveCostUsd").textContent = job ? `$${cost.toFixed(5)}` : "—";
+  $("headerBudget").textContent = `$${cost.toFixed(5)} / ${cap ? "$" + cap : "—"}`;
+  const error = job?.error;
+  $("jobError").textContent = error ? [error.status && `HTTP ${error.status}`, error.code, error.message].filter(Boolean).join(" · ") : "";
+  $("jobError").classList.toggle("hidden", !error);
+  const logs = (job?.logs || []).map(entry => typeof entry === "string" ? entry : entry.message);
+  renderLogs(logs, job?.job_id);
+  renderWorkerLanes();
+  updateButtons();
+}
+
+function renderLogs(logs, id) {
+  const box = $("runLogBox");
+  if (box.dataset.job !== (id || "") || logs.length < box.children.length ||
+      (logs.length && box.firstElementChild?.textContent !== logs[0])) {
+    box.replaceChildren();
+    box.dataset.job = id || "";
+  }
+  for (const message of logs.slice(box.children.length)) {
+    const line = document.createElement("div");
+    line.className = "log-entry-in";
+    line.textContent = message;
+    box.append(line);
+  }
+  box.scrollTop = box.scrollHeight;
+}
+
+function watchJob(job) {
+  state.stream?.close();
+  state.stream = null;
+  state.job = job;
+  renderTelemetry();
+  if (!jobActive()) return;
+  const epoch = state.epoch;
+  const stream = new EventSource(`/api/jobs/${encodeURIComponent(job.job_id)}/events`);
+  state.stream = stream;
+  async function apply(snapshot) {
+    if (epoch !== state.epoch || state.stream !== stream) return;
+    state.job = snapshot;
+    renderTelemetry();
+    if (jobActive()) return;
+    stream.close();
+    state.stream = null;
+    const catalog = await api(bookPath("/chapters"));
+    if (epoch !== state.epoch) return;
+    applyCatalog(catalog);
+    await Promise.all([updateEstimate(), refreshStep()]);
+  }
+  stream.addEventListener("snapshot", event => {
+    apply(JSON.parse(event.data)).catch(error => notice(error.message));
+  });
+  stream.onerror = async () => {
+    if (epoch !== state.epoch || state.stream !== stream) return;
+    try {
+      await apply(await api(`/jobs/${encodeURIComponent(job.job_id)}`));
+    } catch (error) {
+      stream.close();
+      if (epoch === state.epoch) notice(error.message);
+    }
+  };
+}
+
+async function startJob(kind) {
+  if (!state.bookId || jobActive()) return;
+  if (!$("maxCostInput").reportValidity()) return;
+  const epoch = state.epoch;
+  const concurrency = Number($("concurrencyRange").value);
+  const cap = $("maxCostInput").value;
+  const body = {concurrency};
+  if (cap) body.max_cost_usd = cap;
+  if (kind !== "ocr") {
+    Object.assign(body, {chapters: checkedChapters(), translate_references: $("translateReferences").checked});
+  } else if (state.ocrSuggestion?.bookId === state.bookId) {
+    const {pages, dpi} = state.ocrSuggestion;
+    Object.assign(body, {pages, dpi});
+  }
+  if (kind === "translate") Object.assign(body, {preset: state.preset, retry_failed: true,
+    require_approved_glossary: $("pauseForGlossary").checked});
+  if (kind === "ocr") body.retry_failed = true;
+  const job = await api(bookPath(`/${kind}`), {method: "POST", body});
+  if (epoch !== state.epoch) return;
+  notice(kind === "ocr" ? "OCR 已进入调度台，可在「翻译与术语」查看进度。" : "");
+  watchJob(job);
+}
+
+function proofPath(id) {
+  return bookPath(`/paragraphs/${encodeURIComponent(id)}`);
+}
+
+async function loadAudit() {
+  const epoch = state.epoch;
+  const {issues} = await api(bookPath("/audit"));
+  if (epoch !== state.epoch) return;
+  state.issues = issues;
+  if (state.auditFilter !== "all" && !issues.some(issue => issue.code === state.auditFilter)) {
+    state.auditFilter = "all";
+  }
+  renderAudits();
+}
+
+function renderAudits() {
+  const counts = new Map([["all", state.issues.length]]);
+  for (const issue of state.issues) counts.set(issue.code, (counts.get(issue.code) || 0) + 1);
+  $("auditFilterBar").innerHTML = [...counts].map(([code, count]) => {
+    const active = state.auditFilter === code;
+    const label = code === "all" ? "ALL" : (ruleNames[code] || code);
+    return `<button class="audit-chip px-2.5 py-1 border cursor-pointer transition-colors ${active ? "border-[var(--foreground)] bg-[var(--foreground)] text-[var(--background)] font-semibold" : "border-[var(--border)] text-[var(--muted-foreground)]"}" data-filter="${html(code)}" title="${html(code)}" aria-pressed="${active}">${html(label)} (${count})</button>`;
+  }).join("");
+
+  const items = state.issues.filter(issue => state.auditFilter === "all" || issue.code === state.auditFilter);
+  $("auditCardsList").innerHTML = items.length ? items.map(a => `
+    <div data-acard="${html(a.paragraph_id)}" data-rule="${html(a.code)}" class="audit-item p-4 space-y-2.5 text-xs">
+      <div class="flex items-center justify-between gap-2">
+        <label class="flex flex-wrap items-center gap-2 font-mono font-medium cursor-pointer">
+          <input type="checkbox" data-aid="${html(a.paragraph_id)}" class="audit-check accent-[var(--primary)] cursor-pointer" ${state.selected.has(a.paragraph_id) ? "checked" : ""} ${a.paragraph_id ? "" : "disabled"} />
+          <span>${html(a.code)}</span>
+          <span class="asset-badge">${html(a.severity)} ${html(roleNames[a.role] || a.role || "")}</span>
+        </label>
+        <button type="button" data-proof="${html(a.paragraph_id)}" class="utility-button" ${a.paragraph_id ? "" : "disabled"}>打开校样</button>
+      </div>
+      <p class="text-[var(--muted-foreground)]">${html(typeof a.detail === "string" ? a.detail : "")}</p>
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-1 proof-serif audit-excerpts">
+        <div class="text-[var(--muted-foreground)] leading-relaxed border-l border-[var(--border)] pl-3">${html(a.src_excerpt)}</div>
+        <div class="leading-relaxed border-l border-[var(--primary)] pl-3">${highlightLeak(a)}</div>
+      </div>
+    </div>`).join("") : `<div class="panel-enter text-center py-12 font-mono text-xs text-[var(--success)]">${
+    state.bookId ? "当前没有审计问题" : "选择书目后检查校样"
+  }</div>`;
+  updateButtons();
+}
+
+function highlightLeak(issue) {
+  const text = issue.tgt_excerpt || "";
+  if (issue.code !== "untranslated_or_english_leak") return html(text);
+  return text.split(/([A-Za-z][A-Za-z'-]{3,}(?:\s+[A-Za-z][A-Za-z'-]{3,})*)/).map((part, i) =>
+    i % 2 ? `<span class="leak-highlight">${html(part)}</span>` : html(part)).join("");
+}
+
+async function collapseAudits(predicate) {
+  const rows = all(".audit-item").filter(row => predicate(row.dataset));
+  rows.forEach(row => row.classList.add("resolving"));
+  if (rows.length && !reducedMotion()) await new Promise(resolve => setTimeout(resolve, 270));
+}
+
+async function requeue(byRule) {
+  const rule = state.auditFilter;
+  const payload = byRule ? {codes: [rule]} : {paragraph_ids: [...state.selected]};
+  if (byRule ? rule === "all" : !payload.paragraph_ids.length) return;
+  const epoch = state.epoch;
+  const result = await api(bookPath("/requeue"), {method: "POST", body: payload});
+  if (epoch !== state.epoch) return;
+  const ids = new Set(result.paragraph_ids);
+  await collapseAudits(row => ids.has(row.acard));
+  if (epoch !== state.epoch) return;
+  ids.forEach(id => state.selected.delete(id));
+  notice(`已将 ${result.requeued ?? ids.size} 段送回待译队列。`);
+  await Promise.all([loadAudit(), updateEstimate()]);
+}
+
+function resetProofChoices() {
+  $("proofParagraph").replaceChildren(new Option("选择段落", ""));
+  $("proofParagraph").disabled = true;
+}
+
+async function loadProofChoices() {
+  const epoch = state.epoch;
+  const chapter = $("proofChapter").value;
+  resetProofChoices();
+  if (!chapter) return;
+  const {paragraphs} = await api(bookPath(`/paragraphs?chapter=${encodeURIComponent(chapter)}`));
+  if (epoch !== state.epoch || chapter !== $("proofChapter").value) return;
+  $("proofParagraph").append(...paragraphs.map(p =>
+    new Option(`${roleNames[p.role] || p.role} · ${p.source_excerpt || "无图注"}`, p.id)));
+  $("proofParagraph").disabled = !paragraphs.length;
+}
+
+async function openProof(id) {
+  const epoch = state.epoch;
+  const paragraph = await api(proofPath(id));
+  if (epoch !== state.epoch) return;
+  state.proof = paragraph;
+  renderProof();
+  renderPreview();
+}
+
+function proofTable(grid, editable = false) {
+  if (!Array.isArray(grid?.headers) || !Array.isArray(grid?.rows)) return "";
+  const cell = (tag, value, row, col) => `<${tag}>${editable ?
+    `<textarea class="field table-cell" rows="2" aria-label="第 ${row + 1} 行第 ${col + 1} 列" data-cell="${row}:${col}">${html(value)}</textarea>` :
+    html(value)}</${tag}>`;
+  const head = grid.headers.length ? `<thead><tr>${grid.headers.map((value, col) => cell("th", value, 0, col)).join("")}</tr></thead>` : "";
+  const body = grid.rows.map((row, i) => `<tr>${row.map((value, col) => cell("td", value, i + 1, col)).join("")}</tr>`).join("");
+  return `<div class="table-scroll"><table class="proof-table">${head}<tbody>${body}</tbody></table></div>`;
+}
+
+function renderProof() {
+  const p = state.proof;
+  const host = $("proofEditor");
+  const role = roleNames[p.role] || p.role;
+  const source = p.metadata;
+  const translated = source?.translated;
+  const canEdit = p.editable !== false;
+  const grid = p.role === "table" && Array.isArray(source?.rows) && Array.isArray(source?.headers);
+  const target = grid ? (translated || {headers: source.headers.map(() => ""), rows: source.rows.map(row => row.map(() => "")), caption: ""}) : null;
+  const targetText = p.translation || p.text_final || "";
+  const image = p.role === "figure" && /^[0-9a-f]{64}$/.test(p.asset_sha256 || "") ?
+    `<img class="proof-image" src="/api${bookPath(`/assets/${p.asset_sha256}`)}" alt="${html(p.source_text || "原图")}" loading="lazy" />` : "";
+  host.innerHTML = `
+    <form id="proofForm" class="space-y-2.5">
+      <div class="flex items-center justify-between gap-2 text-xs">
+        <span class="asset-badge">${html(role)} · ${html(p.status)}</span>
+        <button class="utility-button" type="button" id="closeProofBtn">收起校样</button>
+      </div>
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-1 proof-serif">
+        <section aria-label="原文" class="proof-column">
+          <span class="config-label">原文</span>
+          ${image}
+          ${grid ? `<p class="proof-text">${html(source.caption)}</p>${proofTable(source)}` :
+            `<p class="proof-text proof-${html(p.role)}">${html(p.source_text)}</p>`}
+        </section>
+        <section aria-label="译文" class="proof-column proof-target">
+          <label for="proofTranslation" class="config-label">${p.role === "figure" ? "译文图注" : grid ? "表格译文 / 表题" : "译文"}</label>
+          ${grid ? `<textarea id="proofTranslation" class="field" rows="2">${html(target.caption)}</textarea>${proofTable(target, true)}` :
+            `<textarea id="proofTranslation" class="field proof-text" rows="5" ${canEdit ? "required" : "readonly"}>${html(targetText)}</textarea>`}
+        </section>
+      </div>
+      <button type="submit" class="utility-button" ${canEdit && !jobActive() ? "" : "disabled"}>保存修订</button>
+    </form>`;
+  host.classList.remove("hidden");
+  $("closeProofBtn").addEventListener("click", () => {
+    host.classList.add("hidden");
+    state.proof = null;
+    $("proofParagraph").value = "";
+    renderPreview();
+  });
+  handle("proofForm", "submit", async event => {
+    event.preventDefault();
+    const epoch = state.epoch;
+    let body = {translation: $("proofTranslation").value};
+    if (grid) {
+      const headers = target.headers.map((_, col) => document.querySelector(`[data-cell="0:${col}"]`).value);
+      const rows = target.rows.map((row, i) => row.map((_, col) => document.querySelector(`[data-cell="${i + 1}:${col}"]`).value));
+      body = {table: {headers, rows, caption: body.translation}};
+    }
+    const updated = await api(proofPath(p.id), {method: "PATCH", body});
+    if (epoch !== state.epoch || state.proof?.id !== p.id) return;
+    state.proof = updated;
+    renderProof();
+    renderPreview();
+    notice("修订已写入书库。");
+    const result = await api(bookPath("/audit"));
+    if (epoch !== state.epoch) return;
+    const remaining = new Set(result.issues.filter(issue => issue.paragraph_id === p.id).map(issue => issue.code));
+    await collapseAudits(row => row.acard === p.id && !remaining.has(row.rule));
+    if (epoch !== state.epoch) return;
+    state.issues = result.issues;
+    if (!remaining.size) state.selected.delete(p.id);
+    if (state.auditFilter !== "all" && !state.issues.some(issue => issue.code === state.auditFilter)) state.auditFilter = "all";
+    renderAudits();
+  });
+}
+
+function renderPreview() {
+  const book = state.books.find(book => book.id === state.bookId);
+  const chapter = state.chapters.find(ch => ch.id === state.proof?.chapter_id);
+  $("previewRunningHeader").textContent = book?.title || "—";
+  $("previewTitle").textContent = chapter ? chapterTitle(chapter) : "";
+  $("previewText").textContent = (state.proof?.translation || state.proof?.source_text || "选择段落时显示文字样张。").slice(0, 460);
+}
+
+
+function renderFormats() {
+  all(".fmt-btn").forEach(btn => {
+    const active = btn.dataset.fmt === state.fmt;
+    btn.setAttribute("aria-pressed", active);
+    btn.className = `fmt-btn py-2 px-2 text-center cursor-pointer font-medium transition-colors ${active ? "bg-[var(--primary)] text-[var(--primary-foreground)]" : "hover:bg-[var(--card)] text-[var(--muted-foreground)]"}`;
+  });
+}
+
+async function exportBook() {
+  const button = $("exportBookBtn");
+  const toast = $("exportToast");
+  const sweep = $("pressSweepOverlay");
+  const epoch = state.epoch;
+  const body = {
+    format: state.fmt.startsWith("pdf") ? "pdf" : state.fmt,
+    mode: state.fmt === "pdf-bi" ? "bilingual" : "monolingual",
+    toc: $("optToc").checked,
+    latin_font: $("optLatinFont").value || null,
+    allow_partial: $("optPartial").checked,
+  };
+  if ($("optSelected").checked) body.chapters = checkedChapters();
+  button.disabled = true;
+  toast.textContent = "正在编译…";
+  toast.classList.remove("hidden");
+  try {
+    const result = await api(bookPath("/render"), {method: "POST", body});
+    if (epoch !== state.epoch) return;
+    sweep.classList.remove("hidden", "press-sweep-bar");
+    void sweep.offsetWidth;
+    sweep.classList.add("press-sweep-bar");
+    sweep.addEventListener("animationend", () => sweep.classList.add("hidden"), {once: true});
+    const link = document.createElement("a");
+    link.href = `/api/exports/${encodeURIComponent(result.export_id)}`;
+    link.download = result.filename;
+    link.textContent = `下载 ${result.filename}`;
+    toast.replaceChildren(link);
+    link.click();
+  } catch (error) {
+    toast.classList.add("hidden");
+    throw error;
+  } finally {
+    updateButtons();
+  }
+}
+
+function showConfig(config) {
+  state.config = config;
+  $("headerProvider").textContent = providerNames[config.provider] || config.provider;
+  $("concurrencyRange").value = config.concurrency;
+  $("concurrencyReadout").textContent = config.concurrency;
+  $("optToc").checked = config.toc;
+  $("optPartial").checked = config.allow_partial;
+  if (![...$("optLatinFont").options].some(option => option.value === config.latin_font)) {
+    $("optLatinFont").add(new Option(config.latin_font, config.latin_font));
+  }
+  $("optLatinFont").value = config.latin_font;
+  $("typstStatus").textContent = config.typst_path ? "Typst 已配置" : "未探测到 Typst";
+  $("fontStatus").textContent = `${config.font_paths.length} 个字体目录`;
+  renderWorkerLanes();
+}
+
+function chooseProvider(provider) {
+  state.provider = provider;
+  const config = state.config;
+  const values = provider === config.provider ? config : config.providers[provider];
+  $("cfgBaseUrl").value = values.base_url;
+  $("cfgFastModel").value = values.fast_model;
+  $("cfgSmartModel").value = values.smart_model;
+  $("cfgApiKey").value = "";
+  $("cfgApiKey").disabled = provider === "ollama";
+  $("forgetKey").disabled = provider === "ollama";
+  $("cfgApiKey").placeholder = config.api_key_sources[provider];
+  $("forgetKey").checked = false;
+  $("providerHint").textContent = `${keyHelp[provider]} · 密钥来源 ${config.api_key_sources[provider]}`;
+  all(".prov-btn").forEach(btn => {
+    const active = btn.dataset.prov === provider;
+    btn.setAttribute("aria-pressed", active);
+    btn.className = `prov-btn py-1.5 cursor-pointer transition-colors ${active ? "bg-[var(--primary)] text-[var(--primary-foreground)] font-semibold" : "text-[var(--muted-foreground)] hover:bg-[var(--card)]"}`;
+  });
+}
+
+function chooseOCR(style) {
+  const config = state.config;
+  const values = style === config.ocr_api_style ? config : config.ocr_profiles[style];
+  $("cfgOcrStyle").value = style;
+  $("cfgOcrUrl").value = values.ocr_base_url;
+  $("cfgOcrModel").value = values.ocr_model;
+  $("cfgOcrKey").value = "";
+  $("cfgOcrKey").placeholder = config.ocr_api_key_sources[style];
+  $("ocrKeyLabel").textContent = `OCR API KEY · ${config.ocr_api_key_sources[style]}`;
+  $("forgetOcrKey").checked = false;
+}
+
+function closeSettings() {
+  $("settingsModal").classList.add("hidden");
+  $("cfgApiKey").value = "";
+  $("cfgOcrKey").value = "";
+  document.querySelector("header").inert = false;
+  document.querySelector("main").inert = false;
+  $("openSettingsBtn").focus();
+}
+
+async function openSettings() {
+  const config = await api("/config");
+  state.config = config;
+  chooseProvider(config.provider);
+  chooseOCR(config.ocr_api_style);
+  $("cfgOcrPurpose").value = config.ocr_purpose;
+  $("cfgTimeout").value = config.timeout;
+  $("cfgTypst").value = config.typst_path;
+  $("cfgFonts").value = config.font_paths.join("\n");
+  $("keySourceList").textContent = Object.entries(config.key_sources).map(([name, source]) => `${name} ${source}`).join(" · ");
+  notice("", "settingsStatus");
+  document.querySelector("header").inert = true;
+  document.querySelector("main").inert = true;
+  const dialog = $("settingsDialog");
+  $("settingsModal").classList.remove("hidden");
+  dialog.classList.remove("modal-enter");
+  void dialog.offsetWidth;
+  dialog.classList.add("modal-enter");
+  $("closeSettingsBtn").focus();
+}
+
+async function saveSettings() {
+  if (!$("cfgTimeout").reportValidity() || !$("cfgTimeout").value) return;
+  const body = {
+    provider: state.provider, base_url: $("cfgBaseUrl").value.trim(),
+    fast_model: $("cfgFastModel").value.trim(), smart_model: $("cfgSmartModel").value.trim(),
+    ocr_api_style: $("cfgOcrStyle").value, ocr_base_url: $("cfgOcrUrl").value.trim(),
+    ocr_model: $("cfgOcrModel").value.trim(), ocr_purpose: $("cfgOcrPurpose").value.trim(),
+    timeout: Number($("cfgTimeout").value), typst_path: $("cfgTypst").value.trim(),
+    font_paths: $("cfgFonts").value.split(/\r?\n/).map(value => value.trim()).filter(Boolean),
+  };
+  for (const [id, clear, key] of [["cfgApiKey", "forgetKey", "api_key"], ["cfgOcrKey", "forgetOcrKey", "ocr_api_key"]]) {
+    if ($(clear).checked) body[key] = null;
+    else if ($(id).value.trim()) body[key] = $(id).value.trim();
+  }
+  const config = await api("/config", {method: "PATCH", body});
+  showConfig(config);
+  closeSettings();
+  renderBook(state.books.find(book => book.id === state.bookId));
+  await updateEstimate();
+}
+
+function setTheme(theme) {
+  document.documentElement.dataset.theme = theme;
+  $("themeToggle").textContent = theme === "dark" ? "亮色" : "暗色";
+}
+
+function activateTheme() {
+  const preferred = localStorage.getItem("typbook-theme") || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+  setTheme(preferred);
+  handle("themeToggle", "click", () => {
+    const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+    setTheme(next);
+    localStorage.setItem("typbook-theme", next);
+  });
+}
+
+function bindActions() {
+  all(".step-tab, .step-tab-m").forEach(btn => btn.addEventListener("click", () => switchStep(Number(btn.dataset.step))));
+  handle("goStep2Btn", "click", () => switchStep(2));
+  handle("goStep3Btn", "click", () => switchStep(3));
+  window.addEventListener("resize", moveNavRuler);
+
+  handle("bookSwitcher", "change", event => selectBook(event.target.value));
+  handle("uploadBtn", "click", () => $("uploadFile").click());
+  const upload = file => {
+    const data = new FormData();
+    data.append("file", file);
+    return ingest(data);
+  };
+  handle("uploadFile", "change", async event => {
+    const file = event.target.files[0];
+    event.target.value = "";
+    if (file) await upload(file);
+  });
+  handle("uploadZone", "dragover", event => {
+    event.preventDefault();
+    $("uploadZone").classList.add("dragging");
+  });
+  handle("uploadZone", "dragleave", () => $("uploadZone").classList.remove("dragging"));
+  handle("uploadZone", "drop", async event => {
+    event.preventDefault();
+    $("uploadZone").classList.remove("dragging");
+    const file = event.dataTransfer.files[0];
+    if (file) await upload(file);
+  });
+  handle("localIngest", "submit", async event => {
+    event.preventDefault();
+    await ingest({path: $("localSourcePath").value.trim()});
+    event.target.reset();
+  });
+
+  handle("chapterTableBody", "change", async event => {
+    const checkbox = event.target;
+    if (!checkbox.classList.contains("ch-check")) return;
+    checkbox.disabled = true;
+    try {
+      await skipChapters({chapters: [Number(checkbox.dataset.ch)], skipped: !checkbox.checked});
+    } catch (error) {
+      checkbox.checked = !checkbox.checked;
+      throw error;
+    } finally {
+      checkbox.disabled = false;
+    }
+  });
+  handle("autoSkipMatterBtn", "click", () => skipChapters({action: "skip_matter"}));
+  handle("selectAllChBtn", "click", () => skipChapters({action: "select_all"}));
+  handle("selectCoreChBtn", "click", () => skipChapters({action: "core_only"}));
+  handle("translateReferences", "change", updateEstimate);
+  all(".preset-btn").forEach(btn => btn.addEventListener("click", () => {
+    state.preset = btn.dataset.preset;
+    updateEstimate().catch(error => notice(error.message));
+  }));
+
+  handle("startOcrBtn", "click", () => startJob("ocr"));
+  handle("prepBtn", "click", () => startJob("prep"));
+  handle("runTranslateBtn", "click", () => startJob("translate"));
+  handle("cancelJobBtn", "click", async () => {
+    if (!state.job) return;
+    const epoch = state.epoch;
+    const job = await api(`/jobs/${encodeURIComponent(state.job.job_id)}/cancel`, {method: "POST"});
+    if (epoch === state.epoch && job.job_id === state.job?.job_id) watchJob(job);
+  });
+  handle("concurrencyRange", "input", event => {
+    $("concurrencyReadout").textContent = event.target.value;
+    renderWorkerLanes();
+  });
+  handle("concurrencyRange", "change", async event => {
+    state.config = await api("/config", {method: "PATCH", body: {concurrency: Number(event.target.value)}});
+  });
+  handle("maxCostInput", "input", renderTelemetry);
+  handle("glossarySearch", "input", renderGlossary);
+  handle("glossaryTableBody", "change", event => updateTerm(event.target));
+  handle("addTermForm", "submit", async event => {
+    event.preventDefault();
+    const epoch = state.epoch;
+    await api(bookPath("/glossary"), {
+      method: "POST", body: {term_src: $("termSource").value.trim(), term_tgt: $("termTarget").value.trim()},
+    });
+    if (epoch !== state.epoch) return;
+    event.target.reset();
+    await loadGlossary();
+  });
+  handle("approveAllGlossaryBtn", "click", async () => {
+    const epoch = state.epoch;
+    await api(bookPath("/glossary/approve-all"), {method: "POST"});
+    if (epoch !== state.epoch) return;
+    await loadGlossary();
+    if (epoch === state.epoch) all("#glossaryTableBody tr[data-grow]").forEach(stamp);
+  });
+
+  handle("auditFilterBar", "click", event => {
+    const chip = event.target.closest("button[data-filter]");
+    if (chip) {
+      state.auditFilter = chip.dataset.filter;
+      renderAudits();
+    }
+  });
+  handle("auditCardsList", "change", event => {
+    const {aid} = event.target.dataset;
+    if (!aid) return;
+    if (event.target.checked) state.selected.add(aid);
+    else state.selected.delete(aid);
+    all(".audit-check").filter(check => check.dataset.aid === aid).forEach(check => {
+      check.checked = event.target.checked;
+    });
+    updateButtons();
+  });
+  handle("auditCardsList", "click", async event => {
+    const id = event.target.closest("[data-proof]")?.dataset.proof;
+    if (id) await openProof(id);
+  });
+  handle("proofChapter", "change", loadProofChoices);
+  handle("proofParagraph", "change", event => event.target.value ? openProof(event.target.value) : undefined);
+  handle("requeueSelectedBtn", "click", () => requeue(false));
+  handle("requeueRuleBtn", "click", () => requeue(true));
+  all(".fmt-btn").forEach(btn => btn.addEventListener("click", () => {
+    state.fmt = btn.dataset.fmt;
+    renderFormats();
+  }));
+  for (const [id, field] of [["optToc", "toc"], ["optLatinFont", "latin_font"], ["optPartial", "allow_partial"]]) {
+    handle(id, "change", async event => {
+      const target = event.target;
+      state.config = await api("/config", {
+        method: "PATCH", body: {[field]: target.type === "checkbox" ? target.checked : target.value},
+      });
+    });
+  }
+  handle("exportBookBtn", "click", exportBook);
+
+  handle("openSettingsBtn", "click", openSettings);
+  handle("closeSettingsBtn", "click", closeSettings);
+  handle("settingsModal", "click", event => { if (event.target === $("settingsModal")) closeSettings(); });
+  handle("settingsDialog", "keydown", event => {
+    if (event.key === "Escape") closeSettings();
+    if (event.key !== "Tab") return;
+    const fields = [...$("settingsDialog").querySelectorAll("button, input, textarea, select")].filter(el => !el.disabled);
+    const first = fields[0];
+    const last = fields.at(-1);
+    if (event.shiftKey && event.target === first) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && event.target === last) {
+      event.preventDefault();
+      first.focus();
+    }
+  });
+  all(".prov-btn").forEach(btn => btn.addEventListener("click", () => chooseProvider(btn.dataset.prov)));
+  handle("cfgOcrStyle", "change", event => chooseOCR(event.target.value));
+  handle("saveSettingsBtn", "click", saveSettings, "settingsStatus");
+}
+
+async function init() {
+  activateTheme();
+  bindActions();
+  renderNavigation();
+  renderFormats();
+  showConfig(await api("/config"));
+  await refreshBooks();
+}
+init().catch(error => notice(error.message));
+

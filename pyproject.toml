@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "typbook"
-version = "0.5.2"
+version = "0.6.0"
 description = "Translate books through a local SQLite IR and typeset Chinese reading editions"
 readme = "README.md"
 license = "MIT"
@@ -15,8 +15,11 @@ dependencies = ["pydantic>=2.7", "typer>=0.12", "rich>=13.7", "pymupdf>=1.24,<2"
 [project.scripts]
 typbook = "typbook.cli.main:app"
 
+[project.optional-dependencies]
+ui = ["fastapi>=0.115", "uvicorn>=0.30", "python-multipart>=0.0.9"]
+
 [dependency-groups]
-dev = ["pytest>=8.0", "ruff>=0.6"]
+dev = ["pytest>=8.0", "ruff>=0.6", "fastapi>=0.115", "uvicorn>=0.30", "python-multipart>=0.0.9"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -24,6 +27,7 @@ where = ["src"]
 [tool.setuptools.package-data]
 "typbook.storage" = ["schema.sql"]
 "typbook.renderer" = ["assets/*.typ"]
+"typbook.web" = ["static/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

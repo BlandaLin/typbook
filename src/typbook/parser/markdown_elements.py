@@ -39,7 +39,9 @@ def image_reference(match: re.Match[str]) -> tuple[str, str]:
     return alt, path
 
 
-def local_asset(reference: str, source: Path, book_id: str, page: int | None) -> AssetRecord | None:
+def local_asset(
+    reference: str, source: Path, book_id: str, page: int | None, *, root: Path | None = None,
+) -> AssetRecord | None:
     if not reference or source == Path():
         return None
     try:
@@ -55,6 +57,10 @@ def local_asset(reference: str, source: Path, book_id: str, page: int | None) ->
         if len(location) >= 2 and all(ch in "/\\" for ch in location[:2]):
             return None
         path = source.parent / location
+        if root is not None:
+            path = path.resolve()
+            if not path.is_relative_to(root):
+                return None
         if not path.is_file():
             return None
         data = path.read_bytes()

@@ -3,7 +3,7 @@
 import json
 from dataclasses import dataclass
 
-from typbook.domain.errors import TypbookError
+from typbook.domain.errors import StorageError, TypbookError
 from typbook.domain.models import (
     BookProfile,
     GlossaryTerm,
@@ -18,16 +18,18 @@ from typbook.translator.prompts import (
     CHAPTER_SUMMARY_PROMPT,
     CHAPTER_TITLE_PROMPT,
     PREP_BOOK_BRIEF_PROMPT,
+    PREP_GLOSSARY_PROMPT,
     with_ocr_source_context,
 )
 from typbook.translator.tables import paragraph_evidence
 from typbook.translator.terms import TermEvidence, normalize_term
 
 
-def chapter_samples(repo, chapter_id, *, translate_references=False):
+def chapter_samples(repo, chapter_id, *, translate_references=False, paragraph_ids=None):
     rows = [
         {"id": p.id, "text": text[:1800]} for p in repo.paragraphs(chapter_id)
         if p.status != ParagraphStatus.SKIPPED
+        and (paragraph_ids is None or p.id in paragraph_ids)
         and (translate_references or p.role != ParagraphRole.REFERENCE)
         and (text := paragraph_evidence(p))
     ]
@@ -36,11 +38,19 @@ def chapter_samples(repo, chapter_id, *, translate_references=False):
     return [rows[i] for i in dict.fromkeys((0, len(rows) // 2, len(rows) - 1))]
 
 
-def book_samples(repo, book_id, *, translate_references=False):
+def book_samples(
+    repo, book_id, *, translate_references=False, chapter_seq_indices=None, paragraph_ids=None,
+):
     samples = []
     chapters = 0
-    for chapter in repo.chapters(book_id):
-        units = chapter_samples(repo, chapter.id, translate_references=translate_references)
+    if paragraph_ids is not None:
+        paragraph_ids = set(paragraph_ids)
+        if paragraph_ids - set(repo.ordered_paragraph_ids(book_id)):
+            raise StorageError("Unknown paragraph ID for this book")
+    for chapter in repo.selected_chapters(book_id, chapter_seq_indices):
+        units = chapter_samples(
+            repo, chapter.id, translate_references=translate_references, paragraph_ids=paragraph_ids,
+        )
         if units:
             chapters += 1
             samples.extend(units)
@@ -56,15 +66,16 @@ class PrepTask:
     title: str
     samples: list
     source_type: str = "native_pdf"
+    include_translated_title: bool = True
 
     @property
     def estimated_output_tokens(self):
         return 200 if self.stage == RunStage.SUMMARY else 350
 
     def messages(self):
-        prompt = (
-            PREP_BOOK_BRIEF_PROMPT if self.stage == RunStage.GLOSSARY else CHAPTER_SUMMARY_PROMPT
-        )
+        prompt = CHAPTER_SUMMARY_PROMPT
+        if self.stage == RunStage.GLOSSARY:
+            prompt = PREP_BOOK_BRIEF_PROMPT if self.include_translated_title else PREP_GLOSSARY_PROMPT
         evidence = json.dumps({"title": self.title, "samples": self.samples}, ensure_ascii=False)
         prompt = with_ocr_source_context(prompt, self.source_type)
         return [ChatMessage("system", prompt), ChatMessage("user", evidence)]
@@ -104,7 +115,7 @@ class PrepTask:
             if key not in existing:
                 terms.append(term.model_copy(update={"term_src": spelling}))
                 existing.add(key)
-        title = data.get("translated_title") or None
+        title = (data.get("translated_title") or None) if self.include_translated_title else None
         if title is not None and not isinstance(title, str):
             raise ValueError("Invalid translated title")
         with repo.atomic():

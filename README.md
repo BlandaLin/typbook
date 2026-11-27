@@ -45,6 +45,22 @@ uv sync --locked
 uv run typbook --help
 ```
 
+## Web Workbench (`typbook ui`)
+
+安装可选 Web 组件。用 pip 安装时执行 `pip install "typbook[ui]"`。
+
+```powershell
+uv sync --extra ui
+uv run typbook ui --workspace ./work
+uv run typbook ui --workspace ./work --db ./previous/book.db --port 8765 --no-browser
+```
+
+工作台默认监听 `127.0.0.1:8765`，启动时打印带本次会话令牌的地址，并在浏览器打开。使用 `--no-browser` 时，可将终端打印的地址粘贴到浏览器。首次访问会写入带 `HttpOnly` 和 `SameSite=Strict` 的会话 Cookie，然后跳转到干净的地址。API 要求有效会话，并校验本机 Host 与请求 Origin。
+
+上传 PDF 或 Markdown，或通过书库打开工作区内已有的数据库。用 `--db` 可另外打开工作区之外的既有书库。三屏依次完成建书与离线预算、术语核准与翻译、双栏校样与导出。校样可预览库内图片与表格，并保留诗节换行。PDF 导出需要本机 Typst，可在系统配置中设置编译器和字体目录。Typst 源文件与配套模板、图片打包为 ZIP，带图 Markdown 同样附带图片下载。
+
+离线预算和校样审计无需模型。启动 OCR 或翻译时，所选服务会收到待处理内容。系统配置仅显示密钥来自环境、当前会话或尚未设置。临时输入的密钥留在当前进程，重启后需重新输入。`~/.typbook/config.json` 仅保留模型、编译器和字体等偏好。
+
 ## 从原生 PDF 到译稿
 
 以下示例把本地的 `source.pdf` 解析到 `work/book.db`。先查看章节编号与三个预设的离线预算。内置费率涵盖部分 DeepSeek、OpenAI、Gemini 和 Claude 模型。

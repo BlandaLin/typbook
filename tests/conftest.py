@@ -42,12 +42,34 @@ def book(repo):
 
 @pytest.fixture(autouse=True)
 def offline(monkeypatch):
-    """Refuse real sockets and credential lookup throughout the test suite."""
+    """Block network clients and credential lookup throughout the test suite."""
     import os
     import socket
+    from threading import local
 
     def forbidden(*args, **kwargs):
         raise AssertionError("Tests must use an offline transport")
+
+    original_socketpair = socket.socketpair
+    original_connect = socket.socket.connect
+    pair_context = local()
+
+    def socketpair(*args, **kwargs):
+        # Windows asyncio builds its internal wakeup pipe from an ephemeral loopback pair.
+        pair_context.active = True
+        try:
+            return original_socketpair(*args, **kwargs)
+        finally:
+            pair_context.active = False
+
+    def connect_pair(sock, address):
+        if (
+            getattr(pair_context, "active", False)
+            and sock.family in (socket.AF_INET, socket.AF_INET6)
+            and address[0] in ("127.0.0.1", "::1")
+        ):
+            return original_connect(sock, address)
+        forbidden()
 
     original = type(os.environ).__getitem__
 
@@ -55,11 +77,13 @@ def offline(monkeypatch):
         if key.upper() in (
             "TYPBOOK_API_KEY", "DEEPSEEK_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY",
             "TYPBOOK_OCR_API_KEY", "SILICONFLOW_API_KEY", "MISTRAL_API_KEY",
+            "GEMINI_API_KEY", "GOOGLE_API_KEY",
         ):
             raise AssertionError("Tests must supply synthetic credentials")
         return original(environ, key)
 
-    monkeypatch.setattr(socket.socket, "connect", forbidden)
+    monkeypatch.setattr(socket, "socketpair", socketpair)
+    monkeypatch.setattr(socket.socket, "connect", connect_pair)
     monkeypatch.setattr(socket.socket, "connect_ex", forbidden)
     monkeypatch.setattr(socket, "getaddrinfo", forbidden)
     monkeypatch.setattr(type(os.environ), "__getitem__", guarded)

@@ -298,6 +298,7 @@ def estimate_book(
             DryRunEstimate(
                 preset=mode,
                 cost_usd=budget.cost,
+                paragraphs=sum(len(target.paragraphs) for target in work),
                 input_cache_hit_tokens=budget.hit,
                 input_cache_miss_tokens=budget.miss,
                 input_cache_write_tokens=budget.write,
