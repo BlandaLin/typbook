@@ -77,11 +77,36 @@ def test_typst_escapes_untrusted_paragraph_text(repo, book, tmp_path):
     TypstRenderer().render(repo, book.id, output, format="typst", allow_partial=True)
     text = output.read_text(encoding="utf-8")
     for escaped in (
-        r"\#panic", r"\$price", r"\*bold\*", r"\_em\_", r"\<p\>", r"\@ref", r"\\docs",
+        r"\#panic", r"\$price", "#emph[bold]", r"\_em\_", r"\<p\>", r"\@ref", r"\\docs",
         r"\[x\]", r"\`code\`", r"\/\*comment", "#noteref[1];.field#noteref[2];(text)",
     ):
         assert escaped in text
     assert special not in text
+
+
+def test_typst_renders_paired_emphasis_and_preserves_literal_stars(repo, book, tmp_path):
+    repo.update_translation(
+        "p1",
+        "* 本章扩展版本\n1909–1911*；2 * 3；https://example.invalid/a*b*c\n"
+        "*什拉赫塔*、*szlachta*、**核心结论**。*文字[^3]*.field [^*] **<文本>**",
+        "drafted",
+    )
+    output = tmp_path / "emphasis.typ"
+    TypstRenderer().render(repo, book.id, output, format="typst", allow_partial=True)
+    text = output.read_text(encoding="utf-8")
+    for formatted in (
+        "#emph[什拉赫塔]", "#emph[szlachta]", "#strong[核心结论]",
+        "#emph[文字#noteref[3]];.field", r"#noteref[\*]", r"#strong[\<文本\>]",
+    ):
+        assert formatted in text
+    for literal in (
+        r"\* 本章扩展版本", r"1909–1911\*", r"2 \* 3",
+        r"https:\/\/example.invalid\/a\*b\*c",
+    ):
+        assert literal in text
+    assert text.count("#emph[") == 3
+    assert text.count("#strong[") == 2
+    assert all(r"\*" + word not in text for word in ("什拉赫塔", "szlachta", "核心结论"))
 
 
 def test_publication_template_spacing_and_type():
@@ -91,6 +116,7 @@ def test_publication_template_spacing_and_type():
     assert "let s = body-size / 12pt" in template
     assert "let leading = (18pt - 8.75pt) * s" in template
     assert "leading: leading, spacing: leading" in template
+    assert "show emph: it => text(font: kai, it.body)" in template
     quote = template.split("show quote.where(block: true):", 1)[1].split("show footnote", 1)[0]
     assert "leading: leading" in quote
     assert "block(sticky: true, breakable: false, above: above, below: below," in template

@@ -672,7 +672,7 @@ def test_deepseek_tools_real_shape_ingests_clean_text_and_audit(
         page = db.execute("SELECT * FROM ocr_pages").fetchone()
         assert page["raw_markdown"] == sanitized_deepseek_response["pages"][0]["text"]
         assert (page["input_tokens"], page["output_tokens"], page["cost_nanousd"]) == (0, 0, 0)
-        assert page["cleaned_markdown"].strip() == "Prologue\n\nThe first paragraph begins here."
+        assert page["cleaned_markdown"].strip() == "## Prologue\n\nThe first paragraph begins here."
         paragraphs = [
             p.source_text for chapter in repo.chapters(book.id) for p in repo.paragraphs(chapter.id)
         ]

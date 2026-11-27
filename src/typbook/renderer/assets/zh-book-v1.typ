@@ -26,6 +26,7 @@
   set document(title: title, author: author)
   set text(font: body-font, size: body-size, lang: "zh", region: "CN",
     cjk-latin-spacing: auto, hyphenate: false)
+  show emph: it => text(font: kai, it.body)
   set par(justify: true, first-line-indent: (amount: 2em, all: true),
     leading: leading, spacing: leading)
   show: content => {

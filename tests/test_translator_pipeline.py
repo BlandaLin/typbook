@@ -189,6 +189,59 @@ def test_unknown_model_uses_zero_rates_with_explicit_unpriced_flag(repo, book):
     assert estimated_priced.cost_usd > 0 and not estimated_priced.unpriced_models
 
 
+def test_ollama_cli_smoke_without_auth_usage_or_thinking_in_translation(
+    repo, book, db_path, monkeypatch,
+):
+    model = "deepseek-r1:8b"
+    sent = []
+
+    def respond(request):
+        assert str(request.url) == "http://127.0.0.1:11434/v1/chat/completions"
+        assert "Authorization" not in request.headers
+        assert request.extensions["timeout"]["read"] == 333
+        payload = json.loads(request.content)
+        assert payload["model"] == model
+        prompt = payload["messages"][-1]["content"]
+        batch = ET.fromstring("<batch>" + prompt[prompt.index("<p id="):] + "</batch>")
+        sent.append([item.attrib["id"] for item in batch])
+        return httpx.Response(200, json={
+            "object": "chat.completion",
+            "model": model,
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": (
+                        "<think>Align the two source passages.\n</think>\n"
+                        '<p id="p1">河流向东流。</p>\n<p id="p2">雨停了。</p>'
+                    ),
+                },
+                "finish_reason": "stop",
+            }],
+        })
+
+    transport = httpx.MockTransport(respond)
+    monkeypatch.setattr(
+        "typbook.cli.translation.OpenAICompatibleClient",
+        lambda **kwargs: OpenAICompatibleClient(**kwargs, transport=transport),
+    )
+    result = CliRunner().invoke(app, [
+        "translate", str(db_path), "--preset", "eco", "--chapters", "1",
+        "--base-url", "http://127.0.0.1:11434", "--fast-model", model, "--smart-model", model,
+        "--timeout", "333",
+    ])
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert sent == [["p1", "p2"]]
+    assert "Drafted 2, polished 0, failed 0" in result.output
+    assert "USD 0.000000000" in result.output and "unpriced model" in result.output
+    assert [(row.status, row.text_final) for row in repo.paragraphs("c1")] == [
+        ("drafted", "河流向东流。"), ("drafted", "雨停了。"),
+    ]
+    assert repo.unpriced_models(book.id) == [model]
+    usage = repo.usage(book.id)
+    assert usage.total_tokens == usage.cost_usd == 0
+
+
 def test_sample_bounds_skips_and_representatives(repo, book):
     repo.set_chapter_skipped(book.id, [1, 2])
     for i in range(21):

@@ -36,6 +36,7 @@ from typbook.translator.audit import (
     AuditSeverity,
     audit_book,
     requeue_audited_paragraphs,
+    validate_requeue_codes,
 )
 from typbook.translator.client import OpenAICompatibleClient, TranslationProvider, resolve_route
 from typbook.translator.pricing import estimate_book
@@ -225,8 +226,22 @@ def audit(
     requeue_severity: Annotated[
         AuditSeverity, typer.Option(help="Minimum severity to requeue.")
     ] = AuditSeverity.HIGH,
+    requeue_code: Annotated[
+        list[str] | None,
+        typer.Option(help="Rule codes to requeue at any severity. Repeat or separate with commas."),
+    ] = None,
 ) -> None:
     """Audit saved translations locally with deterministic checks."""
+    codes = None
+    if requeue_code is not None:
+        codes = {code.strip() for value in requeue_code for code in value.split(",")}
+        try:
+            validate_requeue_codes(codes)
+            if not requeue:
+                raise ValueError("--requeue-code requires --requeue.")
+        except ValueError as exc:
+            typer.echo(f"typbook: {exc}", err=True)
+            raise typer.Exit(1) from exc
     with (
         selected_book(db_path, book, read_only=not requeue) as (repo, record),
         repo.atomic() if requeue else nullcontext(),
@@ -246,7 +261,9 @@ def audit(
             ):
                 raise ValueError("JSON destination must differ from the database and book input")
             json_out.write_text(report.to_json() + "\n", encoding="utf-8")
-        reset_ids = requeue_audited_paragraphs(repo, report, requeue_severity) if requeue else []
+        reset_ids = (
+            requeue_audited_paragraphs(repo, report, requeue_severity, codes=codes) if requeue else []
+        )
 
     console.print(
         f"Audited {report.paragraphs_checked} paragraphs and {report.titles_checked} titles "

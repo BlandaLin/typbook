@@ -31,6 +31,7 @@ FURNITURE = {
     "header": "running_header", "footer": "running_footer", "page_number": "page_number",
     "stamp": "stamp",
 }
+GROUNDED_HEADINGS = {"title": "# ", "sub_title": "## "}
 HEADING = re.compile(r"^[ \t]*(#{1,6})(?:[ \t]+|$)(.*)$")
 QUOTE = re.compile(r"^[ \t]*>[ \t]?")
 FOOTNOTE = re.compile(r"^\s*(?:\\\*+|†|‡|\[\^[^\]]+\]:)\s+")
@@ -50,6 +51,27 @@ UNFINISHED_CLAUSE = re.compile(
 )
 INLINE_MARKDOWN = re.compile(
     rf"\\([{re.escape(punctuation)}])|(`+)(?!`).*?(?<!`)\2(?!`)|`+", re.DOTALL,
+)
+SUPERSCRIPT_DIGITS = "⁰¹²³⁴⁵⁶⁷⁸⁹"
+NOTE_DIGITS = str.maketrans(SUPERSCRIPT_DIGITS, "0123456789")
+NOTE_PUNCTUATION = ".,;:?!”’\"')]。，；：？！"
+SUPERSCRIPT_CONTEXT = re.compile(
+    r"(?P<ticks>`+)(?!`).*?(?<!`)(?P=ticks)(?!`)|\$[^$\n]+\$|\\\(.+?\\\)"
+    rf"|(?P<base>(?<!\w)\w+?|[{re.escape(NOTE_PUNCTUATION)}])"
+    rf"(?P<digits>[{SUPERSCRIPT_DIGITS}]+)"
+)
+EXPONENT_BASES = {
+    "mm", "cm", "dm", "km", "um", "nm", "pm", "fm", "ft", "yd", "in", "mi", "au", "pc", "ly",
+    "ha", "ml", "cl", "dl", "gal", "qt", "pt", "ms", "us", "ns", "ps", "sec", "min", "hr",
+    "mol", "kg", "mg", "ug", "ng", "lb", "oz", "pa", "kpa", "mpa", "gpa", "hz", "khz", "mhz",
+    "ghz", "kw", "mw", "gw", "kwh", "kv", "mv", "ma", "ev", "kev", "mev", "gev", "rad", "sr",
+    "ohm", "mc", "sin", "cos", "tan", "cot", "csc", "sinh", "cosh", "tanh", "ln", "log", "exp",
+}
+YEAR = re.compile(r"(?:1[7-9]|20)[0-9]{2}")
+LATIN_WORD = re.compile(r"[A-Za-z]{2,}")
+MATH_OPERATOR = re.compile(r"[=+*/^×÷−±]\s*$")
+MATH_GROUP = re.compile(
+    r"[=+*/^×÷−±]|\b[a-z0-9]\s*-\s*[a-z0-9]\b|^\s*(?:[A-Za-z]|\d[\d.,]*)\s*$"
 )
 HEADINGS = (Role.HEADING_1, Role.HEADING_2, Role.HEADING_3, Role.HEADING_4)
 
@@ -132,9 +154,19 @@ def clean_grounding(
             if line.strip():
                 removed.append(line)
             continue
-        if kind == "title" and line.strip():
+        if (
+            (label == "text" or label in GROUNDED_HEADINGS)
+            and line.strip() and output and output[-1].strip()
+        ):
+            output.append("")
+        if kind in GROUNDED_HEADINGS and line.strip():
             if not fenced and not HEADING.match(line):
-                line = "# " + line.strip()
+                title = line.strip()
+                existing = re.match(r"^(#{1,6})(?=[^#\s])", title)
+                line = (
+                    f"{existing[1]} {title[existing.end():]}" if existing
+                    else GROUNDED_HEADINGS[kind] + title
+                )
             kind = ""
         output.append(line)
     finish_block()
@@ -162,9 +194,41 @@ class Block:
     prose: bool = False
 
 
-def _text_block(text: str, role: Role = Role.BODY, *, prose: bool = False) -> Block:
+def _superscript_note(match: re.Match[str]) -> str:
+    base, digits = match["base"], match["digits"]
+    if base is None or len(digits) > 3:
+        return match[0]
+    before = match.string[:match.start()]
+    # Asterisks bracketing the word or year are Markdown delimiters.
+    prefix = before.rstrip("*")
+    width = len(before) - len(prefix)
+    if (
+        width in (1, 2) and (not prefix or not prefix[-1].isalnum())
+        and match.string.startswith("*" * width, match.end())
+    ):
+        before = prefix
+    if YEAR.fullmatch(base):
+        if re.search(r"\d[.,]$", before) or MATH_OPERATOR.search(before):
+            return match[0]
+    elif LATIN_WORD.fullmatch(base):
+        if base.lower() in EXPONENT_BASES or MATH_OPERATOR.search(before):
+            return match[0]
+    elif base not in NOTE_PUNCTUATION:
+        return match[0]
+    elif base in {")", "]"}:
+        group = before.rsplit("(" if base == ")" else "[", 1)
+        if len(group) == 2 and MATH_GROUP.search(group[1]):
+            return match[0]
+    return f"{base}[^{digits.translate(NOTE_DIGITS)}]"
+
+
+def _text_block(
+    text: str, role: Role = Role.BODY, *, prose: bool = False, normalize_notes: bool = True,
+) -> Block:
     if prose:
         text = WRAPPED_WORD_HYPHEN.sub("", text)
+    if normalize_notes:
+        text = SUPERSCRIPT_CONTEXT.sub(_superscript_note, text)
     text = INLINE_MARKDOWN.sub(lambda match: match[1] or match[0], text)
     return Block(text, role, prose)
 
@@ -223,7 +287,7 @@ def _blocks(lines: list[str]):
                     i += 1
                     if closing in lines[i - 1]:
                         break
-            yield _text_block("\n".join(lines[start:i]))
+            yield _text_block("\n".join(lines[start:i]), normalize_notes=False)
         elif kind == "quote":
             quote = [QUOTE.sub("", line, count=1)]
             while i < len(lines) and QUOTE.match(lines[i]):

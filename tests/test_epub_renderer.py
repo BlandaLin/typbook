@@ -130,6 +130,34 @@ def test_epub_scene_divider_is_valid_xhtml_and_needs_no_translation(repo, epub_b
     assert style and all(rule in style[1] for rule in ("margin: .9em 0", "text-align: center", "text-indent: 0"))
 
 
+def test_epub_renders_emphasis_in_strict_xhtml_and_preserves_literal_stars(repo, book, tmp_path):
+    target = (
+        "* 本章扩展版本\n1909–1911*；2 * 3；2*3*4；https://example.invalid/a*b*c?x=1&y=2\n"
+        "*什拉赫塔*、*szlachta*、**核心结论**。*文字[^3]*. [^*] **<文本>** * open *"
+    )
+    repo.update_translation("p1", target, "drafted")
+    output = tmp_path / "emphasis.epub"
+    TypstRenderer().render(repo, book.id, output, format="epub", allow_partial=True)
+
+    with ZipFile(output) as archive:
+        chapters = {
+            name: ET.fromstring(archive.read(name))
+            for name in archive.namelist() if name.endswith(".xhtml")
+        }
+    node = chapters["OEBPS/text/ch001.xhtml"].find("./x:body/x:p", NS)
+    assert [em.text for em in node.findall("x:em", NS)] == ["什拉赫塔", "szlachta", "文字"]
+    assert [strong.text for strong in node.findall("x:strong", NS)] == ["核心结论", "<文本>"]
+    assert node.findtext('x:em/x:sup[@class="noteref"]', namespaces=NS) == "3"
+    assert node.findtext('x:sup[@class="noteref"]', namespaces=NS) == "*"
+    visible = "".join(node.itertext())
+    for literal in (
+        "* 本章扩展版本", "1909–1911*", "2 * 3", "2*3*4", "* open *",
+        "https://example.invalid/a*b*c?x=1&y=2",
+    ):
+        assert literal in visible
+    assert all(f"*{word}" not in visible for word in ("什拉赫塔", "szlachta", "核心结论"))
+
+
 @pytest.mark.parametrize("mode", ["monolingual", "bilingual"])
 def test_epub_native_footnotes_and_bibliography(repo, epub_book, tmp_path, mode):
     output = tmp_path / "edition.epub"

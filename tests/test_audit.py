@@ -7,7 +7,7 @@ from typbook.cli.main import app
 from typbook.domain.models import BookRecord, ChapterRecord, GlossaryTerm, ParagraphRecord
 from typbook.storage.db import connect
 from typbook.storage.repository import BookRepository
-from typbook.translator.audit import audit_book, requeue_audited_paragraphs
+from typbook.translator.audit import RULE_CODES, audit_book, requeue_audited_paragraphs
 
 
 def add_rows(repo, rows, chapter_id="c1"):
@@ -282,3 +282,46 @@ def test_cli_audit_selection_full_json_and_requeue(repo, book, db_path, tmp_path
     result = runner.invoke(app, [*command, "--requeue", "--requeue-severity", "medium", "--limit", "0"])
     assert result.exit_code == 0, result.output
     assert next(p for p in repo.paragraphs("c1") if p.id == "medium").status == "pending"
+
+
+@pytest.mark.parametrize("options", [
+    ["--requeue-code", "untranslated_or_english_leak"],
+    ["--requeue-code", "untranslated_or_english_leak, note_ref_mismatch",
+     "--requeue-code", "glossary_drift"],
+])
+def test_cli_audit_requeue_by_rule_overrides_severity(repo, book, db_path, options):
+    add_rows(repo, [
+        ("leak", "They faced precarious conditions.", "他们面临 precarious 的处境。"),
+        ("numbers", "In 1921 a report appeared.", "当年发表了一份报告。"),
+    ])
+    assert flags(audit_book(repo, book.id)) == {
+        ("leak", "untranslated_or_english_leak", "medium"),
+        ("numbers", "number_year_mismatch", "medium"),
+    }
+    result = CliRunner().invoke(app, ["audit", str(db_path), "--requeue", *options])
+    assert result.exit_code == 0, result.output
+    assert "Requeued 1 paragraphs." in result.output
+    rows = {p.id: p for p in repo.paragraphs("c1")}
+    assert rows["leak"].status == "pending" and rows["leak"].text_final == ""
+    assert rows["numbers"].status == "drafted" and rows["numbers"].text_final
+
+
+def test_audit_rejects_unknown_requeue_rules_before_opening_db(repo, book, tmp_path):
+    with pytest.raises(ValueError, match="Unknown --requeue-code"):
+        requeue_audited_paragraphs(repo, audit_book(repo, book.id), codes={"unknown_rule"})
+    missing_db = tmp_path / "missing.db"
+    result = CliRunner().invoke(
+        app, ["audit", str(missing_db), "--requeue", "--requeue-code", "unknown_rule"],
+    )
+    assert result.exit_code != 0 and not missing_db.exists()
+    assert "Unknown --requeue-code 'unknown_rule'" in result.output
+    assert all(code in result.output for code in RULE_CODES)
+
+
+def test_cli_audit_requeue_code_requires_requeue(tmp_path):
+    missing_db = tmp_path / "missing.db"
+    result = CliRunner().invoke(
+        app, ["audit", str(missing_db), "--requeue-code", "untranslated_or_english_leak"],
+    )
+    assert result.exit_code != 0 and not missing_db.exists()
+    assert "--requeue-code requires --requeue" in result.output

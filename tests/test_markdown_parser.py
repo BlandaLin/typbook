@@ -1,10 +1,12 @@
 from hashlib import sha256
 
+import httpx
 import pytest
 from typer.testing import CliRunner
 
 from typbook.cli.main import app
 from typbook.domain.models import BookRecord, SourceType
+from typbook.ocr.client import DeepSeekToolsOCRClient
 from typbook.parser.markdown_parser import MarkdownBookParser, clean_grounding
 from typbook.parser.text import normalize_glyphs
 from typbook.storage.db import connect
@@ -33,13 +35,27 @@ def test_markdown_and_ocr_clean_wrapped_prose_without_joining_separate_blocks(so
     )
     assert parsed.book.source_type == source_type
     assert [paragraph.source_text for paragraph in parsed.paragraphs] == [
-        "The flag in 1914¹ was unmistakably fixed.",
+        "The flag in 1914[^1] was unmistakably fixed.",
         "It was overstated.",
         "left-",
         "right",
         "```text\nleft-\nright\n```",
     ]
     assert all("19141" not in paragraph.source_text for paragraph in parsed.paragraphs)
+
+
+@pytest.mark.parametrize(("source", "expected"), [
+    ("*Archive¹* and “the file”¹². The hearing?⁰⁴¹",
+     "*Archive[^1]* and “the file”[^12]. The hearing?[^041]"),
+    ("1699¹ 1700² 2099³ 2100⁴ 1914¹²³⁴ 1909-1914¹",
+     "1699¹ 1700[^2] 2099[^3] 2100⁴ 1914¹²³⁴ 1909-1914[^1]"),
+    ("m² cm³ mm² ft² yd² in² 2⁸ x² n² a² 1e³ V=length² A*mass²*B",
+     "m² cm³ mm² ft² yd² in² 2⁸ x² n² a² 1e³ V=length² A*mass²*B"),
+    ("(x+y)² $velocity²$ `Archive¹` (report)²", "(x+y)² $velocity²$ `Archive¹` (report)[^2]"),
+])
+def test_only_safe_superscript_note_contexts_are_normalized(source, expected):
+    (paragraph,) = parse_markdown(source).paragraphs
+    assert paragraph.source_text == expected
 
 
 def test_closing_fence_is_a_hard_boundary_and_code_stays_literal():
@@ -118,7 +134,77 @@ def test_grounding_removes_location_tags_and_coordinates(pipe, location):
         f"<{pipe}ref{pipe}>stamp<{pipe}/ref{pipe}>Library stamp\n"
     )
     assert [p.source_text for p in parsed.paragraphs] == ["Prologue", "The first sentence."]
+    assert [p.role for p in parsed.paragraphs] == ["heading_2", "body"]
     assert [(log.rule, log.before_text) for log in parsed.clean_logs] == [("stamp", "Library stamp")]
+
+
+@pytest.fixture
+def deepseek_layout_pages():
+    def block(kind, text):
+        return f"<｜ref｜>{kind}<｜/ref｜><｜box｜>[[12,20,220,70]]<｜/box｜>{text}"
+
+    return [
+        {
+            "object": "ocr.result",
+            "pages": [{"index": 0, "text": "\n".join(block(*item) for item in layout)}],
+        }
+        for layout in (
+            [
+                ("title", "Chapter One"),
+                ("sub_title", "The Inquiry"),
+                ("text", "The archive opened in 1914¹ during the war.³"),
+                ("text", "The surveyed area was 50 km². The margin read 10³ and E=mc²."),
+                ("text", "The clerk compared the records"),
+                ("page_number", "12"),
+            ],
+            [
+                ("header", "Running title"),
+                ("text", "with the letters in the file."),
+                ("text", "The inquiry ended that evening."),
+                ("sub_title", "###The Return"),
+                ("text", "The next morning brought new evidence."),
+            ],
+        )
+    ]
+
+
+def test_deepseek_tools_layout_preserves_paragraphs_and_cross_page_continuation(deepseek_layout_pages):
+    def respond(request):
+        assert request.url.path == "/v1/tools/ocr"
+        assert request.headers["content-type"].startswith("multipart/form-data;")
+        for page, payload in enumerate(deepseek_layout_pages, start=12):
+            if f'filename="page_{page}.jpg"'.encode() in request.content:
+                return httpx.Response(200, json=payload)
+        raise AssertionError("Unexpected OCR page")
+
+    with DeepSeekToolsOCRClient(
+        base_url="http://127.0.0.1:8000/v1", transport=httpx.MockTransport(respond),
+    ) as client:
+        markdown = "\n".join(
+            f"<!-- typbook:page {page} -->\n{client.recognize(b'synthetic', page).raw_markdown}"
+            for page in (12, 13)
+        )
+    book = BookRecord(id="scan", title="Synthetic scan", source_type=SourceType.OCR)
+    cleaned, _ = clean_grounding(markdown, book=book)
+    assert "# Chapter One\n\n## The Inquiry\n\nThe archive" in cleaned
+    assert "\n\n### The Return\n\nThe next morning" in cleaned
+    parsed = PARSER.parse_text(markdown, book=book)
+    assert [(p.role, p.source_text) for p in parsed.paragraphs] == [
+        ("heading_1", "Chapter One"),
+        ("heading_2", "The Inquiry"),
+        ("body", "The archive opened in 1914[^1] during the war.[^3]"),
+        ("body", "The surveyed area was 50 km². The margin read 10³ and E=mc²."),
+        ("body", "The clerk compared the records with the letters in the file."),
+        ("body", "The inquiry ended that evening."),
+        ("heading_3", "The Return"),
+        ("body", "The next morning brought new evidence."),
+    ]
+    merged = parsed.paragraphs[4]
+    assert (merged.page_start, merged.page_end, merged.continues_from_prev) == (12, 13, True)
+    assert parsed.diagnostics.cross_page_merges == 1
+    assert [(log.rule, log.page) for log in parsed.clean_logs] == [
+        ("page_number", 12), ("running_header", 13),
+    ]
 
 
 def test_heading_footnote_blockquote_captions_and_other_markdown_boundaries():

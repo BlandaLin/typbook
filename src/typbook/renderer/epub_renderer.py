@@ -15,13 +15,13 @@ from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 from typbook.domain.errors import RenderError
 from typbook.domain.models import ParagraphRole
 from typbook.renderer.base import RenderMode
+from typbook.renderer.inline import format_inline
 from typbook.renderer.manuscript import (
     Chapter,
     Manuscript,
     Note,
     Passage,
     Reference,
-    format_inline_notes,
 )
 
 _XML = '<?xml version="1.0" encoding="UTF-8"?>\n'
@@ -66,6 +66,11 @@ _SYMBOL_KEYS = {"*": "star", "†": "dagger", "‡": "double-dagger", "§": "sec
 
 def _xml(text: str) -> str:
     return escape(_INVALID_XML.sub("\ufffd", text))
+
+
+def _emphasis(body: str, strong: bool) -> str:
+    tag = "strong" if strong else "em"
+    return f"<{tag}>{body}</{tag}>"
 
 
 def _chapter_path(index: int) -> str:
@@ -138,7 +143,7 @@ class _ChapterXhtml:
 
     def _source(self, passage: Passage) -> str:
         def text_with_notes(text: str) -> str:
-            return format_inline_notes(text, _xml, lambda match: self._marker(match[1]))
+            return format_inline(text, _xml, _emphasis, lambda match: self._marker(match[1]))
 
         return passage.marked_source(text_with_notes, self._reference)
 
@@ -152,7 +157,7 @@ class _ChapterXhtml:
                     return self._marker(match[1], unplaced.pop(index).note)
             return self._marker(match[1])
 
-        text = format_inline_notes(passage.text.target, _xml, marker)
+        text = format_inline(passage.text.target, _xml, _emphasis, marker)
         # Older manuscripts can carry anchor offsets only in the source IR.
         return text + "".join(map(self._reference, unplaced))
 
@@ -181,12 +186,15 @@ class _ChapterXhtml:
         for note_id, note in self.notes.items():
             label = f"{_xml(note.label)} " if note.label else ""
             links = "".join(f' <a class="backref" href="#{ref}">↩</a>' for ref in self.backrefs[note_id])
+            text = format_inline(note.text.target, _xml, _emphasis)
             parts.append(
                 f'<aside id="{note_id}" epub:type="footnote">'
-                f"<p>{label}{_xml(note.text.target)}{links}</p>"
+                f"<p>{label}{text}{links}</p>"
             )
             if self.bilingual and note.text.source != note.text.target:
-                parts.append(self._source_paragraph(label + _xml(note.text.source)))
+                parts.append(self._source_paragraph(
+                    label + format_inline(note.text.source, _xml, _emphasis)
+                ))
             parts.append("</aside>")
         parts.append("</section>")
         return "\n".join(parts)

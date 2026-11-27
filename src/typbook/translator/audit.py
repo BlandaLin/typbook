@@ -310,15 +310,29 @@ def audit_book(
     return AuditReport(book_id, chapters_checked, paragraphs_checked, titles_checked, tuple(issues))
 
 
+def validate_requeue_codes(codes: Collection[str]) -> None:
+    unknown = sorted(set(codes).difference(RULE_CODES))
+    if unknown:
+        names = ", ".join(repr(code) for code in unknown)
+        raise ValueError(f"Unknown --requeue-code {names}. Legal rule codes: {', '.join(RULE_CODES)}")
+
+
 def requeue_audited_paragraphs(
-    repo: BookRepository, report: AuditReport, min_severity: AuditSeverity | str = AuditSeverity.HIGH
+    repo: BookRepository,
+    report: AuditReport,
+    min_severity: AuditSeverity | str = AuditSeverity.HIGH,
+    codes: Collection[str] | None = None,
 ) -> list[str]:
-    """Reset flagged paragraphs. Audit and reset in one transaction for a live database."""
-    minimum = AuditSeverity(min_severity)
+    """Reset flagged paragraphs by code, or by severity when no codes are given."""
+    minimum = AuditSeverity(min_severity) if codes is None else None
+    if codes is not None:
+        validate_requeue_codes(codes)
     ids = list(dict.fromkeys(
         issue.paragraph_id for issue in report.issues
         if issue.paragraph_id is not None
-        and (minimum == AuditSeverity.MEDIUM or issue.severity == AuditSeverity.HIGH)
+        and (issue.code in codes if codes is not None else (
+            minimum == AuditSeverity.MEDIUM or issue.severity == AuditSeverity.HIGH
+        ))
     ))
     if ids:
         repo.reset_paragraphs(paragraph_ids=ids)

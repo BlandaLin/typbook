@@ -10,9 +10,8 @@ from typbook.renderer.manuscript import (
     Passage,
     Reference,
     TextPair,
-    format_inline_notes,
 )
-from typbook.renderer.typst_escape import escape_typst, typst_string
+from typbook.renderer.typst_escape import escape_typst, inline_typst, typst_string
 
 TEMPLATE_NAME = "zh-book-v1.typ"
 
@@ -24,7 +23,7 @@ def _noteref(match: re.Match[str]) -> str:
 
 
 def _text(text: str) -> str:
-    return format_inline_notes(text, escape_typst, _noteref)
+    return inline_typst(text, _noteref)
 
 
 def _pair(text: TextPair, mode: str) -> str:
