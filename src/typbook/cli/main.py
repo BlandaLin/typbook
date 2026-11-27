@@ -18,6 +18,7 @@ from typbook.cli.translation import (
     FastModelOption,
     SmartModelOption,
     TranslateReferencesOption,
+    audit,
     chapters,
     glossary,
     selected_book,
@@ -207,6 +208,7 @@ def parse(
 app.command()(chapters)
 app.command()(skip_chapter)
 app.command()(glossary)
+app.command()(audit)
 app.command()(translate)
 app.command(no_args_is_help=True)(ocr)
 
@@ -232,6 +234,10 @@ def render(
     allow_fallback_fonts: Annotated[
         bool, typer.Option("--allow-fallback-fonts", help="Accept unknown font family warnings.")
     ] = False,
+    toc: Annotated[bool, typer.Option(help="Add a table of contents to the Typst edition.")] = False,
+    latin_font: Annotated[
+        str | None, typer.Option(help="Preferred Western serif font for the Typst edition.")
+    ] = None,
     book: BookOption = None,
 ) -> None:
     """Export a book to PDF, portable Typst source, or Markdown."""
@@ -241,7 +247,7 @@ def render(
             repo, record.id, output or db_path.with_suffix(format.suffix),
             format=format, mode=mode, font_paths=font_path or (), typst=typst,
             allow_partial=allow_partial, strict_fonts=not allow_fallback_fonts,
-            chapter_seq_indices=seq,
+            chapter_seq_indices=seq, show_toc=toc, latin_font=latin_font,
         )
     table = Table(title=Text(record.approved_title or record.title))
     table.add_column("Metric")

@@ -101,6 +101,18 @@ uv run typbook status .\work\scan.db
 
 Balanced 和 Literary 将书级规则、核定书名和已批准的全局术语按固定顺序编码，接着追加章摘要，最后放本批段落和局部术语。同书、同章的请求因此具有相同的起始内容，服务端可复用已缓存的前缀。离线估算按模型从冷缓存起算，实际命中与未命中 token 取自服务端响应并记录在 SQLite 中。通过 `typbook glossary` 可审阅候选术语。[DeepSeek 上下文缓存](https://api-docs.deepseek.com/guides/kv_cache/)
 
+## 本地译文质检
+
+译完后运行 `typbook audit`，离线检查英文残留、注号缺失或改动、显著数字和年份缺失，以及已批准的全局术语偏离。默认以只读方式扫描已译段落和章标题，表格最多展示 50 条。用 `--severity high` 聚焦高优先级问题，`--json-out` 仍会导出所选章节的完整报告。数据库含多本书时用 `--book <ID>` 选书。
+
+```powershell
+uv run typbook audit .\work\book.db --chapters 1,3-5 --json-out .\work\audit.json
+uv run typbook audit .\work\book.db --chapters 3 --requeue
+uv run typbook translate .\work\book.db --chapters 3
+```
+
+`--requeue` 会清空命中高优先级问题的段落译文与错误状态，并将段落重置为待译。加 `--requeue-severity medium` 可一并重置命中中等级别问题的段落。章标题问题需要通过报告定位处理。若只想重译指定段落，可从 JSON 取出对应的 `paragraph_id`，用逗号分隔传给 `translate --paragraphs`。
+
 ## Typst 排版与外挂字体
 
 导出 PDF 时需要外部 Typst CLI。Windows 可运行 `winget install typst`，也可以用 `--typst` 指定可执行文件。查找顺序为 `--typst`、`TYPBOOK_TYPST`、`PATH`、项目的 `.tools/typst/`。导出 Typst 源稿和 Markdown 只需要安装 Typbook。[Typst CLI 安装指南](https://typst.app/open-source/)
@@ -111,9 +123,12 @@ Balanced 和 Literary 将书级规则、核定书名和已批准的全局术语�
 $env:TYPBOOK_FONT_PATH = 'D:\Fonts\SourceHan;D:\Fonts\Noto;D:\Fonts\LXGW'
 typst fonts --font-path D:\Fonts\SourceHan --font-path D:\Fonts\Noto --font-path D:\Fonts\LXGW
 uv run typbook render .\work\book.db --output .\out\book.pdf
+uv run typbook render .\work\book.db --toc --latin-font 'Source Serif 4' --output .\out\book.pdf
 uv run typbook render .\work\book.db --format typst --mode bilingual --output .\out\parallel.typ
 uv run typbook render .\work\book.db --format markdown --mode bilingual --output .\out\parallel.md
 ```
+
+PDF 和 Typst 源稿均支持 `--toc` 和 `--latin-font`。前者在封面后加入无页眉和页码的两级目录，正文从第 1 页开始。后者将已安装的西文衬线字体加入正文和注释的首选字体，中文引号、破折号和省略号仍使用中文衬线字体。两项默认关闭。
 
 `--font-path` 可重复，提供命令行目录后会使用这份列表。环境变量在 Windows 上用分号分隔，在 Linux 和 macOS 上用冒号分隔。默认校样要求编译成功、PDF 非空，且编译器没有报告未知字体家族，三项通过后才原子替换旧 PDF。试排时可显式加 `--allow-fallback-fonts`，摘要会保留字体警告。
 

@@ -81,19 +81,30 @@ def _role(passage: Passage, mode: str) -> str:
     return body
 
 
+def _group(passage: Passage) -> str:
+    if passage.role == ParagraphRole.FOOTNOTE:
+        return "notes-group"
+    if passage.role.startswith("heading_"):
+        return "heading-group"
+    return ""
+
+
 def build_typst(
-    manuscript: Manuscript, *, mode: str = "monolingual", template_name: str = TEMPLATE_NAME
+    manuscript: Manuscript, *, mode: str = "monolingual", template_name: str = TEMPLATE_NAME,
+    show_toc: bool = False, latin_font: str | None = None,
 ) -> str:
     title = typst_string(manuscript.title)
     original_title = (
         f"  original-title: {typst_string(manuscript.book.title)},\n"
         if manuscript.title != manuscript.book.title else ""
     )
+    toc = "  show-toc: true,\n" if show_toc else ""
+    font = f"  latin-font: {typst_string(latin_font)},\n" if latin_font is not None else ""
     preamble = (
         f"#import {typst_string(template_name)}: *\n"
         f"#show: book.with(\n  title: {title},\n"
         f"  author: {typst_string(manuscript.book.author)},\n"
-        f"  running-title: {title},\n{original_title}  mode: {typst_string(mode)},\n)"
+        f"  running-title: {title},\n{original_title}  mode: {typst_string(mode)},\n{toc}{font})"
     )
     blocks = [preamble]
     for chapter in manuscript.chapters:
@@ -103,10 +114,10 @@ def build_typst(
             blocks.append(f"#chapter[{heading}]")
         else:
             blocks.append(f"#chapter([{heading}], short-title: [{short}])")
-        for notes, passages in groupby(chapter.paragraphs, lambda p: p.role == ParagraphRole.FOOTNOTE):
+        for function, passages in groupby(chapter.paragraphs, _group):
             group = [_role(passage, mode) for passage in passages]
-            if notes:
-                blocks.append("#notes-group[\n" + "\n".join(group) + "\n]")
+            if function == "notes-group" or (function == "heading-group" and len(group) > 1):
+                blocks.append(f"#{function}[\n" + "\n".join(group) + "\n]")
             else:
                 blocks.extend(group)
         if chapter.endnotes:

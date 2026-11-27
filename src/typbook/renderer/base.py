@@ -41,6 +41,7 @@ class BookRenderer(Protocol):
         mode: RenderMode | str = RenderMode.MONOLINGUAL,
         allow_partial: bool = False,
         chapter_seq_indices: Collection[int] | None = None,
+        show_toc: bool = False, latin_font: str | None = None,
     ) -> RenderResult:
         """Export the selected book in chapter order and report render diagnostics."""
         ...

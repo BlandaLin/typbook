@@ -7,32 +7,54 @@
 #let author-notes = counter("typbook.author-notes")
 #let translator-notes = counter("typbook.translator-notes")
 
+#let heading-block(reserve, body, above: 0pt, below: 0pt) = {
+  // Reserve space for the next lines even when a heading's trailing gap fits by itself.
+  let room = reserve + below
+  block(sticky: true, breakable: false, above: above, below: below,
+    inset: (bottom: room), body)
+  v(-room)
+}
+
+#let heading-group(body) = heading-block(48pt, body)
+
 #let book(title: "", author: "", running-title: auto, subtitle: none,
-  original-title: none, mode: "monolingual", body) = {
+  original-title: none, mode: "monolingual", show-toc: false, latin-font: none, body) = {
+  let body-size = 12pt
+  let s = body-size / 12pt
+  let leading = (18pt - 8.75pt) * s
+  let body-font = if latin-font == none { serif } else { (latin-font, ..serif) }
   set document(title: title, author: author)
-  set text(font: serif, size: 12pt, lang: "zh", region: "CN",
+  set text(font: body-font, size: body-size, lang: "zh", region: "CN",
     cjk-latin-spacing: auto, hyphenate: false)
   set par(justify: true, first-line-indent: (amount: 2em, all: true),
-    leading: 0.84em, spacing: 0.84em)
+    leading: leading, spacing: leading)
+  show: content => {
+    show regex("[“”‘’…—–‥]"): set text(font: serif) if latin-font != none
+    content
+  }
   set page(paper: "a5", margin: (top: 18mm, x: 18mm, bottom: 20mm))
   set heading(numbering: none)
+  let keep-heading = heading-block.with(36pt * s)
   show heading: set text(font: sans, weight: "bold")
   show heading: set par(first-line-indent: 0pt, justify: false)
   show heading.where(level: 1): set align(center)
   show heading.where(level: 1): set text(size: 22pt)
-  show heading.where(level: 1): set block(above: 0pt, below: 18pt)
+  show heading.where(level: 1): it => keep-heading(it.body, above: 0pt, below: 18pt)
   show heading.where(level: 2): set text(size: 16pt)
+  show heading.where(level: 2): it => keep-heading(it.body, above: 1.4em, below: 0.8em)
   show heading.where(level: 3): set text(size: 14pt)
+  show heading.where(level: 3): it => keep-heading(it.body, above: 1.2em, below: 0.6em)
   show heading.where(level: 4): set text(size: 12pt)
+  show heading.where(level: 4): it => keep-heading(it.body, above: 1em, below: 0.5em)
   show quote.where(block: true): it => {
     set text(font: kai)
-    set par(first-line-indent: 0pt)
+    set par(first-line-indent: 0pt, leading: leading)
     show strong: set text(font: serif, weight: "bold")
     block(inset: (x: 1em), above: 0.8em, below: 0.8em, it.body)
   }
   show footnote.entry: set par(first-line-indent: 0pt)
 
-  // Unnumbered title leaf, followed by an independent logical page sequence.
+  // Front matter is unnumbered. The first chapter starts its own page sequence.
   page(header: none, footer: none, align(center, {
     set par(first-line-indent: 0pt, justify: false)
     v(0.35fr)
@@ -47,6 +69,12 @@
     block(text(size: 8pt, fill: luma(115))[中文排版 · Typbook])
     v(0.12fr)
   }))
+  if show-toc {
+    page(header: none, footer: none, numbering: none, {
+      set par(first-line-indent: 0pt, justify: false)
+      outline(title: [目录], indent: 2em, depth: 2)
+    })
+  }
   let even-title = if running-title == auto { title } else { running-title }
   set page(
     numbering: "1",
@@ -55,14 +83,14 @@
       let physical = here().page()
       let opening = query(<typbook-chapter-start>).any(h => h.location().page() == physical)
       if p > 1 and not opening {
-        set text(size: 8pt, fill: luma(75))
+        set text(size: 8pt, fill: luma(50))
         set par(first-line-indent: 0pt)
         if calc.odd(p) { align(right, running-chapter.get()) } else { align(left, even-title) }
       }
     },
     footer: context {
       let p = counter(page).get().first()
-      set text(size: 9pt)
+      set text(size: 9pt, fill: luma(40))
       set par(first-line-indent: 0pt)
       align(if calc.odd(p) { right } else { left }, str(p))
     },
@@ -141,6 +169,6 @@
   set text(size: 10pt)
   set par(first-line-indent: 0pt, justify: false)
   block(above: 2em, below: 0.7em, sticky: true, text(font: sans, weight: "bold")[注释])
-  grid(columns: (auto, 1fr), column-gutter: 0.75em, row-gutter: 0.6em,
+  grid(columns: (20pt, 1fr), column-gutter: 0.75em, row-gutter: 0.6em,
     align: (right, left), ..items.map(item => (item.n, item.body)).flatten())
 }

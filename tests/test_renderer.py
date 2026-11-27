@@ -84,6 +84,57 @@ def test_typst_escapes_untrusted_paragraph_text(repo, book, tmp_path):
     assert special not in text
 
 
+def test_publication_template_spacing_and_type():
+    template = files("typbook.renderer").joinpath("assets", "zh-book-v1.typ").read_text(
+        encoding="utf-8"
+    )
+    assert "let s = body-size / 12pt" in template
+    assert "let leading = (18pt - 8.75pt) * s" in template
+    assert "leading: leading, spacing: leading" in template
+    quote = template.split("show quote.where(block: true):", 1)[1].split("show footnote", 1)[0]
+    assert "leading: leading" in quote
+    assert "block(sticky: true, breakable: false, above: above, below: below," in template
+    assert "inset: (bottom: room), body)" in template and "v(-room)" in template
+    for level, above, below in [
+        (1, "0pt", "18pt"), (2, "1.4em", "0.8em"),
+        (3, "1.2em", "0.6em"), (4, "1em", "0.5em"),
+    ]:
+        assert (
+            f"show heading.where(level: {level}): "
+            f"it => keep-heading(it.body, above: {above}, below: {below})"
+        ) in template
+    assert "columns: (20pt, 1fr)" in template and "align: (right, left)" in template
+    assert "set text(size: 8pt, fill: luma(50))" in template
+    assert "set text(size: 9pt, fill: luma(40))" in template
+
+
+@pytest.mark.parametrize("options", [[], ["--toc"], ["--latin-font", "Source Serif 4"]])
+def test_cli_typst_toc_and_western_font_are_independent(db_path, manuscript_id, tmp_path, options):
+    output = tmp_path / "book.typ"
+    result = CliRunner().invoke(app, [
+        "render", str(db_path), "--book", manuscript_id, "--format", "typst",
+        "--allow-partial", "--output", str(output), *options,
+    ])
+    assert result.exit_code == 0, result.output
+    source = output.read_text(encoding="utf-8")
+    assert ("show-toc: true" in source) == ("--toc" in options)
+    assert ('latin-font: "Source Serif 4"' in source) == ("--latin-font" in options)
+
+    template = (tmp_path / "zh-book-v1.typ").read_text(encoding="utf-8")
+    assert "show-toc: false, latin-font: none" in template
+    assert 'let serif = ("Source Han Serif SC", "Noto Serif CJK SC")' in template
+    assert "if latin-font == none { serif } else { (latin-font, ..serif) }" in template
+    assert "set text(font: body-font," in template
+    assert 'show regex("[“”‘’…—–‥]"): set text(font: serif) if latin-font != none' in template
+    assert re.search(
+        r"if show-toc \{\s+page\(header: none, footer: none, numbering: none, \{.*?"
+        r"outline\(title: \[目录\], indent: 2em, depth: 2\).*?"
+        r"counter\(page\)\.update\(1\).*?\n  body",
+        template,
+        re.DOTALL,
+    )
+
+
 @pytest.mark.parametrize("format, extension", [("typst", ".typ"), ("markdown", ".md")])
 @pytest.mark.parametrize("mode", ["monolingual", "bilingual"])
 def test_whole_book_roles_versions_and_counts(repo, manuscript_id, tmp_path, format, extension, mode):
@@ -104,6 +155,7 @@ def test_whole_book_roles_versions_and_counts(repo, manuscript_id, tmp_path, for
     assert ("River water" in text) == (mode == "bilingual")
     if format == "typst":
         assert text.count("#chapter") == 1
+        assert "#heading-group[\n#heading(level: 2)" in text
         assert all(re.search(rf"#heading\(level: {level}\)", text) for level in (2, 3, 4))
         assert all(markup in text for markup in (
             "#quote(block: true)", "#caption", "#fn", "#note-block", "#endnotes",

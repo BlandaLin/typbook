@@ -67,6 +67,7 @@ class TypstRenderer(BookRenderer):
         allow_partial: bool = False, typst: str | Path | None = None,
         font_paths: Sequence[str | Path] = (), strict_fonts: bool = True,
         chapter_seq_indices: Collection[int] | None = None,
+        show_toc: bool = False, latin_font: str | None = None,
     ) -> RenderResult:
         format, mode = RenderFormat(format), RenderMode(mode)
         if mode == RenderMode.SOURCE and format != RenderFormat.MARKDOWN:
@@ -97,7 +98,10 @@ class TypstRenderer(BookRenderer):
             bundled = files("typbook.renderer").joinpath("assets", TEMPLATE_NAME).read_bytes()
             template = _template_path(source, output, bundled)
             _validate_paths([source, template] + ([output] if pdf else []), database, original)
-            content = build_typst(manuscript, mode=mode, template_name=template.name)
+            content = build_typst(
+                manuscript, mode=mode, template_name=template.name,
+                show_toc=show_toc, latin_font=latin_font,
+            )
             output.parent.mkdir(parents=True, exist_ok=True)
             if not template.exists():
                 _write(template, bundled)
