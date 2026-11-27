@@ -47,7 +47,7 @@ def plan_work(
             if (
                 (selected is not None and p.id not in selected)
                 or p.status == ParagraphStatus.SKIPPED
-                or p.role == ParagraphRole.DIVIDER
+                or p.translation_exempt
                 or (not translate_references and p.role == ParagraphRole.REFERENCE)
             ):
                 continue

@@ -9,10 +9,9 @@ from hashlib import file_digest
 from pathlib import Path
 from queue import SimpleQueue
 from threading import Event
-from typing import Any
 
 from typbook.domain.errors import TypbookError
-from typbook.domain.models import BookRecord, OCRPageRecord, OCRPageStatus, SourceType
+from typbook.domain.models import AssetRecord, BookRecord, OCRPageRecord, OCRPageStatus, SourceType
 from typbook.ocr.client import (
     DeepSeekToolsOCRClient,
     FatalOCRError,
@@ -20,9 +19,13 @@ from typbook.ocr.client import (
     OCRPageResult,
     resolve_ocr_config,
 )
+from typbook.ocr.figures import extract_figure_assets
+from typbook.ocr.markdown import export_ocr_markdown, ingest_ocr_to_ir
 from typbook.ocr.rasterizer import PDFRasterizer
 from typbook.storage.db import connect, init_db
 from typbook.storage.repository import BookRepository
+
+__all__ = ["OCRPricing", "OCRRunReport", "export_ocr_markdown", "ingest_ocr_to_ir", "run_ocr"]
 
 _NANO_USD = Decimal("0.000000001")
 _ESTIMATED_INPUT_TOKENS = 1500
@@ -120,13 +123,14 @@ def _finish_page(
     book: BookRecord,
     pricing: OCRPricing,
     clean_markdown: Callable[[str, int, BookRecord], str] | None,
-) -> OCRPageRecord | None:
+    rasterizer: PDFRasterizer,
+) -> tuple[OCRPageRecord | None, tuple[AssetRecord, ...]]:
     if future.cancelled():
-        return None
+        return None, ()
     try:
         result = future.result()
         if result is None:
-            return None
+            return None, ()
         raw = result.raw_markdown
         page = OCRPageRecord(
             book_id=book.id, page_num=page.page_num, status=OCRPageStatus.FAILED,
@@ -137,16 +141,20 @@ def _finish_page(
                 result.input_tokens, result.output_tokens, pages_processed=result.pages_processed,
             ),
         )
-        cleaned = clean_markdown(raw, page.page_num, book) if clean_markdown is not None else raw
+        marked, assets = extract_figure_assets(raw, rasterizer.document, page.page_num, book.id)
+        cleaned = clean_markdown(marked, page.page_num, book) if clean_markdown is not None else marked
         if not isinstance(cleaned, str):
             raise TypeError("OCR cleaner must return text")
-        return page.model_copy(update={"status": OCRPageStatus.DONE, "cleaned_markdown": cleaned})
+        return page.model_copy(update={
+            "status": OCRPageStatus.DONE, "cleaned_markdown": cleaned,
+            "asset_markdown": marked if assets else None,
+        }), assets
     except FatalOCRError:
         raise
     except Exception as exc:  # noqa: BLE001 - each injected recognizer failure is checkpointed
         # Transport errors have safe messages. Arbitrary injected errors can carry secrets.
         error = str(exc) if isinstance(exc, TypbookError) else f"OCR page failed ({type(exc).__name__})"
-        return page.model_copy(update={"error_message": error})
+        return page.model_copy(update={"error_message": error}), ()
 
 
 def run_ocr(
@@ -270,8 +278,9 @@ def _process_pages(
                 break
             future = completed.get()
             page = in_flight.pop(future)
+            assets = ()
             try:
-                page = _finish_page(page, future, book, pricing, clean_markdown)
+                page, assets = _finish_page(page, future, book, pricing, clean_markdown, rasterizer)
             except FatalOCRError as exc:
                 if report.fatal_error is None:
                     aborted.set()
@@ -281,7 +290,7 @@ def _process_pages(
                 page = page.model_copy(update={"error_message": str(exc)})
             if page is None:
                 continue
-            repo.upsert_ocr_page(page, preserve_done=not force)
+            repo.upsert_ocr_page(page, preserve_done=not force, assets=assets)
             cost = report.cost_usd + page.cost_usd
             failed = page.status == OCRPageStatus.FAILED
             report = replace(
@@ -295,36 +304,3 @@ def _process_pages(
     if report.fatal_error is not None:
         report = replace(report, aborted_skipped_pages=len(pending) - report.processed_pages - excluded)
     return report
-
-
-def export_ocr_markdown(
-    repo: BookRepository, book_id: str, *, raw: bool = False,
-    prepare_page: Callable[[str], str] | None = None,
-) -> str:
-    """Join completed pages in physical order, using cleaned Markdown by default."""
-    pages = repo.done_ocr_pages(book_id)
-    blocks = []
-    for page in pages:
-        text = page.raw_markdown if raw else page.cleaned_markdown
-        if prepare_page is not None:
-            text = prepare_page(text)
-        blocks.append(f"<!-- typbook:page {page.page_num} -->\n\n" + text.rstrip("\n"))
-    return "\n\n".join(blocks) + "\n" if blocks else ""
-
-
-def ingest_ocr_to_ir(
-    repo: BookRepository,
-    book_id: str,
-    *,
-    parse_markdown: Callable[[str, BookRecord], Any],
-    prepare_page: Callable[[str], str] | None = None,
-) -> bool:
-    """Parse completed raw text so changes to running furniture are audited in the IR."""
-    with repo.atomic():
-        markdown = export_ocr_markdown(repo, book_id, raw=True, prepare_page=prepare_page)
-        if not markdown:
-            return False
-        parsed = parse_markdown(markdown, repo.get_book(book_id))
-        if not parsed.paragraphs and not parsed.clean_logs:
-            return False
-        return repo.save_ocr_parse(parsed)

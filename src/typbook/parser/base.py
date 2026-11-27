@@ -1,8 +1,14 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 
-from typbook.domain.models import BookRecord, ChapterRecord, CleanAuditRecord, ParagraphRecord
+from typbook.domain.models import (
+    AssetRecord,
+    BookRecord,
+    ChapterRecord,
+    CleanAuditRecord,
+    ParagraphRecord,
+)
 
 
 @dataclass(frozen=True)
@@ -44,6 +50,7 @@ class ParseResult:
     paragraphs: tuple[ParagraphRecord, ...]
     diagnostics: ParseDiagnostics
     clean_logs: tuple[CleanAuditRecord, ...] = ()
+    assets: list[AssetRecord] = field(default_factory=list)
 
 
 class BookParser(Protocol):

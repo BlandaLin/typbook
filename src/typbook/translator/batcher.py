@@ -6,7 +6,7 @@ from collections.abc import Iterable
 from xml.etree import ElementTree as ET
 
 from typbook.domain.errors import BatchAlignmentError
-from typbook.domain.models import ParagraphRecord
+from typbook.domain.models import ParagraphRecord, ParagraphRole
 from typbook.translator.prompts import (
     BATCH_DRAFT_INSTRUCTIONS,
     BATCH_POLISH_INSTRUCTIONS,
@@ -20,6 +20,9 @@ _FENCE = re.compile(
     re.DOTALL | re.MULTILINE,
 )
 _THINK = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+ISOLATED_ROLES = {ParagraphRole.TABLE, ParagraphRole.VERSE}
+_SENTENCE_SUFFIX = r"""(?:["'”’」』）】)\]]|[ \t]*\[\^[^\]\r\n]+\])*"""
+_SENTENCE_END = re.compile(rf"[。！？…]+{_SENTENCE_SUFFIX}|[.!?]+{_SENTENCE_SUFFIX}(?=\s|$)")
 
 
 def batches(
@@ -36,6 +39,8 @@ def batches(
             or size + length > max_batch_chars
             or p.chapter_id != batch[-1].chapter_id
             or p.position != batch[-1].position + 1
+            or p.role in ISOLATED_ROLES
+            or batch[-1].role in ISOLATED_ROLES
         ):
             yield batch
             batch, size = [], 0
@@ -43,6 +48,15 @@ def batches(
         size += length
     if batch:
         yield batch
+
+
+def last_sentence(text):
+    text = text.strip()
+    start = 0
+    for punctuation in _SENTENCE_END.finditer(text):
+        if punctuation.end() < len(text):
+            start = punctuation.end()
+    return text[start:].strip()
 
 
 def encode_batch(batch, *, polish=False):
@@ -59,16 +73,12 @@ def encode_batch(batch, *, polish=False):
     return "\n".join(nodes)
 
 
-def batch_prompt(batch, *, polish=False, terms=(), anchor=None):
-    single = len(batch) == 1
-    if single:
-        parts = [SINGLE_POLISH_INSTRUCTIONS if polish else SINGLE_DRAFT_INSTRUCTIONS]
-    else:
-        parts = [BATCH_POLISH_INSTRUCTIONS if polish else BATCH_DRAFT_INSTRUCTIONS]
+def _prompt_context(sources, terms, anchor):
+    parts = []
     local, variants = [], []
     approved = [term for term in terms if term.approved]
     if approved:
-        evidence = TermEvidence(p.source_text for p in batch)
+        evidence = TermEvidence(sources)
         for term in approved:
             spelling = evidence.match(term.term_src)
             if spelling is None:
@@ -83,13 +93,45 @@ def batch_prompt(batch, *, polish=False, terms=(), anchor=None):
         parts.append("原文拼写变体词表 " + json.dumps(variants, ensure_ascii=False))
     if anchor:
         parts.append("上一批末句（只读参考） " + anchor)
+    return parts
+
+
+def batch_prompt(batch, *, polish=False, terms=(), anchor=None):
+    single = len(batch) == 1
+    if single:
+        parts = [SINGLE_POLISH_INSTRUCTIONS if polish else SINGLE_DRAFT_INSTRUCTIONS]
+    else:
+        parts = [BATCH_POLISH_INSTRUCTIONS if polish else BATCH_DRAFT_INSTRUCTIONS]
+    parts.extend(_prompt_context((p.source_text for p in batch), terms, anchor))
     if single:
         paragraph = batch[0]
+        if paragraph.role == ParagraphRole.VERSE:
+            parts.append("逐行翻译，每行与原文一一对应。严格保留换行和空行，禁止合并或增删行。")
         parts.append("原文\n" + paragraph.source_text)
         if polish:
             parts.append("初译\n" + paragraph.text_draft)
     else:
         parts.append(encode_batch(batch, polish=polish))
+    return "\n".join(parts)
+
+
+def table_prompt(cells, *, drafts=None, polish=False, terms=(), anchor=None):
+    instruction = "校订每个表格单元格的译文。" if polish and drafts else "翻译每个表格单元格。"
+    parts = [instruction + (
+        '只返回带原 r 和 c 坐标的 <cell r="行" c="列">译文</cell>，每个坐标恰好一次。'
+        'r="0" 是表头，r="-1" c="-1" 是表题。不要添加任何坐标。'
+        "元素内容里的 &、<、> 分别写为 &amp;、&lt;、&gt;。"
+    )]
+    parts.extend(_prompt_context(cells.values(), terms, anchor))
+    parts.append("输入单元格")
+    for (r, c), text in cells.items():
+        node = ET.Element("cell", r=str(r), c=str(c))
+        if polish and drafts is not None:
+            ET.SubElement(node, "src").text = text
+            ET.SubElement(node, "draft").text = drafts.get((r, c), "")
+        else:
+            node.text = text
+        parts.append(ET.tostring(node, encoding="unicode"))
     return "\n".join(parts)
 
 
@@ -138,4 +180,27 @@ def parse_batch(content, requested_ids):
         result[pid] = value
     if not ids or len(result) != len(ids) or set(result) != set(ids):
         raise BatchAlignmentError(f"Expected IDs {ids}, received {list(result)}")
+    return result
+
+
+def parse_cells(content, requested):
+    try:
+        root = ET.fromstring("<table>" + unfence(content) + "</table>")
+    except ET.ParseError as exc:
+        raise BatchAlignmentError(f"Invalid table cell XML: {exc}") from exc
+    result = {}
+    expected = {(str(r), str(c)): (r, c) for r, c in requested}
+    if (root.text or "").strip():
+        raise BatchAlignmentError("Unexpected text before table cells")
+    for node in root:
+        coord = expected.get((node.get("r"), node.get("c")))
+        value = (node.text or "").strip()
+        if (
+            node.tag != "cell" or len(node) or set(node.attrib) != {"r", "c"}
+            or coord is None or coord in result or not value or (node.tail or "").strip()
+        ):
+            raise BatchAlignmentError("Unexpected, duplicate or empty table cell")
+        result[coord] = value
+    if set(result) != set(requested):
+        raise BatchAlignmentError("Table response is missing required cell coordinates")
     return result

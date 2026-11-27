@@ -27,6 +27,7 @@ from typbook.storage.db import connect, init_db
 from typbook.storage.repository import BookRepository
 
 TABLES = {
+    "assets",
     "books",
     "chapters",
     "paragraphs",

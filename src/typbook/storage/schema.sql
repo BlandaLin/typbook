@@ -14,6 +14,18 @@ CREATE TABLE IF NOT EXISTS books (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS books_source_sha ON books(source_sha256) WHERE source_sha256 <> '';
 
+CREATE TABLE IF NOT EXISTS assets (
+    book_id TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+    sha256 TEXT NOT NULL,
+    mime_type TEXT NOT NULL,
+    width INTEGER NOT NULL CHECK (width > 0),
+    height INTEGER NOT NULL CHECK (height > 0),
+    data BLOB NOT NULL CHECK (typeof(data) = 'blob' AND length(data) > 0),
+    source_page INTEGER CHECK (source_page > 0),
+    bbox_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(bbox_json)),
+    PRIMARY KEY (book_id, sha256)
+) WITHOUT ROWID;
+
 CREATE TABLE IF NOT EXISTS chapters (
     id TEXT PRIMARY KEY NOT NULL,
     book_id TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
@@ -30,11 +42,14 @@ CREATE TABLE IF NOT EXISTS paragraphs (
     position INTEGER NOT NULL CHECK (position >= 0),
     source_text TEXT NOT NULL,
     role TEXT NOT NULL CHECK (role IN ('heading_1','heading_2','heading_3','heading_4',
-        'body','blockquote','caption','footnote','endnote','inset','reference','divider')),
+        'body','blockquote','caption','footnote','endnote','inset','reference','divider',
+        'figure','table','verse','verbatim','callout')),
     page_start INTEGER CHECK (page_start > 0),
     page_end INTEGER CHECK (page_end > 0 AND page_end >= page_start),
     bboxes_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(bboxes_json)),
     note_refs_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(note_refs_json)),
+    asset_sha256 TEXT,
+    meta_json TEXT CHECK (meta_json IS NULL OR json_valid(meta_json)),
     continues_from_prev INTEGER NOT NULL DEFAULT 0 CHECK (continues_from_prev IN (0,1)),
     batch_id TEXT,
     text_draft TEXT NOT NULL DEFAULT '',
@@ -97,6 +112,7 @@ CREATE TABLE IF NOT EXISTS ocr_pages (
     image_sha256 TEXT NOT NULL DEFAULT '',
     raw_markdown TEXT NOT NULL DEFAULT '',
     cleaned_markdown TEXT NOT NULL DEFAULT '',
+    asset_markdown TEXT,
     status TEXT NOT NULL CHECK (status IN ('pending','done','failed')),
     model TEXT NOT NULL DEFAULT '',
     input_tokens INTEGER NOT NULL DEFAULT 0 CHECK (input_tokens >= 0),

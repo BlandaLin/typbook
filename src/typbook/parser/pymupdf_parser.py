@@ -9,14 +9,14 @@ from typbook.domain.errors import TypbookError
 from typbook.domain.models import BookRecord, SourceType
 from typbook.parser.base import BookParser, ParseResult
 from typbook.parser.geometry import (
-    build_profile,
     describe_page,
     extract_page,
     page_numbers,
-    strip_marginals,
 )
+from typbook.parser.native_profile import build_profile, strip_marginals
 from typbook.parser.structure import assemble, check_text
 from typbook.parser.text import normalize_glyphs
+from typbook.parser.visuals import collect_bitmaps, detect_visuals
 
 
 class PyMuPDFBookParser(BookParser):
@@ -35,9 +35,20 @@ class PyMuPDFBookParser(BookParser):
                 meta = doc.metadata
                 outline = [(level, normalize_glyphs(name), number)
                            for level, name, number in doc.get_toc() if any(c.isalnum() for c in name)]
+                covers = {n for _, name, n in outline
+                          if name.strip().casefold() in {"cover", "front cover", "封面"}}
                 # Running furniture and modal typography need evidence from the entire book,
                 # including when the requested output is a single physical page.
-                geometry = [extract_page(page) for page in doc]
+                image_pages, repeated = collect_bitmaps(doc)
+                geometry = []
+                for native, images in zip(doc, image_pages, strict=True):
+                    number = native.number + 1
+                    drawings = native.get_drawings()
+                    visuals = detect_visuals(native, images.candidates, repeated, drawings, digest,
+                                             render=number in numbers and number not in covers)
+                    geometry.append(extract_page(native, images, len(drawings), visuals))
+                    if number in numbers:
+                        visuals.record_masks(digest, number)
         except (RuntimeError, pymupdf.FileDataError) as exc:
             raise TypbookError(f"Cannot read PDF {source.name}: {exc}") from exc
 
@@ -47,9 +58,9 @@ class PyMuPDFBookParser(BookParser):
                           author=author if author is not None else (meta.get("author") or ""),
                           source_language=source_lang, target_language=target_lang)
         logs = [log for log in strip_marginals(geometry, book.id) if log.page in numbers]
-        covers = {n for _, name, n in outline if name.strip().casefold() in {"cover", "front cover", "封面"}}
         profile = build_profile([p for p in geometry if p.number not in covers])
         selected = [geometry[n - 1] for n in numbers]
+        logs.extend(log for page in selected for log in page.visuals.logs)
         details = [describe_page(p, p.number in covers) for p in selected]
         pua = Counter()
         for page in selected:
@@ -60,5 +71,10 @@ class PyMuPDFBookParser(BookParser):
         preceding = [page for page in geometry[:numbers.start - 1] if page.number not in covers]
         chapters, paragraphs, merges = assemble(selected, profile, outline, book.id, excluded,
                                                 preceding=preceding)
+        assets = {}
+        for page in selected:
+            for region in page.visuals.regions:
+                if region.asset:
+                    assets.setdefault(region.asset.sha256, region.asset)
         return ParseResult(book, chapters, paragraphs, replace(diagnostics, cross_page_merges=merges),
-                           tuple(logs))
+                           tuple(logs), assets=list(assets.values()))

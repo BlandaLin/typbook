@@ -116,7 +116,7 @@ def test_grounding_preserves_untagged_structures_after_furniture():
         + "<|ref|>title<|/ref|><|det|>[[0,0,50,6]]<|/det|> Plain tagged title\n"
     )
     assert [p.source_text for p in parsed.paragraphs] == [
-        "Untagged heading", "Column | Value\n--- | ---\nx | y", "```\nliteral code\n```",
+        "Untagged heading", "| Column | Value |\n| --- | --- |\n| x | y |", "```\nliteral code\n```",
         "Plain tagged title",
     ]
     assert [c.title for c in parsed.chapters] == ["Untagged heading", "Plain tagged title"]
@@ -228,11 +228,11 @@ def test_heading_footnote_blockquote_captions_and_other_markdown_boundaries():
     assert [chapter.title for chapter in parsed.chapters] == ["Body", "A chapter", "Last chapter"]
     assert [p.role for p in parsed.paragraphs] == [
         "body", "heading_2", "heading_3", "heading_4", "blockquote", "footnote",
-        "caption", "caption", "body", "caption", "body", "body", "body", "divider", "body",
+        "caption", "caption", "figure", "table", "verbatim", "body", "divider", "body",
         "heading_2", "body",
     ]
-    assert [p.source_text for p in parsed.paragraphs[10:15]] == [
-        "Term | Meaning\n--- | ---\none | two", "$$\nx = y + z\n$$",
+    assert [p.source_text for p in parsed.paragraphs[8:14]] == [
+        "a caption under the image", "| Term | Meaning |\n| --- | --- |\n| one | two |", "$$\nx = y + z\n$$",
         "- First item\n  continued here\n- Second item", "---",
         "Ordinary text on a first line and a second line.",
     ]
@@ -245,7 +245,10 @@ def test_short_standalone_image_caption_across_a_blank_line():
         "![Image](diagram.jpg)\n\nA short description.\n\n"
         "![Another image](second.jpg)\n\nAn ordinary paragraph\nwrapped over two lines.\n"
     )
-    assert [p.role for p in parsed.paragraphs] == ["body", "caption", "body", "body"]
+    assert [(p.role, p.source_text) for p in parsed.paragraphs] == [
+        ("figure", "A short description."), ("figure", "Another image"),
+        ("body", "An ordinary paragraph wrapped over two lines."),
+    ]
 
 
 def test_notes_are_classified_before_unescaping_non_code_text():
@@ -263,7 +266,7 @@ def test_notes_are_classified_before_unescaping_non_code_text():
         ("footnote", "[^1]: Numbered note"),
         ("body", "* bullet"),
         ("body", r"[brackets] _ (parentheses) - # * `\*` ``\_ with ` inside`` *"),
-        ("body", code),
+        ("verbatim", code),
     ]
 
 
@@ -302,7 +305,8 @@ def test_markdown_dividers_are_standalone_and_do_not_match_symbol_prefixes():
     prose = ["***emphasis***", "---prefix", "A * * * fragment", "```\n---\n```"]
     parsed = parse_markdown("\n\n".join(dividers + prose))
     assert [(p.role, p.source_text) for p in parsed.paragraphs] == (
-        [("divider", text) for text in dividers] + [("body", text) for text in prose]
+        [("divider", text) for text in dividers] + [("body", text) for text in prose[:-1]]
+        + [("verbatim", prose[-1])]
     )
 
 

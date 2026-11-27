@@ -5,6 +5,7 @@ from importlib.resources import files
 from pathlib import Path
 
 from typbook.domain.errors import StorageError
+from typbook.domain.models import ParagraphRole
 
 
 @contextmanager
@@ -47,7 +48,7 @@ def _paragraphs_schema(db: sqlite3.Connection) -> str:
 
 
 def _paragraphs_need_rebuild(schema: str) -> bool:
-    return bool(schema) and ("'reference'" not in schema or "'divider'" not in schema)
+    return bool(schema) and any(f"'{role}'" not in schema for role in ParagraphRole)
 
 
 def _needs_migration(db: sqlite3.Connection) -> bool:
@@ -58,13 +59,16 @@ def _needs_migration(db: sqlite3.Connection) -> bool:
     runs = {row["name"] for row in db.execute("PRAGMA table_info(translation_runs)")}
     books = {row["name"] for row in db.execute("PRAGMA table_info(books)")}
     chapters = {row["name"] for row in db.execute("PRAGMA table_info(chapters)")}
+    ocr = {row["name"] for row in db.execute("PRAGMA table_info(ocr_pages)")}
     return (
         _paragraphs_need_rebuild(schema)
         or not {"text_final", "text_draft", "text_polished", "error_message"} <= paragraphs
+        or not {"asset_sha256", "meta_json"} <= paragraphs
         or not {"reasoning_tokens", "unpriced_model", "input_cache_write_tokens"} <= runs
         or not {"brief_prepared", "ocr_ingest_sha256", "source_type"} <= books
         or "title_tgt" not in chapters
-        or not db.execute("PRAGMA table_info(ocr_pages)").fetchone()
+        or "asset_markdown" not in ocr
+        or not db.execute("PRAGMA table_info(assets)").fetchone()
     )
 
 
@@ -129,6 +133,10 @@ def _migrate(db: sqlite3.Connection) -> None:
         for column in ("text_final", "text_draft", "text_polished", "error_message"):
             if column not in columns:
                 db.execute(f"ALTER TABLE paragraphs ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
+        if "asset_sha256" not in columns:
+            db.execute("ALTER TABLE paragraphs ADD COLUMN asset_sha256 TEXT")
+        if "meta_json" not in columns:
+            db.execute("ALTER TABLE paragraphs ADD COLUMN meta_json TEXT CHECK (meta_json IS NULL OR json_valid(meta_json))")
         db.execute("""UPDATE paragraphs SET text_final=translation,
                       text_draft=CASE WHEN status IN ('drafted','failed','skipped')
                                       THEN translation ELSE text_draft END,
@@ -160,3 +168,5 @@ def _migrate(db: sqlite3.Connection) -> None:
         chapters = {r["name"] for r in db.execute("PRAGMA table_info(chapters)")}
         if "title_tgt" not in chapters:
             db.execute("ALTER TABLE chapters ADD COLUMN title_tgt TEXT NOT NULL DEFAULT ''")
+        if "asset_markdown" not in {r["name"] for r in db.execute("PRAGMA table_info(ocr_pages)")}:
+            db.execute("ALTER TABLE ocr_pages ADD COLUMN asset_markdown TEXT")

@@ -193,6 +193,8 @@ uv run typbook translate .\work\book.db --chapters 3
 
 EPUB 3 由 Typbook 直接生成，包含封面、章节目录和阅读器原生脚注。Markdown 便于校阅，可用 Typora 或 Obsidian 打开。两种格式均只需安装 Typbook。
 
+v0.5.2 从原生 PDF 保全配图、矢量图表和复杂表格的高清快照，也能按 OCR 定位框从扫描页裁图。图中文字被排除在正文抽取之外，附近的图注或表题进入翻译。规整表格按单元格翻译，诗歌保留分行，代码与独立公式原样透传，侧栏单独排版。图片随书存入 SQLite。EPUB 内含图片，Typst 和 Markdown 将引用的图片写到输出旁的 `assets/`。
+
 ```powershell
 uv run typbook render .\work\book.db --format epub --mode bilingual --output .\out\parallel.epub
 uv run typbook render .\work\book.db --format markdown --mode bilingual --output .\out\parallel.md

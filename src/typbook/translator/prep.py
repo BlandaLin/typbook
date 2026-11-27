@@ -20,22 +20,20 @@ from typbook.translator.prompts import (
     PREP_BOOK_BRIEF_PROMPT,
     with_ocr_source_context,
 )
+from typbook.translator.tables import paragraph_evidence
 from typbook.translator.terms import TermEvidence, normalize_term
 
 
 def chapter_samples(repo, chapter_id, *, translate_references=False):
     rows = [
-        p for p in repo.paragraphs(chapter_id)
+        {"id": p.id, "text": text[:1800]} for p in repo.paragraphs(chapter_id)
         if p.status != ParagraphStatus.SKIPPED
-        and p.role != ParagraphRole.DIVIDER
         and (translate_references or p.role != ParagraphRole.REFERENCE)
+        and (text := paragraph_evidence(p))
     ]
     if not rows:
         return []
-    return [
-        {"id": rows[i].id, "text": rows[i].source_text[:1800]}
-        for i in dict.fromkeys((0, len(rows) // 2, len(rows) - 1))
-    ]
+    return [rows[i] for i in dict.fromkeys((0, len(rows) // 2, len(rows) - 1))]
 
 
 def book_samples(repo, book_id, *, translate_references=False):
@@ -146,7 +144,9 @@ class ChapterTitleTask:
 
 
 def book_prep_task(repo, book_id, work, *, preset, translate_references=False):
-    if preset != PresetName.ECO and any(target.paragraphs for target in work):
+    if preset != PresetName.ECO and any(
+        paragraph_evidence(p) for target in work for p in target.paragraphs
+    ):
         book = repo.get_book(book_id)
         if not book.brief_prepared and not (
             book.profile != BookProfile() and repo.list_glossary_terms(book_id)
@@ -163,7 +163,10 @@ def chapter_prep_tasks(repo, work, *, preset, translate_references=False):
         chapter = target.chapter
         if chapter.needs_title_translation:
             yield ChapterTitleTask(chapter.id, chapter.title_src, chapter.title_tgt)
-        if prepare_context and target.paragraphs and not chapter.summary.strip():
+        if (
+            prepare_context and not chapter.summary.strip()
+            and any(paragraph_evidence(p) for p in target.paragraphs)
+        ):
             samples = chapter_samples(repo, chapter.id, translate_references=translate_references)
             if source_type is None:
                 source_type = repo.get_book(chapter.book_id).source_type

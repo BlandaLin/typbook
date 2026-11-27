@@ -128,6 +128,52 @@
   body
 })
 
+#let book-figure(path, caption: none) = block(breakable: false, width: 100%, {
+  set par(first-line-indent: 0pt, justify: false)
+  show figure.caption: set text(size: 10pt)
+  context {
+    let bounds = measure(image(path))
+    let width = calc.min(112mm, bounds.width, 110mm * (bounds.width / bounds.height))
+    figure(image(path, width: width), caption: caption, numbering: none, supplement: none)
+  }
+})
+
+#let book-table(columns, caption: none, headers: (), rows: ()) = {
+  set text(size: 10pt)
+  set par(first-line-indent: 0pt, justify: false, leading: 0.5em)
+  if caption != none {
+    block(sticky: true, below: 0.55em, align(center, caption))
+  }
+  let top = table.hline(stroke: 1pt)
+  let bottom = table.hline(stroke: 1pt)
+  let head = if headers.len() == 0 {
+    top
+  } else {
+    table.header(repeat: true, top, ..headers.map(cell => strong(cell)), table.hline(stroke: 0.5pt))
+  }
+  table(columns: (1fr,) * columns, stroke: none, inset: (x: 5pt, y: 4pt),
+    head, ..rows.flatten(), bottom)
+}
+
+#let verse-block(body) = block(inset: (left: 2em), above: 0.8em, below: 0.8em, {
+  set text(font: kai)
+  set par(first-line-indent: 0pt, justify: false, leading: 0.85em)
+  body
+})
+
+#let verbatim-block(body) = block(width: 100%, fill: luma(248), stroke: 0.4pt + luma(215),
+  inset: 8pt, above: 0.8em, below: 0.8em, {
+    set par(first-line-indent: 0pt, justify: false)
+    show raw: set text(size: 9pt)
+    body
+  })
+
+#let callout-block(body) = block(width: 100%, fill: luma(248),
+  stroke: (left: 1.2pt + luma(150)), inset: (x: 11pt, y: 8pt), above: 0.8em, below: 0.8em, {
+    set par(first-line-indent: 0pt, leading: 0.65em)
+    body
+  })
+
 #let scene-divider() = block(width: 100%, above: 0.9em, below: 0.9em, {
   set par(first-line-indent: 0pt, justify: false)
   align(center, text(fill: luma(120), "*  *  *"))

@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 from typbook.domain.errors import StorageError
 from typbook.domain.models import (
+    AssetRecord,
     BookProfile,
     BookRecord,
     BookUsage,
@@ -21,7 +22,7 @@ from typbook.domain.models import (
     TranslationRunRecord,
 )
 from typbook.storage.ocr import OCRRepositoryMixin
-from typbook.storage.translation import TranslationRepositoryMixin
+from typbook.storage.translation import STATUS_FOR_COUNTS, TranslationRepositoryMixin
 
 if TYPE_CHECKING:
     from typbook.parser.base import ParseResult
@@ -35,11 +36,17 @@ INSERT_CHAPTER = """INSERT INTO chapters (id,book_id,position,title,title_tgt,su
     VALUES (:id,:book_id,:position,:title,:title_tgt,:summary)"""
 INSERT_PARAGRAPH = """INSERT INTO paragraphs
     (id,chapter_id,position,source_text,role,page_start,page_end,batch_id,translation,status,preset,
-     bboxes_json,note_refs_json,continues_from_prev,text_draft,text_polished,text_final,error_message)
+     bboxes_json,note_refs_json,continues_from_prev,text_draft,text_polished,text_final,error_message,
+     asset_sha256,meta_json)
     VALUES (:id,:chapter_id,:position,:source_text,:role,:page_start,:page_end,:batch_id,:translation,
-            :status,:preset,:bboxes_json,:note_refs_json,:continues_from_prev,:text_draft,:text_polished,:text_final,:error_message)"""
+            :status,:preset,:bboxes_json,:note_refs_json,:continues_from_prev,:text_draft,:text_polished,
+            :text_final,:error_message,:asset_sha256,:meta_json)"""
 INSERT_LOG = """INSERT INTO clean_audit_logs (id,book_id,rule,before_text,after_text,page,evidence_json)
     VALUES (:id,:book_id,:rule,:before_text,:after_text,:page,:evidence_json)"""
+INSERT_ASSET = """INSERT INTO assets
+    (book_id,sha256,mime_type,width,height,data,source_page,bbox_json)
+    VALUES (:book_id,:sha256,:mime_type,:width,:height,:data,:source_page,:bbox_json)
+    ON CONFLICT(book_id,sha256) DO NOTHING"""
 
 
 class BookRepository(OCRRepositoryMixin, TranslationRepositoryMixin):
@@ -77,9 +84,37 @@ class BookRepository(OCRRepositoryMixin, TranslationRepositoryMixin):
         return book
 
     def _insert_parsed_content(self, parsed: "ParseResult") -> None:
+        self._insert_assets(parsed.book.id, parsed.assets)
         self.db.executemany(INSERT_CHAPTER, (c.model_dump() for c in parsed.chapters))
         self.db.executemany(INSERT_PARAGRAPH, (p.model_dump() for p in parsed.paragraphs))
         self.db.executemany(INSERT_LOG, (log.model_dump() for log in parsed.clean_logs))
+
+    def _insert_assets(self, book_id: str, assets: Iterable[AssetRecord]) -> None:
+        for asset in assets:
+            if asset.book_id != book_id:
+                raise StorageError("Asset belongs to another book")
+            self.db.execute(INSERT_ASSET, asset.model_dump())
+
+    def upsert_asset(self, asset: AssetRecord) -> None:
+        with self.atomic():
+            self._insert_assets(asset.book_id, (asset,))
+
+    def _has_assets(self) -> bool:
+        return self.db.execute("PRAGMA table_info(assets)").fetchone() is not None
+
+    def get_asset(self, book_id: str, sha256: str) -> AssetRecord | None:
+        if not self._has_assets():
+            return None
+        row = self.db.execute(
+            "SELECT * FROM assets WHERE book_id=? AND sha256=?", (book_id, sha256)
+        ).fetchone()
+        return AssetRecord(**row) if row else None
+
+    def list_book_assets(self, book_id: str) -> list[AssetRecord]:
+        if not self._has_assets():
+            return []
+        rows = self.db.execute("SELECT * FROM assets WHERE book_id=? ORDER BY sha256", (book_id,))
+        return [AssetRecord(**row) for row in rows]
 
     def save_parsed_book(self, parsed: "ParseResult", *, replace: bool = False) -> None:
         digest = parsed.book.source_sha256
@@ -163,7 +198,9 @@ class BookRepository(OCRRepositoryMixin, TranslationRepositoryMixin):
                    text_draft=CASE WHEN :status='drafted' THEN :value WHEN :status='pending' THEN ''
                                    ELSE text_draft END,
                    text_polished=CASE WHEN :status='polished' THEN :value
-                                      WHEN :status IN ('skipped','failed') THEN text_polished ELSE '' END
+                                      WHEN :status IN ('skipped','failed') THEN text_polished ELSE '' END,
+                   meta_json=CASE WHEN :status='pending' AND role='table'
+                                    THEN json_remove(meta_json,'$.translated','$.draft') ELSE meta_json END
                    WHERE id=:id AND (:status != 'polished' OR status IN ('drafted','polished'))""",
                 {"value": translation, "status": status, "id": paragraph_id},
             )
@@ -182,7 +219,10 @@ class BookRepository(OCRRepositoryMixin, TranslationRepositoryMixin):
         """Clear translations. An explicit target preset is applied to the same selection."""
         if (chapter_id is None) == (paragraph_ids is None):
             raise ValueError("Choose one chapter or one list of paragraph IDs")
-        sql = "UPDATE paragraphs SET translation='', text_final='', text_draft='', text_polished='', error_message='', status='pending', preset=coalesce(?,preset)"
+        sql = """UPDATE paragraphs SET translation='', text_final='', text_draft='', text_polished='',
+                 error_message='', status='pending', preset=coalesce(?,preset),
+                 meta_json=CASE WHEN role='table' THEN json_remove(meta_json,'$.translated','$.draft')
+                                ELSE meta_json END"""
         with self.atomic():
             if chapter_id is not None:
                 return self.db.execute(sql + " WHERE chapter_id=?", (preset, chapter_id)).rowcount
@@ -215,8 +255,9 @@ class BookRepository(OCRRepositoryMixin, TranslationRepositoryMixin):
     ) -> dict[ParagraphStatus, int]:
         counts = dict.fromkeys(ParagraphStatus, 0)
         for status, count in self.db.execute(
-            """SELECT p.status,count(*) FROM paragraphs p JOIN chapters c ON c.id=p.chapter_id
-               WHERE c.book_id=? AND (? OR p.role<>'divider') GROUP BY p.status""",
+            f"""SELECT {STATUS_FOR_COUNTS} AS counted_status,count(*)
+                FROM paragraphs p JOIN chapters c ON c.id=p.chapter_id
+                WHERE c.book_id=? AND (? OR p.role<>'divider') GROUP BY counted_status""",
             (book_id, include_dividers),
         ):
             counts[ParagraphStatus(status)] = count

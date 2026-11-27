@@ -15,6 +15,8 @@ from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 from typbook.domain.errors import RenderError
 from typbook.domain.models import ParagraphRole
 from typbook.renderer.base import RenderMode
+from typbook.renderer.book_elements import asset_filename, verbatim_content
+from typbook.renderer.epub_elements import ELEMENT_STYLES, figure, table
 from typbook.renderer.inline import format_inline
 from typbook.renderer.manuscript import (
     Chapter,
@@ -71,6 +73,10 @@ def _xml(text: str) -> str:
 def _emphasis(body: str, strong: bool) -> str:
     tag = "strong" if strong else "em"
     return f"<{tag}>{body}</{tag}>"
+
+
+def _table_text(text: str) -> str:
+    return format_inline(text, _xml, _emphasis).replace("\n", "<br/>")
 
 
 def _chapter_path(index: int) -> str:
@@ -169,14 +175,38 @@ class _ChapterXhtml:
         role = passage.role
         if role == ParagraphRole.DIVIDER:
             return '<p class="scene-divider" aria-hidden="true">* * *</p>'
+        if role == ParagraphRole.VERBATIM:
+            code = _xml(verbatim_content(passage.text.source))
+            return f'<pre class="verbatim-block"><code>{code}</code></pre>'
+        if role == ParagraphRole.TABLE and passage.target_table is not None:
+            body = table(passage.target_table, _table_text)
+            if self.bilingual and passage.source_table and passage.source_table != passage.target_table:
+                body += table(passage.source_table, _table_text)
+            return body
         same_text = passage.text.source == passage.text.target
         text = self._source(passage) if same_text else self._target(passage)
-        style = {ParagraphRole.REFERENCE: "bib-entry", ParagraphRole.CAPTION: "caption"}.get(role, "")
+        source = self._source(passage) if self.bilingual and not same_text else ""
+        if role == ParagraphRole.FIGURE and passage.asset:
+            if source:
+                text += self._source_paragraph(source)
+            return figure(passage.asset, text, _xml(passage.text.target.strip()))
+        if role == ParagraphRole.VERSE:
+            if source:
+                text += self._source_paragraph(source.replace("\n", "<br/>"))
+            return '<div class="verse-block">' + text.replace("\n", "<br/>") + '</div>'
+        if role == ParagraphRole.CALLOUT:
+            if source:
+                text += self._source_paragraph(source)
+            return f'<aside class="callout-block">{text}</aside>'
+        style = {
+            ParagraphRole.REFERENCE: "bib-entry", ParagraphRole.CAPTION: "caption",
+            ParagraphRole.FIGURE: "caption",
+        }.get(role, "")
         tag = f"h{role[-1]}" if role.startswith("heading_") else "p"
         class_attr = f' class="{style}"' if style else ""
         body = f"<{tag}{class_attr}>{text}</{tag}>"
-        if self.bilingual and not same_text:
-            body += self._source_paragraph(self._source(passage), f" {style}" if style else "")
+        if source:
+            body += self._source_paragraph(source, f" {style}" if style else "")
         return f"<blockquote>{body}</blockquote>" if role == ParagraphRole.BLOCKQUOTE else body
 
     def _footnotes(self, heading: str) -> str:
@@ -232,6 +262,10 @@ def _package(manuscript: Manuscript, lang: str) -> str:
             f'<item id="ch{index}" href="{_chapter_path(index)}" media-type="{_XHTML_TYPE}"/>'
         )
         spine.append(f'<itemref idref="ch{index}"/>')
+    for index, asset in enumerate(manuscript.assets, 1):
+        items.append(
+            f'<item id="image{index}" href="images/{asset_filename(asset)}" media-type="{asset.mime_type}"/>'
+        )
     modified = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     creator = _xml(manuscript.book.author.strip() or "Unknown")
     return _XML + f"""\
@@ -265,8 +299,10 @@ def _write_contents(archive: ZipFile, manuscript: Manuscript, bilingual: bool) -
     archive.writestr("META-INF/container.xml", _CONTAINER)
     archive.writestr("OEBPS/content.opf", _package(manuscript, lang))
     archive.writestr("OEBPS/nav.xhtml", _xhtml(contents, nav, lang, stylesheet=_CSS))
-    archive.writestr(f"OEBPS/{_CSS}", _STYLES)
+    archive.writestr(f"OEBPS/{_CSS}", _STYLES + ELEMENT_STYLES)
     archive.writestr(f"OEBPS/{_TITLE_PAGE}", _title_page(manuscript, lang, source_lang, bilingual))
+    for asset in manuscript.assets:
+        archive.writestr(f"OEBPS/images/{asset_filename(asset)}", asset.data)
     for index, chapter in enumerate(manuscript.chapters, 1):
         renderer = _ChapterXhtml(chapter, index, bilingual, source_lang)
         archive.writestr(f"OEBPS/{_chapter_path(index)}", renderer.render(lang, notes))

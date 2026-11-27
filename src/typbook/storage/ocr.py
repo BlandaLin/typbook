@@ -8,7 +8,14 @@ from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from typbook.domain.errors import StorageError
-from typbook.domain.models import BookRecord, OCRPageRecord, OCRPageStatus, OCRProgress, SourceType
+from typbook.domain.models import (
+    AssetRecord,
+    BookRecord,
+    OCRPageRecord,
+    OCRPageStatus,
+    OCRProgress,
+    SourceType,
+)
 
 if TYPE_CHECKING:
     from typbook.parser.base import ParseResult
@@ -21,6 +28,7 @@ def _content_digest(parsed: "ParseResult") -> str:
         (
             positions[p.chapter_id], p.position, p.source_text, p.role, p.page_start, p.page_end,
             p.bboxes_json, p.note_refs_json, p.continues_from_prev,
+            *((p.asset_sha256, p.meta_json) if p.asset_sha256 or p.meta_json else ()),
         )
         for p in parsed.paragraphs
     ]
@@ -28,7 +36,10 @@ def _content_digest(parsed: "ParseResult") -> str:
         (log.rule, log.before_text, log.after_text, log.page, log.evidence_json)
         for log in parsed.clean_logs
     ]
-    return sha256(json.dumps([chapters, paragraphs, logs]).encode()).hexdigest()
+    content = [chapters, paragraphs, logs]
+    if parsed.assets:
+        content.append(sorted({asset.sha256 for asset in parsed.assets}))
+    return sha256(json.dumps(content).encode()).hexdigest()
 
 
 def _ocr_records(parsed: "ParseResult") -> "ParseResult":
@@ -89,27 +100,34 @@ class OCRRepositoryMixin:
         ).fetchone()
         return OCRPageStatus(row[0]) if row is not None else None
 
-    def upsert_ocr_page(self, page: OCRPageRecord, *, preserve_done: bool = False) -> bool:
+    def upsert_ocr_page(
+        self, page: OCRPageRecord, *, preserve_done: bool = False,
+        assets: tuple[AssetRecord, ...] = (),
+    ) -> bool:
         values = page.model_dump(mode="json", exclude={"cost_usd"})
         values["cost_nanousd"] = int(page.cost_usd.scaleb(9))
         values["preserve_done"] = preserve_done
         with self.atomic():
-            return bool(self.db.execute(
+            changed = bool(self.db.execute(
                 """INSERT INTO ocr_pages
-                       (id,book_id,page_num,image_sha256,raw_markdown,cleaned_markdown,status,
+                       (id,book_id,page_num,image_sha256,raw_markdown,cleaned_markdown,asset_markdown,status,
                         model,input_tokens,output_tokens,cost_nanousd,error_message,updated_at)
                    VALUES
-                       (:id,:book_id,:page_num,:image_sha256,:raw_markdown,:cleaned_markdown,:status,
+                       (:id,:book_id,:page_num,:image_sha256,:raw_markdown,:cleaned_markdown,:asset_markdown,:status,
                         :model,:input_tokens,:output_tokens,:cost_nanousd,:error_message,:updated_at)
                    ON CONFLICT(book_id,page_num) DO UPDATE SET
                        image_sha256=excluded.image_sha256, raw_markdown=excluded.raw_markdown,
-                       cleaned_markdown=excluded.cleaned_markdown, status=excluded.status,
+                       cleaned_markdown=excluded.cleaned_markdown, asset_markdown=excluded.asset_markdown,
+                       status=excluded.status,
                        model=excluded.model, input_tokens=excluded.input_tokens,
                        output_tokens=excluded.output_tokens, cost_nanousd=excluded.cost_nanousd,
                        error_message=excluded.error_message, updated_at=excluded.updated_at
                    WHERE NOT :preserve_done OR ocr_pages.status<>'done'""",
                 values,
             ).rowcount)
+            if changed:
+                self._insert_assets(page.book_id, assets)
+            return changed
 
     def ocr_progress(self, book_id: str, *, total_pages: int | None = None) -> OCRProgress:
         """Include unattempted pages when the full PDF page count is known."""

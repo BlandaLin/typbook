@@ -5,12 +5,20 @@ import json
 from typbook.domain.errors import StorageError
 from typbook.domain.models import ChapterStats, GlossaryTerm, ParagraphStatus
 
+# Match Python str.strip() for directly inserted captionless figure records.
+_WHITESPACE = "char(9,10,11,12,13,28,29,30,31,32,133,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288)"
+STATUS_FOR_COUNTS = (
+    "CASE WHEN p.role='verbatim' OR "
+    f"(p.role='figure' AND trim(p.source_text,{_WHITESPACE})='') "
+    "THEN 'skipped' ELSE p.status END"
+)
+
 
 class TranslationRepositoryMixin:
     def list_chapter_stats(self, book_id, *, include_dividers=True):
         role_filter = "" if include_dividers else " AND p.role<>'divider'"
         counts = ", ".join(
-            f"count(CASE WHEN p.status='{s.value}'{role_filter} THEN 1 END) AS {s.value}"
+            f"count(CASE WHEN {STATUS_FOR_COUNTS}='{s.value}'{role_filter} THEN 1 END) AS {s.value}"
             for s in ParagraphStatus
         )
         rows = self.db.execute(
@@ -124,19 +132,20 @@ class TranslationRepositoryMixin:
                 (title_tgt, chapter_id, previous_title),
             )
 
-    def save_draft_result(self, paragraph_id, text_draft, text_final, *, preset=None):
+    def save_draft_result(self, paragraph_id, text_draft, text_final, *, preset=None, meta_json=None):
         self._update_one(
             """UPDATE paragraphs SET text_draft=?,translation=?,text_final=?,text_polished='',
-            status='drafted',error_message='',preset=coalesce(?,preset) WHERE id=? AND status='pending'""",
-            (text_draft, text_final, text_final, preset, paragraph_id),
+            status='drafted',error_message='',preset=coalesce(?,preset),meta_json=coalesce(?,meta_json)
+            WHERE id=? AND status='pending'""",
+            (text_draft, text_final, text_final, preset, meta_json, paragraph_id),
         )
 
-    def save_polish_result(self, paragraph_id, text_polished, text_final, *, preset=None):
+    def save_polish_result(self, paragraph_id, text_polished, text_final, *, preset=None, meta_json=None):
         self._update_one(
             """UPDATE paragraphs SET text_polished=?,translation=?,text_final=?,
-            status='polished',error_message='',preset=coalesce(?,preset)
+            status='polished',error_message='',preset=coalesce(?,preset),meta_json=coalesce(?,meta_json)
             WHERE id=? AND status='drafted' AND text_draft<>''""",
-            (text_polished, text_final, text_final, preset, paragraph_id),
+            (text_polished, text_final, text_final, preset, meta_json, paragraph_id),
         )
 
     def mark_paragraph_failed(self, paragraph_id, error_message, *, expected_status=None):

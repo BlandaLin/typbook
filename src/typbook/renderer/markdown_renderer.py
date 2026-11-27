@@ -6,6 +6,8 @@ from html import escape
 
 from typbook.domain.headings import is_reference_heading
 from typbook.domain.models import ParagraphRole
+from typbook.domain.tables import TableGrid
+from typbook.renderer.book_elements import asset_filename, markdown_verbatim
 from typbook.renderer.manuscript import (
     INLINE_NOTE,
     Manuscript,
@@ -20,6 +22,7 @@ _INLINE = str.maketrans({ch: "\\" + ch for ch in r"\`*_[]$|~"})
 _SOURCE_INLINE = _INLINE | str.maketrans({ch: "\\" + ch for ch in "<>&"})
 _BLOCK_START = re.compile(r"^(\s*)([#>+=-]|\d+([.)])(?=\s))", re.MULTILINE)
 _NOTE_DEFINITION = re.compile(r"^\[\^[^\]\n]+\]:[ \t]*")
+_CALLOUT_KINDS = {"note", "tip", "important", "warning", "caution"}
 
 
 def _plain(text: str, *, source_only: bool = False) -> str:
@@ -57,6 +60,16 @@ def _definition(marker: str, text: str) -> str:
     return f"{marker}: " + text.replace("\n", "\n    ")
 
 
+def _table(grid: TableGrid) -> str:
+    cells = {pos: escape(value, quote=False) for pos, value in grid.cells()}
+    return grid.replace_cells(cells).to_markdown()
+
+
+def _image_alt(text: str) -> str:
+    lines = " ".join(text.splitlines())
+    return escape(re.sub(r"([\\\[\]])", r"\\\1", lines), quote=False)
+
+
 class _ChapterMarkdown:
     def __init__(self, chapter_index: int, mode: str):
         self.index = chapter_index
@@ -89,6 +102,13 @@ class _ChapterMarkdown:
     def paragraph(self, passage: Passage) -> str:
         if passage.role == ParagraphRole.DIVIDER:
             return "---"
+        if passage.role == ParagraphRole.VERBATIM:
+            return markdown_verbatim(passage.text.source)
+        if passage.role == ParagraphRole.TABLE and passage.target_table is not None:
+            target = _table(passage.target_table)
+            if self.mode == "bilingual" and passage.source_table and passage.source_table != passage.target_table:
+                return _table(passage.source_table) + "\n\n" + target
+            return target
         if passage.detached_note:
             note = passage.detached_note
             if _NOTE_DEFINITION.fullmatch(note.printed_prefix) and (
@@ -115,7 +135,16 @@ class _ChapterMarkdown:
             level = int(passage.role[-1]) + (0 if self.source_only else 1)
             heading = f"{'#' * level} {' '.join(target.splitlines())}"
             return heading + "\n\n" + _quote(source) if source else heading
-        if passage.role == ParagraphRole.BLOCKQUOTE:
+        if passage.role == ParagraphRole.FIGURE and passage.asset:
+            alt = _image_alt(passage.text.target)
+            target = f"![{alt}](assets/{asset_filename(passage.asset)})"
+        elif passage.role == ParagraphRole.CALLOUT:
+            kind = passage.callout_kind if passage.callout_kind in _CALLOUT_KINDS else "note"
+            target = f"> [!{kind.upper()}]\n" + _quote(target)
+        elif passage.role == ParagraphRole.VERSE:
+            source = source.replace("\n", "  \n")
+            target = target.replace("\n", "  \n")
+        elif passage.role == ParagraphRole.BLOCKQUOTE:
             target = _quote(target)
         elif passage.role == ParagraphRole.CAPTION and not self.source_only:
             target = f"*{target}*"

@@ -1,32 +1,28 @@
 """Crash-resumable translation with bounded network I/O and one writer."""
 
-import re
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from decimal import Decimal
 from functools import partial
-from queue import SimpleQueue
+from itertools import groupby
 from threading import Event
 
-from typbook.domain.errors import BatchAlignmentError
 from typbook.domain.models import (
-    ParagraphRecord,
     ParagraphRole,
     ParagraphStatus,
     PresetName,
     RunStage,
     TranslationRunRecord,
 )
-from typbook.translator.batcher import batch_prompt, batches, parse_batch, parse_single
-from typbook.translator.client import ChatMessage, FatalLLMError, LLMClient, LLMResponse
+from typbook.domain.tables import TableGrid
+from typbook.translator.batch_execution import batch_responses, translate_parallel
+from typbook.translator.batcher import ISOLATED_ROLES, batches, last_sentence
+from typbook.translator.client import ChatMessage, FatalLLMError, LLMClient
 from typbook.translator.planning import plan_work
 from typbook.translator.postclean import postclean
 from typbook.translator.prefix import ChapterPrefix, build_chapter_prefix, translation_prefix
 from typbook.translator.prep import ChapterTitleTask, book_prep_task, chapter_prep_tasks
 from typbook.translator.pricing import DEFAULT_SLOTS, charge, model_rates, price_for
-
-_SENTENCE_SUFFIX = r"""(?:["'”’」』）】)\]]|[ \t]*\[\^[^\]\r\n]+\])*"""
-_SENTENCE_END = re.compile(rf"[。！？…]+{_SENTENCE_SUFFIX}|[.!?]+{_SENTENCE_SUFFIX}(?=\s|$)")
+from typbook.translator.tables import save_grid_text
 
 
 @dataclass
@@ -55,57 +51,6 @@ class _BudgetReached(Exception):
     pass
 
 
-@dataclass(frozen=True)
-class _BatchResponse:
-    response: LLMResponse
-    translations: tuple[tuple[ParagraphRecord, str], ...] = ()
-    failure: tuple[ParagraphRecord, str] | None = None
-
-
-def _batch_responses(client, model, system, group, polish, terms, anchor, stop_retries, aborted):
-    def request(paragraphs):
-        messages = [
-            system,
-            ChatMessage("user", batch_prompt(paragraphs, polish=polish, terms=terms, anchor=anchor)),
-        ]
-        if aborted.is_set():
-            return None
-        try:
-            return client.chat(messages, model=model)
-        except FatalLLMError:
-            aborted.set()
-            raise
-
-    multiple = len(group) > 1
-    if multiple:
-        response = request(group)
-        if response is None:
-            return
-        try:
-            values = parse_batch(response.content, [p.id for p in group])
-        except BatchAlignmentError:
-            yield _BatchResponse(response)
-        else:
-            yield _BatchResponse(response, tuple((p, values[p.id]) for p in group))
-            return
-
-    for paragraph in group:
-        for attempt in range(2):
-            if (multiple or attempt) and stop_retries.is_set():
-                return
-            response = request([paragraph])
-            if response is None:
-                return
-            try:
-                value = parse_single(response.content)
-            except BatchAlignmentError as exc:
-                failure = (paragraph, str(exc)) if attempt else None
-                yield _BatchResponse(response, failure=failure)
-            else:
-                yield _BatchResponse(response, ((paragraph, value),))
-                break
-
-
 def _collect_batch_responses(responses):
     # Retain responses already received if a later isolation request fails.
     collected = []
@@ -114,15 +59,6 @@ def _collect_batch_responses(responses):
     except BaseException as exc:  # noqa: BLE001 - re-raised after paid responses are saved
         return collected, exc
     return collected, None
-
-
-def _last_sentence(text):
-    text = text.strip()
-    start = 0
-    for punctuation in _SENTENCE_END.finditer(text):
-        if punctuation.end() < len(text):
-            start = punctuation.end()
-    return text[start:].strip()
 
 
 class _Session:
@@ -213,15 +149,25 @@ class _Session:
                 )
             final = ""
             for p, raw in result.translations:
-                final, events = postclean(
-                    raw, book_id=self.book_id, paragraph_id=p.id, page=p.page_start, stage=stage
-                )
-                save_result(p.id, raw, final, preset=self.preset)
+                if isinstance(raw, TableGrid):
+                    raw_text, final_text, meta, events = save_grid_text(
+                        p, raw, book_id=self.book_id, stage=stage, polish=polish
+                    )
+                    save_result(p.id, raw_text, final_text, preset=self.preset, meta_json=meta)
+                else:
+                    final, events = postclean(
+                        raw, book_id=self.book_id, paragraph_id=p.id, page=p.page_start, stage=stage
+                    )
+                    save_result(p.id, raw, final, preset=self.preset)
                 for event in events:
                     self.repo.log_cleaning(event)
             return final
 
-        final = self.save_response(stage, result.response, rate, save, prefix)
+        if result.response is None:
+            with self.repo.atomic():
+                final = save()
+        else:
+            final = self.save_response(stage, result.response, rate, save, prefix)
         self.result.failed += int(result.failure is not None)
         if polish:
             self.result.polished += len(result.translations)
@@ -240,7 +186,7 @@ class _Session:
         system = ChatMessage("system", prefix.chapter_prefix.decode())
 
         def responses(group, anchor=None):
-            return _batch_responses(
+            return batch_responses(
                 self.client, model, system, group, polish, self.terms, anchor,
                 self.stop_retries, self.aborted,
             )
@@ -252,67 +198,30 @@ class _Session:
                 self.check_budget()
                 result = next(attempts, None)
                 if result is None:
-                    return _last_sentence(final)
+                    return last_sentence(final)
                 final = self.save_batch_response(stage, prefix, rate, result) or final
 
+        prior_requests = self.result.requests
         anchor = sequential(first)
+        while self.result.requests == prior_requests:
+            next_group = next(groups, None)
+            if next_group is None:
+                return
+            anchor = sequential(next_group, anchor)
         if concurrency == 1:
             for group in groups:
                 anchor = sequential(group, anchor)
             return
 
-        # Warm the fixed prefix and commit its results before any parallel request starts.
-        self.translate_parallel(stage, prefix, rate, groups, responses, concurrency)
-
-    def translate_parallel(self, stage, prefix, rate, groups, responses, concurrency):
-        completed = SimpleQueue()
-        pending = set()
-        error = None
-        fatal = None
-        with ThreadPoolExecutor(max_workers=concurrency) as executor:
-            def submit():
-                group = next(groups, None)
-                if group is None:
-                    return False
-                future = executor.submit(_collect_batch_responses, responses(group))
-                pending.add(future)
-                future.add_done_callback(completed.put)
-                return True
-
-            while True:
-                while (
-                    error is None
-                    and not self.aborted.is_set()
-                    and not self.result.budget_reached
-                    and len(pending) < concurrency
-                    and completed.empty()
-                ):
-                    if not submit():
-                        break
-                if not pending:
-                    break
-                future = completed.get()
-                pending.remove(future)
-                if future.cancelled():
-                    continue
-                results, worker_error = future.result()
-                if self.aborted.is_set():
-                    for outstanding in pending:
-                        outstanding.cancel()
-                for result in results:
-                    try:
-                        self.save_batch_response(stage, prefix, rate, result)
-                    except Exception as exc:  # noqa: BLE001 - defer failure until the pool drains
-                        error = error or exc
-                if isinstance(worker_error, FatalLLMError):
-                    fatal = fatal or worker_error
-                else:
-                    error = error or worker_error
-        if fatal is not None and (error is None or isinstance(error, Exception)):
-            raise fatal
-        if error is not None:
-            raise error
-
+        # Structured fallback may make many requests. Check the budget after each paid attempt.
+        for isolated, stretch in groupby(groups, lambda group: group[0].role in ISOLATED_ROLES):
+            if isolated:
+                for group in stretch:
+                    sequential(group)
+            else:
+                translate_parallel(
+                    self, stage, prefix, rate, stretch, responses, concurrency, _collect_batch_responses
+                )
 
 def translate_book(
     repo,

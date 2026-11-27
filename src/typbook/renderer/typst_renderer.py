@@ -9,8 +9,9 @@ from tempfile import NamedTemporaryFile
 
 from typbook.domain.errors import RenderError
 from typbook.renderer.base import BookRenderer, RenderFormat, RenderMode, RenderResult
+from typbook.renderer.book_elements import asset_filename
 from typbook.renderer.epub_renderer import write_epub
-from typbook.renderer.manuscript import read_manuscript
+from typbook.renderer.manuscript import Manuscript, read_manuscript
 from typbook.renderer.markdown_renderer import build_markdown
 from typbook.renderer.typst_builder import TEMPLATE_NAME, build_typst
 from typbook.renderer.typst_compiler import compile_pdf, find_compiler, resolve_font_paths
@@ -60,6 +61,17 @@ def _template_path(source: Path, output: Path, bundled: bytes) -> Path:
     raise RenderError(f"Both template paths in {source.parent} are occupied.")
 
 
+def _asset_outputs(manuscript: Manuscript, parent: Path) -> dict[Path, bytes]:
+    return {parent / "assets" / asset_filename(asset): asset.data for asset in manuscript.assets}
+
+
+def _write_assets(assets: dict[Path, bytes]) -> None:
+    for path, data in assets.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if not path.exists() or path.read_bytes() != data:
+            _write(path, data)
+
+
 class TypstRenderer(BookRenderer):
     def render(
         self, repository: BookRepository, book_id: str, output: Path, *,
@@ -93,20 +105,24 @@ class TypstRenderer(BookRenderer):
             _validate_paths([output], database, original)
             write_epub(manuscript, output, mode=mode)
         elif format == RenderFormat.MARKDOWN:
-            _validate_paths([output], database, original)
+            assets = _asset_outputs(manuscript, output.parent)
+            _validate_paths([output, *assets], database, original)
             content = build_markdown(manuscript, mode=mode)
             output.parent.mkdir(parents=True, exist_ok=True)
+            _write_assets(assets)
             _write(output, content.encode("utf-8"))
         else:
             source = output.with_suffix(".typ") if pdf else output
             bundled = files("typbook.renderer").joinpath("assets", TEMPLATE_NAME).read_bytes()
             template = _template_path(source, output, bundled)
-            _validate_paths([source, template] + ([output] if pdf else []), database, original)
+            assets = _asset_outputs(manuscript, source.parent)
+            _validate_paths([source, template, *assets] + ([output] if pdf else []), database, original)
             content = build_typst(
                 manuscript, mode=mode, template_name=template.name,
                 show_toc=show_toc, latin_font=latin_font,
             )
             output.parent.mkdir(parents=True, exist_ok=True)
+            _write_assets(assets)
             if not template.exists():
                 _write(template, bundled)
             _write(source, content.encode("utf-8"))

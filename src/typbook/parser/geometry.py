@@ -1,23 +1,20 @@
 """Native, unrotated PDF coordinates, measured in points from the top left."""
 
-import json
 import re
 import unicodedata
-from collections import Counter, defaultdict
+from collections import Counter
 from dataclasses import dataclass, field, replace
 
 import pymupdf
 
 from typbook.domain.errors import TypbookError
-from typbook.domain.models import CleanAuditRecord
 from typbook.parser.base import PageDiagnostics
 from typbook.parser.text import FORMAT_CONTROLS, MARKER, NOTE_LABEL, LineText, NoteRef, read_spans
+from typbook.parser.visuals import NATIVE_TEXT_FLAGS, PageVisuals
 
 ROMAN = re.compile(r"M{0,3}(?:CM|CD|D?C{0,3})(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3})",
                    re.IGNORECASE | re.ASCII)
 SECTION_NUMBER = re.compile(r"[0-9]{1,3}(?:\.[0-9]{1,3})*\.?")
-DOI = re.compile(r"\b(?:doi:\s*10\.|doi\.org/10\.)", re.IGNORECASE)
-YEAR = re.compile(r"\b[0-9]{4}\b")
 NOTE_ZONE_START = 0.72
 NOTE_SIZE_RATIO = 0.94
 SUBSET_FONT = re.compile(r"^[A-Z]{6}\+")
@@ -25,6 +22,7 @@ FONT_STYLE = re.compile(
     r"[-_, ]?(?:bold[- ]?italic|bold[- ]?oblique|italic|bold|oblique|roman|regular)$",
     re.IGNORECASE,
 )
+MONO_FONT = re.compile(r"courier|consolas|monospace|mono|typewriter|menlo|monaco", re.IGNORECASE)
 
 
 @dataclass
@@ -41,6 +39,8 @@ class Line:
     zone: str
     inset: bool
     styles: Counter
+    monospace: bool = False
+    literal: str = ""
 
     @property
     def atom(self):
@@ -81,20 +81,12 @@ class Page:
     images: int
     image_ratio: float
     drawings: int
+    visuals: PageVisuals
     lines: list[Line] = field(default_factory=list)
     fonts: set[str] = field(default_factory=set)
     pua: Counter = field(default_factory=Counter)
     replacements: int = 0
     raw_characters: int = 0
-
-
-@dataclass
-class Profile:
-    size: float
-    left: int
-    right: int
-    leading: dict
-    heading_sizes: list[float]
 
 
 def page_numbers(doc, pages):
@@ -108,32 +100,51 @@ def page_numbers(doc, pages):
     return range(start, end + 1)
 
 
-def extract_page(native) -> Page:
-    rotation = native.rotation
-    if rotation:
-        native.set_rotation(0)  # in-memory document only; all raw text boxes use this space
+def literal_text(spans):
+    pieces = []
+    right = None
+    for span in spans:
+        width = max(span["size"] * 0.60, 1)
+        for glyph in span["chars"]:
+            left, _, edge, _ = glyph["bbox"]
+            if right is not None and left - right > 0.6 * width:
+                pieces.append(" " * round((left - right) / width))
+            pieces.append(glyph["c"])
+            right = edge
+    return "".join(pieces)
+
+
+def extract_page(native, images, drawing_count, visuals) -> Page:
     bounds = native.rect
-    images = native.get_image_info()
-    ratio = max(((pymupdf.Rect(i["bbox"]) & bounds).get_area() / bounds.get_area()
-                 for i in images), default=0)
-    page = Page(native.number + 1, bounds.width, bounds.height, rotation,
-                len(images), ratio, len(native.get_drawings()))
-    flags = (pymupdf.TEXTFLAGS_RAWDICT | pymupdf.TEXT_INHIBIT_SPACES) & ~pymupdf.TEXT_PRESERVE_IMAGES
-    flags &= ~pymupdf.TEXT_CID_FOR_UNKNOWN_UNICODE
-    blocks = native.get_text("rawdict", flags=flags)["blocks"]
-    boxes = {b["number"]: pymupdf.Rect(b["bbox"]) for b in blocks if b["type"] == 0}
+    page = Page(native.number + 1, bounds.width, bounds.height, images.rotation,
+                images.count, images.largest_ratio, drawing_count, visuals)
+    blocks = native.get_text("rawdict", flags=NATIVE_TEXT_FLAGS)["blocks"]
+    retained = []
     for block in blocks:
-        if block["type"] != 0:
+        if block["type"] != 0 or visuals.is_bound_caption(block):
             continue
-        index = block["number"]
+        line_spans = []
+        for n, raw in enumerate(block["lines"]):
+            spans = [s for s in raw["spans"] if s["chars"] and visuals.keep_span(s)]
+            if spans:
+                rect = pymupdf.Rect(spans[0]["bbox"])
+                for span in spans[1:]:
+                    rect |= pymupdf.Rect(span["bbox"])
+                line_spans.append((n, spans, rect))
+        if line_spans:
+            retained.append((block["number"], line_spans))
+    boxes = {}
+    for index, line_spans in retained:
+        box = pymupdf.Rect(line_spans[0][2])
+        for _, _, rect in line_spans[1:]:
+            box |= rect
+        boxes[index] = box
+    for index, line_spans in retained:
         box = boxes[index]
         area = box.get_area()
         inset = any(other.get_area() > area and (other & box).get_area() > 0.30 * area
                     for other in boxes.values())
-        for n, raw in enumerate(block["lines"]):
-            spans = [s for s in raw["spans"] if s["chars"]]
-            if not spans:
-                continue
+        for n, spans, rect in line_spans:
             styles = Counter()
             host_styles = Counter()
             for span in spans:
@@ -154,7 +165,6 @@ def extract_page(native) -> Page:
             text = read_spans(spans, main, page.number)
             if not text.raw:
                 continue
-            rect = pymupdf.Rect(raw["bbox"])
             zone = "body"
             if rect.y1 < 0.10 * page.height:
                 zone = "top"
@@ -162,9 +172,10 @@ def extract_page(native) -> Page:
                 zone = "bottom"
             size, font = main_style
             emphasis = pymupdf.TEXT_FONT_BOLD | pymupdf.TEXT_FONT_ITALIC
+            mono = bool(main["flags"] & pymupdf.TEXT_FONT_MONOSPACED or MONO_FONT.search(font))
             page.lines.append(Line(page.number, index, n, rect, size, font_family(font),
                                    main["origin"][1], bool(main["flags"] & emphasis),
-                                   text, zone, inset, styles))
+                                   text, zone, inset, styles, mono, literal_text(spans) if mono else ""))
     return page
 
 
@@ -239,72 +250,6 @@ def split_page_start_marks(lines, body_size):
             sorted(detached, key=lambda line: line.box.x0))
 
 
-def dominant_size(lines):
-    sizes = Counter()
-    for line in lines:
-        for (size, _), weight in line.styles.items():
-            sizes[size] += weight
-    return sizes.most_common(1)[0][0] if sizes else 11
-
-
-def strip_marginals(pages, book_id):
-    occurrences = defaultdict(set)
-
-    def key(line):
-        return line.zone, re.sub(r"\d+", "#", line.text.raw.casefold())
-
-    for page in pages:
-        for line in page.lines:
-            if line.zone != "body":
-                occurrences[key(line)].add(page.number)
-
-    body_size = dominant_size(line for page in pages for line in page.lines
-                              if line.zone == "body" and not line.inset
-                              and line.box.y0 < NOTE_ZONE_START * page.height)
-    logs = []
-    for page in pages:
-        block_sizes = Counter(line.block for line in page.lines)
-        rules = {}
-        for line in page.lines:
-            label = line.text.raw
-            if (line.box.y0 > 0.88 * page.height and block_sizes[line.block] == 1
-                    and (DOI.search(label) or "©" in label and YEAR.search(label))):
-                rules[line.atom] = "publisher_copyright"
-            elif line.zone != "body":
-                if re.fullmatch(r"[0-9]{1,8}", label) or ROMAN.fullmatch(label):
-                    rules[line.atom] = "page_number"
-                elif len(occurrences[key(line)]) >= 2:
-                    rules[line.atom] = "running_header" if line.zone == "top" else "running_footer"
-        # A detached note number near the edge can meet the page-number rule too.
-        near_notes = [line for line in page.lines if rules.get(line.atom) in {None, "page_number"}]
-        for marker in bottom_note_labels(page, near_notes, body_size).values():
-            if rules.get(marker.atom) == "page_number":
-                rules.pop(marker.atom)
-        for marker in page_start_marks(near_notes, body_size)[1]:
-            if rules.get(marker.atom) == "page_number":
-                rules.pop(marker.atom)
-        # A hanging section number can touch the top band on a page-opening heading.
-        for label in page.lines:
-            if label.zone != "top" or label.atom not in rules or not section_number(label.text.visible):
-                continue
-            if any(title.atom not in rules and len(title.text.visible) <= 160
-                   and horizontal_heading_pair(label, title, body_size) for title in page.lines):
-                rules.pop(label.atom)
-        keep = []
-        for line in page.lines:
-            rule = rules.get(line.atom)
-            if rule is None:
-                keep.append(line)
-                continue
-            hits = {page.number} if rule == "publisher_copyright" else occurrences[key(line)]
-            evidence = {"atom": line.atom, "bbox": list(line.box), "pages": sorted(hits), "zone": line.zone}
-            logs.append(CleanAuditRecord(id=f"{book_id}:margin:{line.atom}", book_id=book_id,
-                                         rule=rule, page=page.number, before_text=line.text.raw, after_text="",
-                                         evidence_json=json.dumps(evidence)))
-        page.lines = keep
-    return logs
-
-
 def describe_page(page, cover=False):
     effective = sum(c.isalnum() for line in page.lines for c in line.text.visible)
     if cover:
@@ -314,6 +259,8 @@ def describe_page(page, cover=False):
     elif page.image_ratio >= 0.90:
         # A full-page raster alone is not evidence of an exempt illustration.
         kind = "suspected_scan"
+    elif page.visuals.regions:
+        kind = "illustration"
     elif page.images or page.drawings:
         kind = "image"
     else:
@@ -321,38 +268,3 @@ def describe_page(page, cover=False):
     return PageDiagnostics(page.number, page.width, page.height, page.rotation, kind, effective,
                            sum(page.pua.values()), page.replacements, page.images, page.image_ratio,
                            page.drawings, tuple(sorted(page.fonts)), page.raw_characters)
-
-
-def build_profile(pages):
-    lines = [line for page in pages for line in page.lines]
-    samples = [line for line in lines if line.zone == "body" and not line.inset] or lines
-    size = dominant_size(samples)
-    left, right = Counter(), Counter()
-    for line in samples:
-        if abs(line.size - size) <= 0.6:
-            weight = len(line.text.visible.strip())
-            left[round(line.box.x0)] += weight
-            right[round(line.box.x1)] += weight
-    distances = defaultdict(Counter)
-    observations = defaultdict(Counter)
-    for page in pages:
-        prev = None
-        for line in sorted(page.lines, key=lambda x: (x.box.y0, x.box.x0)):
-            if prev and prev.family == line.family and abs(prev.size - line.size) <= 0.6:
-                step = line.baseline - prev.baseline
-                if (min(prev.box.x1, line.box.x1) > max(prev.box.x0, line.box.x0)
-                        and 0.9 * line.size <= step <= 2.2 * line.size):
-                    distances[line.family, line.size][round(step)] += len(line.text.visible)
-                    observations[line.family, line.size][round(step)] += 1
-            prev = line
-    leading = {}
-    for style, hist in distances.items():
-        for step, _ in hist.most_common():
-            if observations[style][step] >= 3:
-                leading[style] = step
-                break
-    headings = sorted({line.size for line in lines if line.size >= 1.18 * size
-                       and not line.inset and len(line.text.raw) <= 160
-                       and any(char.isalnum() for char in line.text.raw)}, reverse=True)
-    return Profile(size, left.most_common(1)[0][0] if left else 0,
-                   right.most_common(1)[0][0] if right else 0, leading, headings)

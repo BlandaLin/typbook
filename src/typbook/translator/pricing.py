@@ -11,13 +11,15 @@ from typbook.domain.models import (
     DryRunEstimate,
     ModelPricing,
     ModelSlotConfig,
+    ParagraphRole,
     PresetName,
 )
 from typbook.storage.repository import BookRepository
-from typbook.translator.batcher import batch_prompt, batches
+from typbook.translator.batcher import batch_prompt, batches, table_prompt
 from typbook.translator.planning import plan_work
 from typbook.translator.prefix import build_chapter_prefix, translation_prefix
 from typbook.translator.prep import ChapterTitleTask, book_prep_task, chapter_prep_tasks
+from typbook.translator.tables import draft_grid, source_grid, translation_cells
 
 
 def _claude_rate(model: str, input_per_m: int, output_per_m: int) -> ModelPricing:
@@ -182,6 +184,16 @@ class _Budget:
         self.add(rate, hit, inputs - hit - write, task.estimated_output_tokens, write)
 
     def batch(self, rate, prefix, group, terms, polish):
+        if group[0].role == ParagraphRole.TABLE:
+            payload = _table_budget(group[0], terms, polish)
+            if payload is None:
+                return
+            prompt, output = payload
+        else:
+            prompt = batch_prompt(group, polish=polish, terms=terms)
+            output = sum(draft_length(p) for p in group)
+            if len(group) > 1:
+                output += sum(estimate_tokens(f'<p id="{p.id}"></p>') for p in group)
         warm = self.warm.setdefault(rate.model, set())
         book = estimate_tokens(prefix.book_prefix.decode())
         chapter = estimate_tokens(prefix.chapter_prefix[len(prefix.book_prefix) :].decode())
@@ -191,10 +203,7 @@ class _Budget:
         else:
             hit = (book if warm else 0) + (chapter if prefix.chapter_prefix in warm else 0)
             warm.add(prefix.chapter_prefix)
-        dynamic = estimate_tokens(batch_prompt(group, polish=polish, terms=terms))
-        output = sum(draft_length(p) for p in group)
-        if len(group) > 1:
-            output += sum(estimate_tokens(f'<p id="{p.id}"></p>') for p in group)
+        dynamic = estimate_tokens(prompt)
         if polish:
             self.polish_batches += 1
         else:
@@ -202,8 +211,30 @@ class _Budget:
         self.add(rate, hit, book + chapter - hit - write + dynamic, output, write)
 
 
+def _draft_size(value):
+    return max(1, (6 * estimate_tokens(value) + 4) // 5)
+
+
 def draft_length(p):
-    return max(1, (6 * estimate_tokens(p.source_text) + 4) // 5)
+    return _draft_size(p.source_text)
+
+
+def _table_budget(paragraph, terms, polish):
+    grid = source_grid(paragraph)
+    if grid is None or not (cells := translation_cells(grid)):
+        return None
+    drafts = None
+    if polish:
+        draft = draft_grid(paragraph, grid)
+        if draft:
+            drafts = dict(draft.cells())
+        elif not paragraph.text_draft:
+            drafts = {key: "译" * _draft_size(value) for key, value in cells.items()}
+    output = sum(
+        _draft_size(value) + estimate_tokens(f'<cell r="{r}" c="{c}"></cell>')
+        for (r, c), value in cells.items()
+    )
+    return table_prompt(cells, drafts=drafts, polish=polish, terms=terms), output
 
 
 def estimate_book(
@@ -257,7 +288,7 @@ def estimate_book(
             if mode == PresetName.LITERARY:
                 drafts = [
                     p
-                    if p.text_draft
+                    if p.text_draft or p.role == ParagraphRole.TABLE
                     else p.model_copy(update={"text_draft": "译" * draft_length(p)})
                     for p in target.paragraphs
                 ]

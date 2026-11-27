@@ -26,6 +26,11 @@ class ParagraphRole(StrEnum):
     INSET = "inset"
     REFERENCE = "reference"
     DIVIDER = "divider"
+    FIGURE = "figure"
+    TABLE = "table"
+    VERSE = "verse"
+    VERBATIM = "verbatim"
+    CALLOUT = "callout"
 
 
 class ParagraphStatus(StrEnum):
@@ -143,6 +148,7 @@ class OCRPageRecord(Record):
     image_sha256: str = ""
     raw_markdown: str = ""
     cleaned_markdown: str = ""
+    asset_markdown: str | None = None
     status: OCRPageStatus = OCRPageStatus.PENDING
     model: str = ""
     input_tokens: NonNegativeInt = 0
@@ -165,15 +171,28 @@ class OCRProgress(Value):
         return self.input_tokens + self.output_tokens
 
 
+class AssetRecord(Value):
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    book_id: Name
+    mime_type: Name
+    width: PositiveInt
+    height: PositiveInt
+    data: bytes = Field(min_length=1)
+    source_page: PositiveInt | None = None
+    bbox_json: str = "[]"
+
+
 class ParagraphRecord(Record):
     chapter_id: Name
     position: NonNegativeInt
-    source_text: Name
+    source_text: str
     role: ParagraphRole = ParagraphRole.BODY
     page_start: PositiveInt | None = None
     page_end: PositiveInt | None = None
     bboxes_json: str = "[]"
     note_refs_json: str = "[]"
+    asset_sha256: str | None = None
+    meta_json: str | None = None
     continues_from_prev: bool = False
     batch_id: str | None = None
     translation: str = ""
@@ -184,6 +203,18 @@ class ParagraphRecord(Record):
     status: ParagraphStatus = ParagraphStatus.PENDING
     preset: PresetName = PresetName.ECO
 
+
+    @property
+    def translation_exempt(self) -> bool:
+        return self.role in {ParagraphRole.DIVIDER, ParagraphRole.VERBATIM} or (
+            self.role == ParagraphRole.FIGURE and not self.source_text.strip()
+        )
+
+    @model_validator(mode="after")
+    def validate_source_text(self):
+        if not self.source_text and self.role != ParagraphRole.FIGURE:
+            raise ValueError("Only figures can have empty source text")
+        return self
 
     @model_validator(mode="before")
     @classmethod

@@ -9,7 +9,14 @@ from difflib import SequenceMatcher
 from unicodedata import normalize
 
 from typbook.domain.errors import RenderError
-from typbook.domain.models import BookRecord, ParagraphRecord, ParagraphRole, ParagraphStatus
+from typbook.domain.models import (
+    AssetRecord,
+    BookRecord,
+    ParagraphRecord,
+    ParagraphRole,
+    ParagraphStatus,
+)
+from typbook.domain.tables import TableGrid, load_table_meta
 from typbook.storage.repository import BookRepository
 
 
@@ -48,6 +55,10 @@ class Passage:
     text: TextPair
     references: tuple[Reference, ...] = ()
     detached_note: Note | None = None
+    asset: AssetRecord | None = None
+    source_table: TableGrid | None = None
+    target_table: TableGrid | None = None
+    callout_kind: str = "note"
 
     def marked_source(self, escape: Callable[[str], str], marker: Callable[[Reference], str]) -> str:
         parts = []
@@ -72,6 +83,7 @@ class Manuscript:
     chapters: tuple[Chapter, ...]
     translated_count: int
     fallback_count: int
+    assets: tuple[AssetRecord, ...] = ()
 
     @property
     def title(self) -> str:
@@ -188,7 +200,7 @@ def _opening_duplicates(title: str, rows: list[ParagraphRecord]) -> set[str]:
 
 def _assemble_chapter(
     title_src: str, title_tgt: str, index: int, rows: list[tuple[ParagraphRecord, TextPair]],
-    duplicates: set[str],
+    duplicates: set[str], assets: dict[str, AssetRecord | None], source_only: bool,
 ) -> Chapter:
     # Match a page note only to an unambiguous source anchor on its original page.
     # Otherwise keep the note at its IR position and retain any original markers.
@@ -204,7 +216,7 @@ def _assemble_chapter(
             notes_by_key[row.page_start, note.label].append(row.id)
         elif row.role == ParagraphRole.ENDNOTE:
             endnotes.append(_note(text, len(endnotes) + 1))
-        elif row.role != ParagraphRole.DIVIDER:
+        elif row.role not in {ParagraphRole.DIVIDER, ParagraphRole.VERBATIM, ParagraphRole.TABLE}:
             for key, offset in _reference_keys(row, preserve_inline=row.id in duplicates):
                 refs_by_key[key].append((row.id, offset))
 
@@ -227,7 +239,19 @@ def _assemble_chapter(
         if row.id in duplicates:
             opening_refs.extend(refs)
             continue
-        paragraphs.append(Passage(row.role, text, refs, footnotes.get(row.id)))
+        meta = load_table_meta(row.meta_json)
+        source_grid = TableGrid.from_mapping(meta) if row.role == ParagraphRole.TABLE else None
+        target_grid = (
+            TableGrid.from_mapping(meta.get("translated"))
+            if source_grid and not source_only and row.text_final.strip() else None
+        )
+        if not target_grid or not source_grid.same_shape(target_grid):
+            target_grid = source_grid
+        paragraphs.append(Passage(
+            row.role, text, refs, footnotes.get(row.id),
+            asset=assets.get(row.asset_sha256 or ""), source_table=source_grid,
+            target_table=target_grid, callout_kind=str(meta.get("kind", "note")),
+        ))
 
     # Native PDF outlines commonly repeat the first printed heading as chapter metadata.
     display_name = title_src or f"第 {index} 章"
@@ -256,6 +280,7 @@ def read_manuscript(
 ) -> Manuscript:
     book = repository.get_book(book_id)
     chapters = []
+    assets: dict[str, AssetRecord | None] = {}
     translated = fallback = 0
     first_missing = None
     for index, chapter in enumerate(repository.chapters(book_id), 1):
@@ -268,7 +293,9 @@ def read_manuscript(
         duplicates = _opening_duplicates(chapter.title, selected_rows)
         rows = []
         for row in selected_rows:
-            if row.role == ParagraphRole.DIVIDER:
+            if row.role == ParagraphRole.FIGURE and row.asset_sha256 and row.asset_sha256 not in assets:
+                assets[row.asset_sha256] = repository.get_asset(book_id, row.asset_sha256)
+            if row.translation_exempt:
                 rows.append((row, TextPair(row.source_text, row.source_text)))
                 continue
             target = ""
@@ -284,10 +311,12 @@ def read_manuscript(
             rows.append((row, TextPair(row.source_text, target or row.source_text)))
         if selected_rows:
             title_tgt = "" if source_only else chapter.title_tgt.strip()
-            chapters.append(_assemble_chapter(chapter.title.strip(), title_tgt, index, rows, duplicates))
+            chapters.append(_assemble_chapter(
+                chapter.title.strip(), title_tgt, index, rows, duplicates, assets, source_only,
+            ))
     if fallback and not allow_partial:
         raise RenderError(
             f"{fallback} untranslated paragraph(s) (first: {first_missing}). "
             "Finish translation or use --allow-partial to include source text."
         )
-    return Manuscript(book, tuple(chapters), translated, fallback)
+    return Manuscript(book, tuple(chapters), translated, fallback, tuple(a for a in assets.values() if a))

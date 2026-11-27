@@ -4,6 +4,8 @@ import re
 from itertools import groupby
 
 from typbook.domain.models import ParagraphRole
+from typbook.domain.tables import TableGrid
+from typbook.renderer.book_elements import asset_filename, verbatim_content
 from typbook.renderer.manuscript import (
     Manuscript,
     Note,
@@ -60,6 +62,23 @@ def _body(passage: Passage, mode: str) -> str:
     return target
 
 
+def _table_tuple(cells: tuple[str, ...]) -> str:
+    return "(" + "".join(f"[{_hard_lines(_text(cell))}], " for cell in cells) + ")"
+
+
+def _hard_lines(text: str) -> str:
+    return text.replace("\n", "#linebreak();\n")
+
+
+def _table(grid: TableGrid) -> str:
+    caption = f"caption: [{_text(grid.caption)}], " if grid.caption else ""
+    rows = "".join(f"  {_table_tuple(row)},\n" for row in grid.rows)
+    return (
+        f"#book-table({grid.columns}, {caption}headers: {_table_tuple(grid.headers)}, "
+        f"rows: (\n{rows}))"
+    )
+
+
 def _role(passage: Passage, mode: str) -> str:
     if passage.role == ParagraphRole.DIVIDER:
         return "#scene-divider()"
@@ -72,7 +91,24 @@ def _role(passage: Passage, mode: str) -> str:
             source = passage.marked_source(_text, _label)
             return f"#bib-entry(source: [{source}])[{target}]"
         return f"#bib-entry[{target}]"
+    if passage.role == ParagraphRole.VERBATIM:
+        return f"#verbatim-block[#raw({typst_string(verbatim_content(passage.text.source))}, block: true)]"
+    if passage.role == ParagraphRole.TABLE and passage.target_table is not None:
+        target = _table(passage.target_table)
+        if mode == "bilingual" and passage.source_table and passage.source_table != passage.target_table:
+            return _table(passage.source_table) + "\n\n" + target
+        return target
     body = _body(passage, mode)
+    if passage.role == ParagraphRole.FIGURE:
+        if passage.asset:
+            path = typst_string("assets/" + asset_filename(passage.asset))
+            caption = f", caption: [{body}]" if passage.text.target.strip() else ""
+            return f"#book-figure({path}{caption})"
+        return f"#caption[{body}]" if body.strip() else ""
+    if passage.role == ParagraphRole.VERSE:
+        return f"#verse-block[{_hard_lines(body)}]"
+    if passage.role == ParagraphRole.CALLOUT:
+        return f"#callout-block[{body}]"
     if passage.role.startswith("heading_"):
         return f"#heading(level: {passage.role[-1]})[{body}]"
     if passage.role == ParagraphRole.BLOCKQUOTE:

@@ -339,9 +339,9 @@ def test_ocr_cli_bounded_concurrency_checkpoints_each_page(
         rasterized.append(page_num)
         return result
 
-    def upsert(repo, page, *, preserve_done):
+    def upsert(repo, page, *, preserve_done, assets=()):
         assert get_ident() == main_thread
-        saved = original_upsert(repo, page, preserve_done=preserve_done)
+        saved = original_upsert(repo, page, preserve_done=preserve_done, assets=assets)
         assert saved
         with connect(database, read_only=True) as db:
             rows = db.execute("SELECT page_num, status, image_sha256 FROM ocr_pages").fetchall()
