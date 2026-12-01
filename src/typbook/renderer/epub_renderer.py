@@ -10,7 +10,7 @@ from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 
 from typbook.domain.errors import RenderError
 from typbook.domain.models import SourceType
-from typbook.renderer.base import RenderMode
+from typbook.renderer.base import RenderMode, RenderTheme
 from typbook.renderer.book_elements import asset_filename
 from typbook.renderer.colophon import (
     COLOPHON_FOOTER,
@@ -19,7 +19,7 @@ from typbook.renderer.colophon import (
     colophon_metadata,
 )
 from typbook.renderer.endnote_links import build_endnote_links
-from typbook.renderer.epub_elements import ELEMENT_STYLES
+from typbook.renderer.epub_elements import ELEMENT_STYLES, THEME_STYLES
 from typbook.renderer.epub_xhtml import (
     STYLESHEET_PATH,
     XML_DECLARATION,
@@ -74,7 +74,9 @@ blockquote { margin: 1em 0 1em 1em; padding-left: 1em; border-left: 1px solid #9
 """
 
 
-def _title_page(manuscript: Manuscript, lang: str, source_lang: str, bilingual: bool) -> str:
+def _title_page(
+    manuscript: Manuscript, lang: str, source_lang: str, bilingual: bool, theme: RenderTheme,
+) -> str:
     title, book = manuscript.title, manuscript.book
     body = [f'<section class="titlepage" epub:type="titlepage"><h1>{xml(title)}</h1>']
     if bilingual and book.title != title:
@@ -85,10 +87,10 @@ def _title_page(manuscript: Manuscript, lang: str, source_lang: str, bilingual: 
     if book.author:
         body.append(f"<p>{xml(book.author)}</p>")
     body.append("</section>")
-    return xhtml(title, "\n".join(body), lang)
+    return xhtml(title, "\n".join(body), lang, theme=theme)
 
 
-def _colophon_page(manuscript: Manuscript, date: str | None) -> str:
+def _colophon_page(manuscript: Manuscript, date: str | None, theme: RenderTheme) -> str:
     book = manuscript.book
     metadata = colophon_metadata(manuscript.title, book.title, book.author, date)
     details = "".join(f"<dt>{xml(label)}</dt><dd>{xml(value)}</dd>" for label, value in metadata)
@@ -97,7 +99,7 @@ def _colophon_page(manuscript: Manuscript, date: str | None) -> str:
         f'<section class="colophon" epub:type="colophon"><h1>{COLOPHON_TITLE}</h1>'
         f"<dl>{details}</dl><ol>{rules}</ol><footer>{COLOPHON_FOOTER}</footer></section>"
     )
-    return xhtml(COLOPHON_TITLE, body, "zh-CN")
+    return xhtml(COLOPHON_TITLE, body, "zh-CN", theme=theme)
 
 
 def _package(manuscript: Manuscript, lang: str, *, colophon: bool) -> str:
@@ -167,7 +169,7 @@ def _chapter_nav(chapter: Chapter, index: int) -> _NavItem:
 
 def _write_contents(
     archive: ZipFile, manuscript: Manuscript, bilingual: bool, *,
-    colophon: bool, colophon_date: str | None,
+    theme: RenderTheme, colophon: bool, colophon_date: str | None,
 ) -> None:
     book = manuscript.book
     lang, source_lang = xml(book.target_language), xml(book.source_language)
@@ -185,24 +187,25 @@ def _write_contents(
     archive.writestr("mimetype", b"application/epub+zip", compress_type=ZIP_STORED)
     archive.writestr("META-INF/container.xml", _CONTAINER)
     archive.writestr("OEBPS/content.opf", _package(manuscript, lang, colophon=colophon))
-    archive.writestr("OEBPS/nav.xhtml", xhtml(contents, nav, lang, stylesheet=STYLESHEET_PATH))
-    archive.writestr(f"OEBPS/{STYLESHEET_PATH}", _STYLES + ELEMENT_STYLES)
-    archive.writestr(f"OEBPS/{_TITLE_PAGE}", _title_page(manuscript, lang, source_lang, bilingual))
+    archive.writestr("OEBPS/nav.xhtml", xhtml(contents, nav, lang, stylesheet=STYLESHEET_PATH, theme=theme))
+    archive.writestr(f"OEBPS/{STYLESHEET_PATH}", _STYLES + ELEMENT_STYLES + THEME_STYLES)
+    archive.writestr(f"OEBPS/{_TITLE_PAGE}", _title_page(manuscript, lang, source_lang, bilingual, theme))
     if colophon:
-        archive.writestr(f"OEBPS/{_COLOPHON_PAGE}", _colophon_page(manuscript, colophon_date))
+        archive.writestr(f"OEBPS/{_COLOPHON_PAGE}", _colophon_page(manuscript, colophon_date, theme))
     for asset in manuscript.assets:
         archive.writestr(f"OEBPS/images/{asset_filename(asset)}", asset.data)
     endnote_links = build_endnote_links(manuscript)
     for index, chapter in enumerate(manuscript.chapters, 1):
         renderer = ChapterXhtml(
             chapter, index, bilingual, source_lang, endnote_links,
-            preserve_lines=book.source_type == SourceType.EPUB,
+            preserve_lines=book.source_type == SourceType.EPUB, theme=theme,
         )
         archive.writestr(f"OEBPS/{chapter_path(index)}", renderer.render(lang, notes))
 
 
 def write_epub(
     manuscript: Manuscript, output: Path, *, mode: RenderMode,
+    theme: RenderTheme | str = RenderTheme.ACADEMIC_A5,
     colophon: bool = False, colophon_date: str | None = None,
 ) -> None:
     """Write the entire archive beside its destination before publishing it."""
@@ -216,7 +219,7 @@ def write_epub(
             with ZipFile(stream, "w", compression=ZIP_DEFLATED) as archive:
                 _write_contents(
                     archive, manuscript, mode == RenderMode.BILINGUAL,
-                    colophon=colophon, colophon_date=colophon_date,
+                    theme=RenderTheme(theme), colophon=colophon, colophon_date=colophon_date,
                 )
         if temporary.stat().st_size == 0:
             raise RenderError("EPUB export produced an empty archive.")

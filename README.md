@@ -9,7 +9,7 @@ Typbook 将书籍拆成按章组织的段落，把原文、术语表、各版译
 - **三层输入抗噪**。导入时清洗物理字形，翻译时按书籍来源添加上下文并匹配术语异写，质检时标记疑似粘连的年份。
 - **翻译和 OCR 受控并发**。用 `--concurrency N` 控制同时在途的请求数，默认 3。达到本次运行的费用阈值后，停止派发并保存已在途的结果。
 - **零 AI 译文质检**。`typbook audit` 离线检查英文残留、注号、数字和全局术语，可定位并重新排队待修段落。
-- **三种阅读格式**。同一份译稿可导出 Typst A5 PDF、带阅读器原生脚注的 EPUB 3，以及便于校对的 Markdown，均支持单语和双语。
+- **三种阅读格式**。同一份译稿可导出 Typst PDF、带阅读器原生脚注的 EPUB 3，以及便于校对的 Markdown，均支持单语和双语。Typst 和 EPUB 3 共用三套排版主题。
 
 ```mermaid
 flowchart LR
@@ -247,7 +247,7 @@ uv run typbook translate .\work\book.db --chapters 3
 
 `--requeue` 会清空命中高优先级问题的段落译文与错误状态，并将段落重置为待译。加 `--requeue-severity medium` 可一并重置命中中等级别问题的段落。章标题问题需要通过报告定位处理。若只想重译指定段落，可从 JSON 取出对应的 `paragraph_id`，用逗号分隔传给 `translate --paragraphs`。
 
-## EPUB 3、Markdown 与 Typst A5 PDF
+## EPUB 3、Markdown 与 Typst PDF
 
 EPUB 3 由 Typbook 直接生成，包含封面、章节目录和阅读器原生脚注。Markdown 便于校阅，可用 Typora 或 Obsidian 打开。两种格式均只需安装 Typbook。
 
@@ -255,22 +255,30 @@ PDF 与 EPUB 3 均按原顺序呈现注释分节。正文注号和尾注之间�
 
 v0.5.2 从原生 PDF 保全配图、矢量图表和复杂表格的高清快照，也能按 OCR 定位框从扫描页裁图。图中文字被排除在正文抽取之外，附近的图注或表题进入翻译。规整表格按单元格翻译，诗歌保留分行，代码与独立公式原样透传，侧栏单独排版。图片随书存入 SQLite。EPUB 内含图片，Typst 和 Markdown 将引用的图片写到输出旁的 `assets/`。
 
+`typbook render --theme` 为 PDF、Typst 源稿和 EPUB 3 选择排版。
+
+| 选项 | 版式 |
+| --- | --- |
+| `academic-a5` | 默认的经典学术 A5，保留既有章扉与注释样式。 |
+| `editorial-b5` | 现代人文 B5，采用左对齐章扉、细横线和更舒展的页边距与图表留白。 |
+| `bilingual-spread` | 左右双语对照 B5。配合 `--mode bilingual`，原文居左、译文居右，标题、配图、表格和尾注通栏。EPUB 3 在窄屏上下堆叠，单语沿用 B5 风格。 |
+
 ```powershell
-uv run typbook render .\work\book.db --format epub --mode bilingual --output .\out\parallel.epub
+uv run typbook render .\work\book.db --format epub --mode bilingual --theme bilingual-spread --output .\out\parallel.epub
 uv run typbook render .\work\book.db --format epub --colophon --output .\out\book.epub
 uv run typbook render .\work\book.db --format markdown --mode bilingual --output .\out\parallel.md
 ```
 
 ### Typst 排版与外挂字体
 
-导出 PDF 时需要外部 Typst CLI。Windows 可运行 `winget install typst`，也可以用 `--typst` 指定可执行文件。查找顺序为 `--typst`、`TYPBOOK_TYPST`、`PATH`、项目的 `.tools/typst/`。导出 Typst 源稿只需安装 Typbook。[Typst CLI 安装指南](https://typst.app/open-source/)
+导出 PDF 时需要本机 Typst CLI，可用 `--typst` 指定可执行文件。查找顺序为 `--typst`、`TYPBOOK_TYPST`、`PATH`、项目的 `.tools/typst/`。导出 Typst 源稿只需安装 Typbook。
 
 正文使用 **Source Han Serif SC / Noto Serif CJK SC**，标题使用 **Source Han Sans SC / Noto Sans CJK SC**，块引文优先使用 **LXGW WenKai GB**。字体由读者安装在系统中或存放于项目外的目录。模板已用 Typst 0.15.1 实编译。严格校样时应备齐所用样式声明的家族，包括备用家族。将下例路径改为自己的字体目录，用 `typst fonts` 核对家族名。
 
 ```powershell
 $env:TYPBOOK_FONT_PATH = 'D:\Fonts\SourceHan;D:\Fonts\Noto;D:\Fonts\LXGW'
 typst fonts --font-path D:\Fonts\SourceHan --font-path D:\Fonts\Noto --font-path D:\Fonts\LXGW
-uv run typbook render .\work\book.db --output .\out\book.pdf
+uv run typbook render .\work\book.db --theme editorial-b5 --output .\out\book.pdf
 uv run typbook render .\work\book.db --toc --latin-font 'Source Serif 4' --output .\out\book.pdf
 uv run typbook render .\work\book.db --toc --recto --colophon --output .\out\book.pdf
 uv run typbook render .\work\book.db --format typst --mode bilingual --output .\out\parallel.typ
@@ -279,6 +287,8 @@ uv run typbook render .\work\book.db --format typst --mode bilingual --output .\
 PDF 和 Typst 源稿均支持 `--toc` 和 `--latin-font`。前者在前辅页加入无页眉和页码的目录，正文从第 1 页开始。后者将已安装的西文衬线字体加入正文和注释的首选字体，中文引号、破折号和省略号仍使用中文衬线字体。
 
 `--recto` 让 Typst 章节从奇数右页开始。`--colophon` 在封面后附一页中文译例与版权信息，适用于 PDF、Typst 源稿和 EPUB 3。两项默认关闭。工作台第 3 步在 PDF 导出区提供「奇数页起章」与「附中文译例版权页」，EPUB 3 导出也可勾选「附中文译例版权页」。
+
+工作台第 3 步的「版式主题」同时用于样张和导出。「真实 PDF 样张」用本机 Typst 编译并逐页查看，默认取首个未跳过的章节，未译段落使用原文。找不到 Typst 时，工作台会保留「模拟版面」，仍可导出 EPUB 3 或 Markdown。
 
 `--font-path` 可重复，提供命令行目录后会使用这份列表。环境变量在 Windows 上用分号分隔，在 Linux 和 macOS 上用冒号分隔。默认校样要求编译成功、PDF 非空，且编译器没有报告未知字体家族，三项通过后才原子替换旧 PDF。试排时可显式加 `--allow-fallback-fonts`，摘要会保留字体警告。
 

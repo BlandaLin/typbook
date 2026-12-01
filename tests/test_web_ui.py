@@ -58,8 +58,9 @@ def test_web_authorization_and_session_only_keys(workbench):
     initial = client.get("/api/config", headers=AUTH).json()
     assert initial["key_sources"]["DEEPSEEK_API_KEY"] == "env"
     assert initial["translation_requires_key"]
+    assert initial["theme"] == "academic-a5"
     response = client.patch("/api/config", headers=AUTH, json={
-        "provider": "deepseek", "concurrency": 2, "typst_path": "typst",
+        "provider": "deepseek", "concurrency": 2, "typst_path": "typst", "theme": "editorial-b5",
         "api_key": SESSION_KEY, "ocr_api_key": OCR_KEY,
     })
     assert response.status_code == 200, response.text
@@ -76,6 +77,7 @@ def test_web_authorization_and_session_only_keys(workbench):
     with TestClient(restarted) as fresh:
         stored = fresh.get("/api/config", headers=AUTH).json()
         assert stored["concurrency"] == 2
+        assert stored["theme"] == "editorial-b5"
         assert stored["api_key_source"] == stored["ocr_api_key_source"] == "unset"
         local = fresh.patch("/api/config", headers=AUTH, json={
             "provider": "ollama", "base_url": "http://localhost:1234/v1",
@@ -120,6 +122,13 @@ def test_web_static_resources_and_cookie_bootstrap(workbench):
     assert 'accept=".pdf,.epub,.md,.markdown"' in html
     assert 'epub: "EPUB"' in script and "EPUB 原版电子书" in html
     assert "生成书前目录页" in html
+    for theme, label in (
+        ("academic-a5", "经典学术 A5"), ("editorial-b5", "现代人文 B5"),
+        ("bilingual-spread", "左右双语对照"),
+    ):
+        assert f'value="{theme}"' in html and label in html
+    for label in ("版式主题", "模拟版面", "真实 PDF 样张", "刷新样张", "上一页", "下一页"):
+        assert label in html
     static = f"{html}\n{css}\n{script}"
     assert not re.search(r"[(（]\s*--toc\s*[)）]", static)
     assert not re.search(r"(?<![A-Za-z])[A-Za-z]:[\\/]|s[k]-[A-Za-z0-9]", static)
@@ -564,9 +573,9 @@ def test_web_native_assets_budget_translation_and_proof(workbench, illustrated_b
 @pytest.mark.parametrize(
     ("format", "options", "expected"),
     [
-        ("pdf", {"recto": True, "colophon": True}, (True, True)),
-        ("epub", {"colophon": True}, (False, True)),
-        ("pdf", {}, (False, False)),
+        ("pdf", {"recto": True, "colophon": True}, (True, True, "editorial-b5")),
+        ("epub", {"colophon": True, "theme": "bilingual-spread"}, (False, True, "bilingual-spread")),
+        ("pdf", {}, (False, False, "editorial-b5")),
     ],
 )
 def test_web_export_passes_layout_options(
@@ -574,9 +583,10 @@ def test_web_export_passes_layout_options(
 ):
     client, _, _ = workbench
     rendered = []
+    assert client.patch("/api/config", headers=AUTH, json={"theme": "editorial-b5"}).is_success
 
-    def render(self, repository, book_id, output, *, recto, colophon, **kwargs):
-        rendered.append((recto, colophon))
+    def render(self, repository, book_id, output, *, recto, colophon, theme, **kwargs):
+        rendered.append((recto, colophon, theme))
         output.write_bytes(b"rendered book")
         return RenderResult(output, ())
 

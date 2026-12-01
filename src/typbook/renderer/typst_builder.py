@@ -6,7 +6,8 @@ from itertools import groupby
 
 from typbook.domain.models import ParagraphRole, SourceType
 from typbook.domain.tables import TableGrid
-from typbook.renderer.book_elements import asset_filename, verbatim_content
+from typbook.renderer.base import RenderTheme
+from typbook.renderer.book_elements import PARALLEL_TEXT_ROLES, asset_filename, verbatim_content
 from typbook.renderer.colophon import (
     COLOPHON_FOOTER,
     COLOPHON_RULES,
@@ -45,16 +46,20 @@ def _text(text: str, *, break_urls: bool = False) -> str:
     return inline_typst(text, _noteref, break_urls=break_urls)
 
 
-def _pair(text: TextPair, mode: str, *, break_urls: bool = False) -> str:
+def _full_width_pair(theme: RenderTheme) -> str:
+    return "stacked-pair" if theme == RenderTheme.BILINGUAL_SPREAD else "bilingual-pair"
+
+
+def _pair(text: TextPair, mode: str, theme: RenderTheme, *, break_urls: bool = False) -> str:
     target = _text(text.target, break_urls=break_urls)
     if mode == "bilingual" and text.source != text.target:
-        return f"#bilingual-pair[{_text(text.source, break_urls=break_urls)}][{target}]"
+        return f"#{_full_width_pair(theme)}[{_text(text.source, break_urls=break_urls)}][{target}]"
     return target
 
 
-def _footnote(note: Note, mode: str) -> str:
+def _footnote(note: Note, mode: str, theme: RenderTheme) -> str:
     function = "trnote" if note.translator else "fn"
-    return f"#{function}[{_pair(note.text, mode)}]"
+    return f"#{function}[{_pair(note.text, mode, theme)}]"
 
 
 def _label(ref: Reference) -> str:
@@ -67,12 +72,15 @@ def _linked_noteref(label: str, link: EndnoteLink) -> str:
     return f'#link(label("endnote-{link.key}"))[#noteref[{escape_typst(label)}]]<noteref-{link.key}>'
 
 
-def _body(passage: Passage, mode: str, links: EndnoteLinks, *, break_urls: bool = False) -> str:
+def _body(
+    passage: Passage, mode: str, links: EndnoteLinks, theme: RenderTheme, *,
+    break_urls: bool = False,
+) -> str:
     unplaced = list(passage.references) if passage.text.source != passage.text.target else []
 
     def marked_reference(ref: Reference) -> str:
         if ref.note:
-            return _footnote(ref.note, mode) + ";"
+            return _footnote(ref.note, mode, theme) + ";"
         if link := links.reference(passage, ref.label):
             return _linked_noteref(ref.label, link)
         return _label(ref)
@@ -95,7 +103,8 @@ def _body(passage: Passage, mode: str, links: EndnoteLinks, *, break_urls: bool 
     target = rendered(passage.text.target) + "".join(map(marked_reference, unplaced))
     if mode == "bilingual":
         source = passage.marked_source(lambda text: _text(text, break_urls=break_urls), _label)
-        return f"#bilingual-pair[{source}][{target}]"
+        function = "bilingual-pair" if passage.role in PARALLEL_TEXT_ROLES else _full_width_pair(theme)
+        return f"#{function}[{source}][{target}]"
     return target
 
 
@@ -116,15 +125,17 @@ def _table(grid: TableGrid) -> str:
     )
 
 
-def _role(passage: Passage, mode: str, links: EndnoteLinks, preserve_lines: bool) -> str:
+def _role(
+    passage: Passage, mode: str, links: EndnoteLinks, preserve_lines: bool, theme: RenderTheme,
+) -> str:
     if passage.role == ParagraphRole.DIVIDER:
         return "#scene-divider()"
     if passage.role == ParagraphRole.FOOTNOTE:
         text = passage.detached_note.labeled_text if passage.detached_note else passage.text
-        body = _pair(text, mode)
+        body = _pair(text, mode, theme)
         return f"#note-block[{_hard_lines(body) if preserve_lines else body}]"
     if passage.role == ParagraphRole.REFERENCE:
-        target = _body(passage, "monolingual", links, break_urls=True)
+        target = _body(passage, "monolingual", links, theme, break_urls=True)
         if preserve_lines:
             target = _hard_lines(target)
         if mode == "bilingual" and passage.text.source != passage.text.target:
@@ -140,7 +151,7 @@ def _role(passage: Passage, mode: str, links: EndnoteLinks, preserve_lines: bool
         if mode == "bilingual" and passage.source_table and passage.source_table != passage.target_table:
             return _table(passage.source_table) + "\n\n" + target
         return target
-    body = _body(passage, mode, links)
+    body = _body(passage, mode, links, theme)
     if preserve_lines or passage.role == ParagraphRole.VERSE:
         body = _hard_lines(body)
     if passage.role == ParagraphRole.FIGURE:
@@ -175,37 +186,38 @@ def _group(passage: Passage) -> str:
 
 
 def _endnotes(
-    notes: tuple[Note, ...], mode: str, links: EndnoteLinks, *, titled: bool, preserve_lines: bool,
+    notes: tuple[Note, ...], mode: str, links: EndnoteLinks, theme: RenderTheme, *,
+    titled: bool, preserve_lines: bool,
 ) -> str:
     items = []
     for note in notes:
         label = escape_typst(note.label)
         if link := links.note(note):
             label = f'#link(label("noteref-{link.key}"))[{label}]<endnote-{link.key}>'
-        body = _pair(note.text, mode, break_urls=True)
+        body = _pair(note.text, mode, theme, break_urls=True)
         items.append(f"  (n: [{label}], body: [{_hard_lines(body) if preserve_lines else body}]),\n")
     suffix = "" if titled else ", titled: false"
     return f"#endnotes((\n{''.join(items)}){suffix})"
 
 
 def _chapter_content(
-    chapter: Chapter, mode: str, links: EndnoteLinks, preserve_lines: bool,
+    chapter: Chapter, mode: str, links: EndnoteLinks, preserve_lines: bool, theme: RenderTheme,
 ) -> Iterator[str]:
     if has_sectioned_endnotes(chapter):
         for item in chapter_flow(chapter):
             if isinstance(item, Passage):
-                yield _role(item, mode, links, preserve_lines)
+                yield _role(item, mode, links, preserve_lines, theme)
             else:
-                yield _endnotes(item, mode, links, titled=False, preserve_lines=preserve_lines)
+                yield _endnotes(item, mode, links, theme, titled=False, preserve_lines=preserve_lines)
         return
     for function, passages in groupby(chapter.paragraphs, _group):
-        group = [_role(passage, mode, links, preserve_lines) for passage in passages]
+        group = [_role(passage, mode, links, preserve_lines, theme) for passage in passages]
         if function == "notes-group" or (function == "heading-group" and len(group) > 1):
             yield f"#{function}[\n" + "\n".join(group) + "\n]"
         else:
             yield from group
     if chapter.endnotes:
-        yield _endnotes(chapter.endnotes, mode, links, titled=True, preserve_lines=preserve_lines)
+        yield _endnotes(chapter.endnotes, mode, links, theme, titled=True, preserve_lines=preserve_lines)
 
 
 def _colophon_option(manuscript: Manuscript, date: str | None) -> str:
@@ -221,9 +233,11 @@ def _colophon_option(manuscript: Manuscript, date: str | None) -> str:
 
 def build_typst(
     manuscript: Manuscript, *, mode: str = "monolingual", template_name: str = TEMPLATE_NAME,
+    theme: RenderTheme | str = RenderTheme.ACADEMIC_A5,
     show_toc: bool = False, latin_font: str | None = None,
     recto: bool = False, colophon: bool = False, colophon_date: str | None = None,
 ) -> str:
+    theme = RenderTheme(theme)
     title = typst_string(manuscript.title)
     original_title = (
         f"  original-title: {typst_string(manuscript.book.title)},\n"
@@ -238,17 +252,18 @@ def build_typst(
         f"#show: book.with(\n  title: {title},\n"
         f"  author: {typst_string(manuscript.book.author)},\n"
         f"  running-title: {typst_string(strip_title_notes(manuscript.title))},\n"
-        f"{original_title}  mode: {typst_string(mode)},\n{toc}{font}{recto_setting}{imprint})"
+        f"{original_title}  mode: {typst_string(mode)},\n  theme: {typst_string(theme)},\n"
+        f"{toc}{font}{recto_setting}{imprint})"
     )
     blocks = [preamble]
     links = build_endnote_links(manuscript)
     preserve_lines = manuscript.book.source_type == SourceType.EPUB
     for chapter in manuscript.chapters:
-        heading = _body(chapter.title, mode, links)
+        heading = _body(chapter.title, mode, links, theme)
         short = _text(strip_title_notes(chapter.title.text.target))
         options = f", short-title: [{short}]" if heading != short else ""
         if recto:
             options += ", recto: true"
         blocks.append(f"#chapter([{heading}]{options})" if options else f"#chapter[{heading}]")
-        blocks.extend(_chapter_content(chapter, mode, links, preserve_lines))
+        blocks.extend(_chapter_content(chapter, mode, links, preserve_lines, theme))
     return "\n\n".join(blocks) + "\n"

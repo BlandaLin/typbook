@@ -4,6 +4,7 @@
 #let kai = ("LXGW WenKai GB", ..serif)
 #let running-chapter = state("typbook.running-chapter", [])
 #let reading-mode = state("typbook.reading-mode", "monolingual")
+#let reading-theme = state("typbook.reading-theme", "academic-a5")
 #let author-notes = counter("typbook.author-notes")
 #let translator-notes = counter("typbook.translator-notes")
 
@@ -19,14 +20,21 @@
 
 #let heading-gaps = ((0pt, 18pt), (1.4em, 0.8em), (1.2em, 0.85em), (1em, 0.7em))
 
-#let keep-heading(level, body) = {
+#let keep-heading(level, body, modern: false) = {
   let (above, below) = heading-gaps.at(calc.min(4, level) - 1)
-  heading-block(36pt, body, above: above, below: below)
+  let printed = if modern and level == 1 {
+    block(width: 100%, {
+      body
+      v(0.45em)
+      line(length: 100%, stroke: 0.45pt + luma(155))
+    })
+  } else { body }
+  heading-block(36pt, printed, above: above, below: below)
 }
 
 // A heading's semantic body feeds the outline and the bookmark. Show its printed copy once.
 #let book-heading(level, clean, printed, chapter-start: false) = {
-  show heading: it => keep-heading(level, printed)
+  show heading: it => context keep-heading(level, printed, modern: reading-theme.get() != "academic-a5")
   if chapter-start { [#heading(level: level, clean) <typbook-chapter-start>] }
   else { heading(level: level, clean) }
 }
@@ -46,8 +54,9 @@
 
 #let book(title: "", author: "", running-title: auto, subtitle: none,
   original-title: none, mode: "monolingual", show-toc: false, latin-font: none,
-  recto: false, colophon: none, body) = {
-  let body-size = 12pt
+  recto: false, colophon: none, theme: "academic-a5", body) = {
+  let modern = theme != "academic-a5"
+  let body-size = if modern { 11pt } else { 12pt }
   let s = body-size / 12pt
   let leading = (18pt - 8.75pt) * s
   let body-font = if latin-font == none { serif } else { (latin-font, ..serif) }
@@ -62,15 +71,19 @@
     show regex("\\p{Latin}+(?:[’‘]\\p{Latin}+)+"): set text(lang: "en", region: "US")
     content
   }
-  set page(paper: "a5", margin: (top: 18mm, x: 18mm, bottom: 20mm))
+  let margins = if theme == "editorial-b5" { (top: 25mm, x: 25mm, bottom: 27mm) }
+    else if modern { (top: 22mm, x: 20mm, bottom: 24mm) }
+    else { (top: 18mm, x: 18mm, bottom: 20mm) }
+  set page(paper: if modern { "iso-b5" } else { "a5" }, margin: margins)
   set heading(numbering: none)
   show heading: set text(font: sans, weight: "bold")
   show heading: set par(first-line-indent: 0pt, justify: false)
-  show heading.where(level: 1): set align(center)
-  show heading.where(level: 1): set text(size: 22pt)
+  show heading.where(level: 1): set align(if modern { left } else { center })
+  show heading.where(level: 1): set text(size: if modern { 23pt } else { 22pt })
   show heading.where(level: 2): set text(size: 16pt)
   show heading.where(level: 3): set text(size: 14pt)
   show heading.where(level: 4): set text(size: 12pt)
+  let keep-heading = keep-heading.with(modern: modern)
   show heading: it => keep-heading(it.level, it.body)
   show quote.where(block: true): it => {
     set text(font: kai)
@@ -115,6 +128,7 @@
       let opening = query(<typbook-chapter-start>).any(h => h.location().page() == physical)
       if p > 1 and not opening {
         set text(size: 8pt, fill: luma(50))
+        set text(fill: luma(85)) if modern
         set par(first-line-indent: 0pt)
         if calc.odd(p) { align(right, running-chapter.get()) } else { align(left, even-title) }
       }
@@ -122,11 +136,13 @@
     footer: context {
       let p = counter(page).get().first()
       set text(size: 9pt, fill: luma(40))
+      set text(size: 8pt, fill: luma(85)) if modern
       set par(first-line-indent: 0pt)
-      align(if calc.odd(p) { right } else { left }, str(p))
+      align(if modern { center } else if calc.odd(p) { right } else { left }, str(p))
     },
   )
   counter(page).update(1)
+  reading-theme.update(theme)
   reading-mode.update(mode)
   body
 }
@@ -142,7 +158,7 @@
   else { book-heading(1, short-title, title, chapter-start: true) }
 }
 
-#let bilingual-pair(src, tgt) = {
+#let stacked-pair(src, tgt) = {
   context if reading-mode.get() == "bilingual" {
     block(below: 0.35em, {
       set text(size: 0.82em, fill: luma(90), weight: "regular")
@@ -152,6 +168,24 @@
   }
   // A literal target outside the context also supplies the PDF bookmark text.
   tgt
+}
+
+#let bilingual-pair(src, tgt) = context {
+  if reading-theme.get() == "bilingual-spread" and reading-mode.get() == "bilingual" {
+    grid(columns: (0.92fr, 1.08fr), column-gutter: 1.4em,
+      grid.vline(x: 1, stroke: 0.4pt + luma(205)),
+      {
+        set text(size: 9.5pt, fill: luma(80), weight: "regular", lang: "en", region: "US")
+        set par(first-line-indent: 0pt, justify: false, leading: 0.68em)
+        src
+      },
+      grid.cell(inset: (left: 0.7em), {
+        set text(size: 11pt)
+        set par(first-line-indent: 0pt, justify: false, leading: 0.7em)
+        tgt
+      }),
+    )
+  } else { stacked-pair(src, tgt) }
 }
 
 #let caption(body) = block(above: 0.4em, below: 0.8em, {
@@ -165,12 +199,18 @@
   show figure.caption: set text(size: 10pt)
   context {
     let bounds = measure(image(path))
-    let width = calc.min(112mm, bounds.width, 110mm * (bounds.width / bounds.height))
+    let modern = reading-theme.get() != "academic-a5"
+    let (available, height) = if modern { (126mm, 133mm) } else { (112mm, 110mm) }
+    let width = calc.min(available, bounds.width, height * (bounds.width / bounds.height))
+    if modern { v(0.35em) }
     figure(image(path, width: width), caption: caption, numbering: none, supplement: none)
+    if modern { v(0.35em) }
   }
 })
 
-#let book-table(columns, caption: none, headers: (), rows: ()) = {
+#let book-table(columns, caption: none, headers: (), rows: ()) = context {
+  let modern = reading-theme.get() != "academic-a5"
+  if modern { v(0.6em) }
   set text(size: 10pt)
   set par(first-line-indent: 0pt, justify: false, leading: 0.5em)
   if caption != none {
@@ -183,8 +223,10 @@
   } else {
     table.header(repeat: true, top, ..headers.map(cell => strong(cell)), table.hline(stroke: 0.5pt))
   }
-  table(columns: (1fr,) * columns, stroke: none, inset: (x: 5pt, y: 4pt),
+  let padding = if modern { (x: 6pt, y: 6pt) } else { (x: 5pt, y: 4pt) }
+  table(columns: (1fr,) * columns, stroke: none, inset: padding,
     head, ..rows.flatten(), bottom)
+  if modern { v(0.6em) }
 }
 
 #let verse-block(body) = block(inset: (left: 2em), above: 0.8em, below: 0.8em, {

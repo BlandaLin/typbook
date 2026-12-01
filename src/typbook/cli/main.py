@@ -35,7 +35,7 @@ from typbook.domain.errors import ScanOnlyPdfError, TypbookError
 from typbook.parser.epub_parser import EpubBookParser
 from typbook.parser.markdown_parser import MarkdownBookParser
 from typbook.parser.pymupdf_parser import PyMuPDFBookParser
-from typbook.renderer.base import RenderFormat, RenderMode
+from typbook.renderer.base import RenderFormat, RenderMode, RenderTheme
 from typbook.renderer.typst_renderer import TypstRenderer
 from typbook.storage.db import connect, init_db
 from typbook.storage.repository import BookRepository
@@ -242,6 +242,9 @@ def render(
         bool, typer.Option("--colophon", help="Add the Chinese edition information page.")
     ] = False,
     book: BookOption = None,
+    theme: Annotated[RenderTheme, typer.Option(help="Layout theme for Typst and EPUB 3.")] = (
+        RenderTheme.ACADEMIC_A5
+    ),
 ) -> None:
     """Export a book to PDF, EPUB 3, portable Typst source, or Markdown."""
     with selected_book(db_path, book, read_only=True) as (repo, record):
@@ -251,7 +254,7 @@ def render(
             format=format, mode=mode, font_paths=font_path or (), typst=typst,
             allow_partial=allow_partial, strict_fonts=not allow_fallback_fonts,
             chapter_seq_indices=seq, show_toc=toc, latin_font=latin_font,
-            recto=recto, colophon=colophon,
+            recto=recto, colophon=colophon, theme=theme,
         )
     table = Table(title=Text(record.approved_title or record.title))
     table.add_column("Metric")

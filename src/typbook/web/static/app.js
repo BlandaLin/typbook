@@ -26,6 +26,7 @@ function tweenValue(el, from, to, duration, formatter) {
 }
 
 let tweenFrame = 0;
+let preferenceWrites = Promise.resolve();
 
 const state = {
   bookId: "", epoch: 0, step: 1, preset: "balanced", fmt: "pdf-mono", auditFilter: "all",
@@ -33,6 +34,7 @@ const state = {
   book: null, bookLoading: false, job: null, stream: null, config: null, provider: "", proof: null,
   estimate: null, glossaryToolsBusy: false,
   auditItems: [], auditRendered: 0, auditLoading: false, exportRunning: false,
+  specimen: {mode: "mock", revision: 0, timer: 0, pending: false, warning: "", pages: [], total: 0, index: 0},
 };
 const AUDIT_PAGE_SIZE = 30;
 const $ = id => document.getElementById(id);
@@ -165,6 +167,7 @@ async function selectBook(id) {
   state.selected.clear();
   state.auditFilter = "all";
   state.proof = null;
+  clearBookPreview();
   resetProofChoices();
   $("proofChapter").value = "";
   cancelAnimationFrame(tweenFrame);
@@ -208,6 +211,7 @@ function applyCatalog({book, chapters}) {
   state.book = book;
   state.chapters = chapters;
   renderBook(book);
+  if (state.specimen.mode === "pdf") refreshBookPreview(true);
 }
 
 async function reloadChapters() {
@@ -240,6 +244,7 @@ async function saveBookMetadata(event) {
   state.books = state.books.map(item => item.id === book.id ? book : item);
   $("bookSwitcher").selectedOptions[0].textContent = book.title;
   renderBook(book);
+  if (state.specimen.mode === "pdf") refreshBookPreview(true);
   toggleMetadataForm(false);
   $("editBookBtn").focus();
   notice("已保存书名与作者。");
@@ -427,7 +432,11 @@ async function ingest(body) {
 async function refreshStep(status) {
   if (!state.bookId || state.bookLoading) return;
   if (state.step === 2) await Promise.all([loadGlossary(), loadStyleCard(status)]);
-  if (state.step === 3) await loadAudit();
+  if (state.step === 3) {
+    const {mode, pages, pending} = state.specimen;
+    if (mode === "pdf" && !pages.length && !pending) refreshBookPreview();
+    await loadAudit();
+  }
 }
 
 async function loadStyleCard(status) {
@@ -829,10 +838,22 @@ async function loadProofChoices() {
 
 async function openProof(id) {
   const epoch = state.epoch;
+  const revision = ++proofRevision;
+  const oldChapter = specimenChapter()?.seq_index;
   const paragraph = await api(proofPath(id));
-  if (epoch !== state.epoch) return;
+  if (epoch !== state.epoch || revision !== proofRevision) return;
   state.proof = paragraph;
   renderProof();
+  renderPreview();
+  if (state.specimen.mode === "pdf" && specimenChapter()?.seq_index !== oldChapter) refreshBookPreview(true);
+}
+
+let proofRevision = 0;
+function closeProof() {
+  proofRevision++;
+  $("proofEditor").classList.add("hidden");
+  $("proofParagraph").value = "";
+  state.proof = null;
   renderPreview();
 }
 
@@ -881,10 +902,9 @@ function renderProof() {
     </form>`;
   host.classList.remove("hidden");
   $("closeProofBtn").addEventListener("click", () => {
-    host.classList.add("hidden");
-    state.proof = null;
-    $("proofParagraph").value = "";
-    renderPreview();
+    const oldChapter = specimenChapter()?.seq_index;
+    closeProof();
+    if (state.specimen.mode === "pdf" && specimenChapter()?.seq_index !== oldChapter) refreshBookPreview(true);
   });
   handle("proofForm", "submit", async event => {
     event.preventDefault();
@@ -905,17 +925,147 @@ function renderProof() {
   });
 }
 
+const renderMode = () => state.fmt === "pdf-bi" ? "bilingual"
+  : state.fmt === "pdf-mono" ? "monolingual" : $("optRenderMode").value;
+const layoutTheme = () => $("optTheme").value;
+const typstLayout = () => ({
+  toc: $("optToc").checked, latin_font: $("optLatinFont").value, recto: $("optRecto").checked,
+});
+
+function specimenChapter() {
+  const selected = $("proofChapter").value;
+  return state.chapters.find(ch => ch.id === state.proof?.chapter_id) ||
+    state.chapters.find(ch => String(ch.seq_index) === selected);
+}
+
 function renderPreview() {
-  const chapter = state.chapters.find(ch => ch.id === state.proof?.chapter_id);
+  const theme = layoutTheme();
+  const bilingual = renderMode() === "bilingual";
+  const chapter = specimenChapter();
+  $("bilingualThemeHint").hidden = theme !== "bilingual-spread" || bilingual;
+  $("mockPreview").dataset.layoutTheme = theme;
+  $("previewPaper").textContent = theme === "academic-a5" ? "A5" : "B5";
   $("previewRunningHeader").textContent = state.book?.title || "—";
   $("previewTitle").textContent = chapter ? chapterTitle(chapter) : "";
   const target = (state.proof?.translation || state.proof?.text_final || "").trim();
   const source = state.proof?.source_text?.trim() || "";
-  const text = target || source || "选择段落时显示文字样张。";
+  const paired = theme === "bilingual-spread" && bilingual && Boolean(target && source) &&
+    ["body", "inset", "blockquote"].includes(state.proof?.role);
+  const excerpt = text => text.length > 460 ? `${text.slice(0, 460).trimEnd()}…` : text;
+  $("previewTextPair").dataset.paired = paired;
+  $("previewSourceText").hidden = !paired;
+  $("previewSourceText").textContent = paired ? excerpt(source) : "";
   $("previewSourceBadge").classList.toggle("hidden", Boolean(target) || !source);
-  $("previewText").textContent = text.length > 460 ? `${text.slice(0, 460).trimEnd()}…` : text;
+  $("previewText").textContent = excerpt(target || source || "选择段落时显示文字样张。");
+  renderPreviewControls();
 }
 
+const canPreview = () => Boolean(state.bookId) && !state.bookLoading &&
+  state.chapters.some(ch => !ch.skipped && ch.paragraph_count > 0);
+
+function clearBookPreview() {
+  const sample = state.specimen;
+  clearTimeout(sample.timer);
+  sample.revision++;
+  Object.assign(sample, {pending: false, warning: "", pages: [], total: 0, index: 0});
+  $("pdfPreviewPage").replaceChildren();
+  $("previewDiagnosticsList").replaceChildren();
+  $("previewDiagnostics").open = false;
+}
+
+function renderPreviewControls() {
+  const sample = state.specimen;
+  const available = canPreview();
+  all("[data-preview-mode]").forEach(button => {
+    button.setAttribute("aria-pressed", button.dataset.previewMode === sample.mode);
+    button.disabled = button.dataset.previewMode === "pdf" && !available;
+  });
+  $("refreshPreviewBtn").disabled = !available || sample.pending;
+  const message = sample.warning || (sample.pending ? "正在载入 PDF 样张…" : "");
+  const notice = $("previewNotice");
+  notice.textContent = message;
+  notice.hidden = !message;
+  notice.dataset.warning = Boolean(sample.warning);
+  const raster = $("pdfPreviewPage");
+  const showRaster = sample.mode === "pdf" && Boolean(raster.firstChild);
+  $("mockPreview").hidden = showRaster;
+  raster.hidden = !showRaster;
+  $("previewViewport").setAttribute("aria-busy", sample.pending);
+  $("previewPager").hidden = !showRaster;
+  $("previewPrevBtn").disabled = sample.pending || sample.index === 0;
+  $("previewNextBtn").disabled = sample.pending || sample.index >= sample.pages.length - 1;
+  const limit = sample.pages.length < sample.total ? `（预览前 ${sample.pages.length} 页）` : "";
+  $("previewPageNumber").textContent = showRaster ? `第 ${sample.pages[sample.index].page} / ${sample.total} 页${limit}` : "";
+  $("previewDiagnostics").hidden = !showRaster || !$("previewDiagnosticsList").firstChild;
+}
+
+function showMockPreview(warning = "") {
+  clearBookPreview();
+  state.specimen.mode = "mock";
+  state.specimen.warning = warning;
+  renderPreviewControls();
+}
+
+function showPreviewPage(index) {
+  const sample = state.specimen;
+  const page = sample.pages[index];
+  if (!page) return;
+  const revision = sample.revision;
+  const image = new Image(page.width, page.height);
+  image.alt = `PDF 样张第 ${page.page} 页`;
+  sample.pending = true;
+  renderPreviewControls();
+  image.onload = () => {
+    if (sample.revision !== revision) return;
+    $("pdfPreviewPage").replaceChildren(image);
+    sample.index = index;
+    sample.pending = false;
+    renderPreviewControls();
+  };
+  image.onerror = () => {
+    if (sample.revision === revision) showMockPreview("样张图片无法载入，可刷新样张后重试。");
+  };
+  image.src = page.url;
+}
+
+function refreshBookPreview(defer = false) {
+  clearBookPreview();
+  const sample = state.specimen;
+  sample.mode = "pdf";
+  sample.pending = state.step === 3 && canPreview();
+  renderPreviewControls();
+  if (!sample.pending) return;
+  const revision = sample.revision;
+  const chapter = specimenChapter();
+  const colophon = $("optColophon").checked;
+  const body = {
+    theme: layoutTheme(), mode: renderMode(), ...typstLayout(),
+    colophon, allow_partial: true, max_pages: colophon ? 5 : 3,
+  };
+  if (chapter && !chapter.skipped) body.chapters = [chapter.seq_index];
+  const path = bookPath("/preview");
+  sample.timer = setTimeout(async () => {
+    try {
+      const result = await api(path, {method: "POST", body});
+      if (sample.revision !== revision) return;
+      if (result.status === "unavailable") {
+        showMockPreview(result.message);
+        return;
+      }
+      if (result.status !== "ok" || !result.pages.length) throw new Error("此章节没有可显示的页。");
+      sample.pages = result.pages;
+      sample.total = result.total_pages;
+      $("previewDiagnosticsList").replaceChildren(...(result.diagnostics ?? []).map(message => {
+        const item = document.createElement("li");
+        item.textContent = message;
+        return item;
+      }));
+      showPreviewPage(0);
+    } catch (error) {
+      if (sample.revision === revision) showMockPreview(`无法生成 PDF 样张。${error.message}`);
+    }
+  }, defer ? 160 : 0);
+}
 
 function renderFormats() {
   all(".fmt-btn").forEach(btn => {
@@ -925,12 +1075,14 @@ function renderFormats() {
   });
   const pdf = state.fmt.startsWith("pdf");
   const typst = pdf || state.fmt === "typst";
+  $("renderModeOption").hidden = pdf;
   $("typstOptions").classList.toggle("hidden", !typst);
   $("colophonOptions").classList.toggle("hidden", !typst && state.fmt !== "epub");
   $("typstStatus").classList.toggle("hidden", !pdf);
   $("fontEnvironment").classList.toggle("hidden", !pdf);
   $("exportBookBtn").textContent = pdf ? "编译并下载成书" : "导出并下载成书";
   updateExportControls();
+  renderPreview();
 }
 
 function updateExportControls() {
@@ -957,14 +1109,11 @@ async function exportBook() {
   const epoch = state.epoch;
   const body = {
     format: state.fmt.startsWith("pdf") ? "pdf" : state.fmt,
-    mode: state.fmt === "pdf-bi" ? "bilingual" : "monolingual",
+    mode: renderMode(), theme: layoutTheme(),
     allow_partial: $("optPartial").checked,
   };
   if (body.format === "pdf" || body.format === "typst") {
-    Object.assign(body, {
-      toc: $("optToc").checked, latin_font: $("optLatinFont").value || null,
-      recto: $("optRecto").checked,
-    });
+    Object.assign(body, typstLayout());
   }
   if (body.format !== "markdown") body.colophon = $("optColophon").checked;
   if ($("optSelected").checked) body.chapters = checkedChapters();
@@ -1003,6 +1152,7 @@ function showConfig(config) {
   $("concurrencyReadout").textContent = config.concurrency;
   $("optToc").checked = config.toc;
   $("optPartial").checked = config.allow_partial;
+  $("optTheme").value = config.theme || "academic-a5";
   if (![...$("optLatinFont").options].some(option => option.value === config.latin_font)) {
     $("optLatinFont").add(new Option(config.latin_font, config.latin_font));
   }
@@ -1011,6 +1161,7 @@ function showConfig(config) {
   $("fontStatus").textContent = `${config.font_paths.length} 个字体目录`;
   renderWorkerLanes();
   updateExportControls();
+  renderPreview();
 }
 
 function renderConnection() {
@@ -1071,6 +1222,7 @@ function closeSettings() {
 
 async function openSettings(message = "", focus = "closeSettingsBtn") {
   settingsTrigger = document.activeElement;
+  await preferenceWrites.catch(() => {});
   const config = await api("/config");
   state.config = config;
   renderConnection();
@@ -1124,10 +1276,12 @@ async function saveSettings() {
     if ($(clear).checked) body[key] = null;
     else if ($(id).value.trim()) body[key] = $(id).value.trim();
   }
+  await preferenceWrites.catch(() => {});
   const config = await api("/config", {method: "PATCH", body});
   showConfig(config);
   closeSettings();
   renderBook(state.book);
+  if (state.specimen.mode === "pdf") refreshBookPreview(true);
   await updateEstimate();
 }
 
@@ -1286,25 +1440,50 @@ function bindActions() {
     if (id) await openProof(id);
   });
   handle("auditMoreBtn", "click", appendAuditPage);
-  handle("proofChapter", "change", loadProofChoices);
+  handle("proofChapter", "change", () => {
+    closeProof();
+    if (state.specimen.mode === "pdf") refreshBookPreview(true);
+    return loadProofChoices();
+  });
   handle("proofParagraph", "change", event => event.target.value ? openProof(event.target.value) : undefined);
   handle("requeueSelectedBtn", "click", () => requeue(false));
   handle("requeueRuleBtn", "click", () => requeue(true));
   all(".fmt-btn").forEach(btn => btn.addEventListener("click", () => {
     state.fmt = btn.dataset.fmt;
     renderFormats();
+    if (state.specimen.mode === "pdf") refreshBookPreview(true);
   }));
-  for (const [id, field] of [["optToc", "toc"], ["optLatinFont", "latin_font"], ["optPartial", "allow_partial"]]) {
+
+  const updateSpecimen = () => {
+    renderPreview();
+    if (state.specimen.mode === "pdf") refreshBookPreview(true);
+  };
+  for (const [id, field] of [
+    ["optTheme", "theme"], ["optToc", "toc"], ["optLatinFont", "latin_font"], ["optPartial", "allow_partial"],
+  ]) {
     handle(id, "change", async event => {
       const target = event.target;
+      const value = target.type === "checkbox" ? target.checked : target.value;
       updateExportControls();
-      state.config = await api("/config", {
-        method: "PATCH", body: {[field]: target.type === "checkbox" ? target.checked : target.value},
+      if (id !== "optPartial") updateSpecimen();
+      preferenceWrites = preferenceWrites.catch(() => {}).then(async () => {
+        state.config = await api("/config", {method: "PATCH", body: {[field]: value}});
       });
+      await preferenceWrites;
     });
   }
+  for (const id of ["optRenderMode", "optRecto", "optColophon"]) handle(id, "change", updateSpecimen);
   handle("optSelected", "change", updateExportControls);
   handle("exportBookBtn", "click", exportBook);
+  all("[data-preview-mode]").forEach(button => button.addEventListener("click", () => {
+    const mode = button.dataset.previewMode;
+    if (mode === state.specimen.mode) return;
+    if (mode === "pdf") refreshBookPreview();
+    else showMockPreview();
+  }));
+  handle("refreshPreviewBtn", "click", () => refreshBookPreview());
+  handle("previewPrevBtn", "click", () => showPreviewPage(state.specimen.index - 1));
+  handle("previewNextBtn", "click", () => showPreviewPage(state.specimen.index + 1));
 
   handle("openSettingsBtn", "click", () => openSettings());
   handle("headerConnection", "click", () => missingTranslationKey()

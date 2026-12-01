@@ -24,6 +24,12 @@ class RenderMode(StrEnum):
     SOURCE = "source"
 
 
+class RenderTheme(StrEnum):
+    ACADEMIC_A5 = "academic-a5"
+    EDITORIAL_B5 = "editorial-b5"
+    BILINGUAL_SPREAD = "bilingual-spread"
+
+
 @dataclass(frozen=True)
 class RenderResult:
     output_path: Path
@@ -40,6 +46,7 @@ class BookRenderer(Protocol):
         self, repository: BookRepository, book_id: str, output: Path, *,
         format: RenderFormat | str = RenderFormat.PDF,
         mode: RenderMode | str = RenderMode.MONOLINGUAL,
+        theme: RenderTheme | str = RenderTheme.ACADEMIC_A5,
         allow_partial: bool = False,
         chapter_seq_indices: Collection[int] | None = None,
         show_toc: bool = False, latin_font: str | None = None,

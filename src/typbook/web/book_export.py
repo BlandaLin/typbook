@@ -11,7 +11,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, PositiveInt
 
 from typbook.domain.errors import RenderError
-from typbook.renderer.base import RenderFormat, RenderMode
+from typbook.renderer.base import RenderFormat, RenderMode, RenderTheme
 from typbook.renderer.typst_renderer import TypstRenderer
 from typbook.storage.db import connect
 from typbook.storage.repository import BookRepository
@@ -25,9 +25,9 @@ MEDIA_TYPES = {
 }
 
 
-class RenderOptions(BaseModel):
-    format: RenderFormat = RenderFormat.PDF
+class LayoutOptions(BaseModel):
     mode: RenderMode = RenderMode.MONOLINGUAL
+    theme: RenderTheme | None = None
     chapters: list[PositiveInt] | None = None
     toc: bool | None = None
     latin_font: str | None = None
@@ -36,6 +36,22 @@ class RenderOptions(BaseModel):
     allow_partial: bool | None = None
     typst_path: str | None = None
     font_paths: list[str] | None = None
+
+    def render_settings(self, prefs):
+        return {
+            "mode": self.mode, "theme": self.theme or prefs["theme"],
+            "allow_partial": prefs["allow_partial"] if self.allow_partial is None
+            else self.allow_partial,
+            "font_paths": prefs["font_paths"] if self.font_paths is None else self.font_paths,
+            "show_toc": prefs["toc"] if self.toc is None else self.toc,
+            "latin_font": (prefs["latin_font"] if self.latin_font is None else self.latin_font)
+            or None,
+            "recto": self.recto, "colophon": self.colophon,
+        }
+
+
+class RenderOptions(LayoutOptions):
+    format: RenderFormat = RenderFormat.PDF
 
 
 @dataclass(frozen=True)
@@ -73,18 +89,11 @@ def render(request: Request, book_id: str, options: RenderOptions | None = None)
                 repo = BookRepository(connection)
                 repo.selected_chapters(book.id, options.chapters)
                 result = TypstRenderer().render(
-                    repo, book.id, target, format=options.format, mode=options.mode,
+                    repo, book.id, target, format=options.format,
                     chapter_seq_indices=options.chapters,
-                    allow_partial=prefs["allow_partial"] if options.allow_partial is None
-                    else options.allow_partial,
                     typst=(options.typst_path if options.typst_path is not None
                            else prefs["typst_path"]) or None,
-                    font_paths=options.font_paths if options.font_paths is not None
-                    else prefs["font_paths"],
-                    show_toc=prefs["toc"] if options.toc is None else options.toc,
-                    latin_font=(options.latin_font if options.latin_font is not None
-                                else prefs["latin_font"]) or None,
-                    recto=options.recto, colophon=options.colophon,
+                    **options.render_settings(prefs),
                 )
             output, media_type = _downloadable(result.output_path, options.format)
             export = Export(state.work_dir / export_id, output.name, media_type)

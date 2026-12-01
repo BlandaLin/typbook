@@ -416,8 +416,8 @@
             </div>
 
             <div class="grid grid-cols-3 border border-[var(--border)] divide-x divide-[var(--border)] bg-[var(--background)] text-xs">
-              <button data-fmt="pdf-mono" class="fmt-btn py-2 px-2 text-center cursor-pointer font-medium transition-colors">A5 中文 PDF</button>
-              <button data-fmt="pdf-bi" class="fmt-btn py-2 px-2 text-center cursor-pointer font-medium transition-colors">A5 双语 PDF</button>
+              <button data-fmt="pdf-mono" class="fmt-btn py-2 px-2 text-center cursor-pointer font-medium transition-colors">中文 PDF</button>
+              <button data-fmt="pdf-bi" class="fmt-btn py-2 px-2 text-center cursor-pointer font-medium transition-colors">双语 PDF</button>
               <button data-fmt="epub" class="fmt-btn py-2 px-2 text-center cursor-pointer font-medium transition-colors">EPUB 3</button>
             </div>
             <div class="grid grid-cols-2 border border-[var(--border)] divide-x divide-[var(--border)] bg-[var(--background)] text-xs">
@@ -426,6 +426,22 @@
             </div>
 
             <div class="border border-[var(--border)] bg-[var(--background)] p-3.5 space-y-2.5 text-xs">
+              <label class="specimen-field">
+                <span>版式主题</span>
+                <select id="optTheme" class="field">
+                  <option value="academic-a5">经典学术 A5</option>
+                  <option value="editorial-b5">现代人文 B5</option>
+                  <option value="bilingual-spread">左右双语对照</option>
+                </select>
+              </label>
+              <label id="renderModeOption" class="specimen-field" hidden>
+                <span>文字模式</span>
+                <select id="optRenderMode" class="field">
+                  <option value="monolingual">中文单语</option>
+                  <option value="bilingual">原文与译文</option>
+                </select>
+              </label>
+              <p id="bilingualThemeHint" class="text-[var(--muted-foreground)]" role="status" hidden>当前采用 B5 单语排版。切换到双语模式即可左右对照。</p>
               <div id="typstOptions" class="space-y-2.5">
                 <div class="flex flex-wrap items-center justify-between gap-2">
                   <label class="flex items-center gap-2 cursor-pointer">
@@ -469,19 +485,43 @@
             </div>
             <p id="exportGuide" class="inline-notice warning-notice hidden" role="status"></p>
 
-            <!-- Editorial A5 Page Specimen with Press Sweep Layer -->
-            <div class="relative overflow-hidden border border-[var(--border)] bg-[var(--background)] p-5 space-y-3">
-              <div id="pressSweepOverlay" class="hidden pointer-events-none absolute inset-y-0 left-0 w-1/2 press-sweep-gradient"></div>
-              <div class="flex items-center justify-between text-xs text-[var(--muted-foreground)] border-b border-[var(--border)] pb-1.5">
-                <span id="previewRunningHeader" class="truncate max-w-[210px]"></span>
-                <span class="font-mono">A5</span>
+            <section class="specimen" aria-label="排版样张">
+              <div class="specimen-tools">
+                <div class="specimen-modes" role="group" aria-label="预览模式">
+                  <button type="button" data-preview-mode="mock" aria-pressed="true" aria-controls="previewViewport">模拟版面</button>
+                  <button type="button" data-preview-mode="pdf" aria-pressed="false" aria-controls="previewViewport" disabled>真实 PDF 样张</button>
+                </div>
+                <button id="refreshPreviewBtn" class="utility-button" type="button" disabled>刷新样张</button>
               </div>
-              <div class="proof-serif space-y-2.5 pt-1">
-                <div id="previewTitle" class="text-sm font-bold text-center tracking-wide"></div>
-                <span id="previewSourceBadge" class="asset-badge preview-source hidden">尚未翻译 · 原文预览</span>
-                <p id="previewText" class="text-xs leading-[1.8] indent-4">选择段落时显示文字样张。</p>
+              <p id="previewNotice" class="specimen-notice" role="status" hidden></p>
+              <div id="previewViewport" class="specimen-viewport" aria-busy="false">
+                <div id="pressSweepOverlay" class="hidden pointer-events-none absolute inset-y-0 left-0 w-1/2 press-sweep-gradient"></div>
+                <div id="mockPreview" class="specimen-sheet" data-layout-theme="academic-a5">
+                  <div class="specimen-running-header">
+                    <span id="previewRunningHeader" class="truncate"></span>
+                    <span id="previewPaper" class="font-mono">A5</span>
+                  </div>
+                  <div class="proof-serif space-y-2.5 pt-1">
+                    <div id="previewTitle" class="specimen-title"></div>
+                    <span id="previewSourceBadge" class="asset-badge preview-source hidden">尚未翻译 · 原文预览</span>
+                    <div class="specimen-text" id="previewTextPair">
+                      <p id="previewSourceText" class="specimen-source" lang="en" hidden></p>
+                      <p id="previewText">选择段落时显示文字样张。</p>
+                    </div>
+                  </div>
+                </div>
+                <div id="pdfPreviewPage" class="specimen-raster" hidden></div>
               </div>
-            </div>
+              <div id="previewPager" class="specimen-pager" role="group" aria-label="样张分页" hidden>
+                <button id="previewPrevBtn" class="utility-button" type="button">上一页</button>
+                <output id="previewPageNumber" class="font-mono tabular-nums" aria-live="polite"></output>
+                <button id="previewNextBtn" class="utility-button" type="button">下一页</button>
+              </div>
+              <details id="previewDiagnostics" class="specimen-diagnostics" hidden>
+                <summary>排版提示</summary>
+                <ul id="previewDiagnosticsList"></ul>
+              </details>
+            </section>
           </div>
 
           <div class="space-y-2">

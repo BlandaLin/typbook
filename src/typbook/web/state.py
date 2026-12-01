@@ -24,6 +24,7 @@ from typbook.ocr.client import (
     MISTRAL_BASE_URL,
     MISTRAL_MODEL,
 )
+from typbook.renderer.base import RenderTheme
 from typbook.translator.client import TranslationProvider, polish_vendor_key_env
 from typbook.translator.polish import PolishReasoning
 from typbook.web.book_catalog import BookCatalog
@@ -86,6 +87,7 @@ class Preferences(BaseModel):
     timeout: float = Field(default=120, gt=0, le=3600)
     typst_path: str = Field(default="", max_length=4096)
     font_paths: list[str] = Field(default_factory=list, max_length=32)
+    theme: RenderTheme = RenderTheme.ACADEMIC_A5
     toc: bool = True
     latin_font: str = Field(default="", max_length=256)
     allow_partial: bool = False
@@ -125,20 +127,22 @@ class ConfigStore:
         except (OSError, ValueError):
             self._prefs = Preferences()
 
-    def preferences(self) -> dict:
+    def preferences(self, *, discover_typst: bool = True) -> dict:
         with self._lock:
-            return self._effective(self._prefs)
+            return self._effective(self._prefs, discover_typst=discover_typst)
 
-    def _effective(self, prefs):
+    def _effective(self, prefs, *, discover_typst=True):
         values = prefs.model_dump()
         provider = PROVIDERS[values["provider"]]
         ocr_url, ocr_model, _ = OCR_PROFILES[values["ocr_api_style"]]
         for field, default in (
             ("base_url", provider["base_url"]), ("fast_model", provider["fast_model"]),
             ("smart_model", provider["smart_model"]), ("ocr_base_url", ocr_url),
-            ("ocr_model", ocr_model), ("typst_path", shutil.which("typst") or ""),
+            ("ocr_model", ocr_model),
         ):
             values[field] = values[field] or default
+        if discover_typst and not values["typst_path"]:
+            values["typst_path"] = shutil.which("typst") or ""
         for field in ("polish_provider", "polish_base_url", "polish_model", "polish_reasoning"):
             override = self.environ.get(f"TYPBOOK_{field.upper()}")
             if not values[field] and override:
@@ -292,6 +296,8 @@ class Workbench:
     jobs: object
     work_dir: Path
     exports: dict = dataclass_field(default_factory=dict)
+    preview_pages: dict[str, int] = dataclass_field(default_factory=dict)
+    preview_lock: RLock = dataclass_field(default_factory=RLock)
     catalog: BookCatalog = dataclass_field(init=False)
 
     def __post_init__(self):

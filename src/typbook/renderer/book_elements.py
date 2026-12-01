@@ -1,9 +1,11 @@
-"""Shared asset paths and verbatim handling for the publication formats."""
+"""Shared publication elements for the export formats."""
 
 import re
 
 from typbook.domain.errors import RenderError
-from typbook.domain.models import AssetRecord
+from typbook.domain.models import AssetRecord, ParagraphRole
+
+PARALLEL_TEXT_ROLES = frozenset({ParagraphRole.BODY, ParagraphRole.INSET, ParagraphRole.BLOCKQUOTE})
 
 _IMAGE_EXTENSIONS = {
     "image/png": "png",

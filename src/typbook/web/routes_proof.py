@@ -21,9 +21,11 @@ from typbook.translator.audit import (
 )
 from typbook.web.book_catalog import find_book
 from typbook.web.book_export import router as export_router
+from typbook.web.book_preview import router as preview_router
 
 router = APIRouter()
 router.include_router(export_router)
+router.include_router(preview_router)
 ChapterIndex = Annotated[int, Query(gt=0)]
 
 

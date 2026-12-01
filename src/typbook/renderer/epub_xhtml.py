@@ -7,7 +7,8 @@ from html import escape
 from unicodedata import decimal, normalize
 
 from typbook.domain.models import ParagraphRole
-from typbook.renderer.book_elements import verbatim_content
+from typbook.renderer.base import RenderTheme
+from typbook.renderer.book_elements import PARALLEL_TEXT_ROLES, verbatim_content
 from typbook.renderer.endnote_links import EndnoteLinks, chapter_flow, has_sectioned_endnotes
 from typbook.renderer.epub_elements import figure, table
 from typbook.renderer.inline import format_inline
@@ -48,11 +49,14 @@ def chapter_headings(chapter: Chapter) -> Iterator[tuple[str, Passage]]:
             yield f"heading-{index}", passage
 
 
-def xhtml(title: str, body: str, lang: str, *, stylesheet: str = "../" + STYLESHEET_PATH) -> str:
+def xhtml(
+    title: str, body: str, lang: str, *, stylesheet: str = "../" + STYLESHEET_PATH,
+    theme: RenderTheme = RenderTheme.ACADEMIC_A5,
+) -> str:
     return (
         XML_DECLARATION + f'<html xmlns="{_XHTML}" xmlns:epub="{_EPUB}" xml:lang="{lang}" lang="{lang}">\n'
         f'<head><title>{xml(title)}</title><link rel="stylesheet" href="{stylesheet}"/></head>\n'
-        f"<body>\n{body}\n</body>\n</html>\n"
+        f'<body class="theme-{theme}">\n{body}\n</body>\n</html>\n'
     )
 
 
@@ -75,10 +79,12 @@ class ChapterXhtml:
     def __init__(
         self, chapter: Chapter, index: int, bilingual: bool, source_lang: str,
         endnote_links: EndnoteLinks, *, preserve_lines: bool = False,
+        theme: RenderTheme = RenderTheme.ACADEMIC_A5,
     ):
         self.chapter = chapter
         self.bilingual = bilingual
         self.source_lang = source_lang
+        self.theme = theme
         self.preserve_lines = preserve_lines
         self.sectioned_endnotes = has_sectioned_endnotes(chapter)
         self.endnote_links = endnote_links
@@ -203,7 +209,11 @@ class ChapterXhtml:
             source = ""
         body = f"<{tag}{id_attr}{class_attr}>{text}</{tag}>"
         if source:
-            body += self._source_paragraph(source, f" {style}" if style else "")
+            original = self._source_paragraph(source, f" {style}" if style else "")
+            if self.theme == RenderTheme.BILINGUAL_SPREAD and role in PARALLEL_TEXT_ROLES:
+                body = f'<div class="bilingual-pair">{original}{body}</div>'
+            else:
+                body += original
         return f"<blockquote>{body}</blockquote>" if role == ParagraphRole.BLOCKQUOTE else body
 
     def _note_text(self, text: str) -> str:
@@ -261,4 +271,6 @@ class ChapterXhtml:
             elif block.detached_note is None:
                 body.append(self._passage(block))
         body.append(self._footnotes(notes_heading))
-        return xhtml(strip_title_notes(self.chapter.title.text.target), "\n".join(body), lang)
+        return xhtml(
+            strip_title_notes(self.chapter.title.text.target), "\n".join(body), lang, theme=self.theme,
+        )

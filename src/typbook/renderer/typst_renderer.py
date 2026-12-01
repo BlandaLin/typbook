@@ -8,7 +8,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from typbook.domain.errors import RenderError
-from typbook.renderer.base import BookRenderer, RenderFormat, RenderMode, RenderResult
+from typbook.renderer.base import BookRenderer, RenderFormat, RenderMode, RenderResult, RenderTheme
 from typbook.renderer.book_elements import asset_filename
 from typbook.renderer.epub_renderer import write_epub
 from typbook.renderer.manuscript import Manuscript, read_manuscript
@@ -77,13 +77,14 @@ class TypstRenderer(BookRenderer):
         self, repository: BookRepository, book_id: str, output: Path, *,
         format: RenderFormat | str = RenderFormat.PDF,
         mode: RenderMode | str = RenderMode.MONOLINGUAL,
+        theme: RenderTheme | str = RenderTheme.ACADEMIC_A5,
         allow_partial: bool = False, typst: str | Path | None = None,
         font_paths: Sequence[str | Path] = (), strict_fonts: bool = True,
         chapter_seq_indices: Collection[int] | None = None,
         show_toc: bool = False, latin_font: str | None = None,
         recto: bool = False, colophon: bool = False, colophon_date: str | None = None,
     ) -> RenderResult:
-        format, mode = RenderFormat(format), RenderMode(mode)
+        format, mode, theme = RenderFormat(format), RenderMode(mode), RenderTheme(theme)
         if mode == RenderMode.SOURCE and format != RenderFormat.MARKDOWN:
             raise RenderError("--mode source requires --format markdown.")
         output = Path(output).absolute()
@@ -104,7 +105,9 @@ class TypstRenderer(BookRenderer):
 
         if format == RenderFormat.EPUB:
             _validate_paths([output], database, original)
-            write_epub(manuscript, output, mode=mode, colophon=colophon, colophon_date=colophon_date)
+            write_epub(
+                manuscript, output, mode=mode, theme=theme, colophon=colophon, colophon_date=colophon_date,
+            )
         elif format == RenderFormat.MARKDOWN:
             assets = _asset_outputs(manuscript, output.parent)
             _validate_paths([output, *assets], database, original)
@@ -119,7 +122,7 @@ class TypstRenderer(BookRenderer):
             assets = _asset_outputs(manuscript, source.parent)
             _validate_paths([source, template, *assets] + ([output] if pdf else []), database, original)
             content = build_typst(
-                manuscript, mode=mode, template_name=template.name,
+                manuscript, mode=mode, theme=theme, template_name=template.name,
                 show_toc=show_toc, latin_font=latin_font,
                 recto=recto, colophon=colophon, colophon_date=colophon_date,
             )
