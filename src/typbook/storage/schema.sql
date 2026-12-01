@@ -4,7 +4,7 @@ CREATE TABLE IF NOT EXISTS books (
     author TEXT NOT NULL DEFAULT '',
     source_path TEXT NOT NULL DEFAULT '',
     source_sha256 TEXT NOT NULL DEFAULT '',
-    source_type TEXT NOT NULL DEFAULT 'native_pdf' CHECK (source_type IN ('native_pdf','ocr','markdown')),
+    source_type TEXT NOT NULL DEFAULT 'native_pdf' CHECK (source_type IN ('native_pdf','ocr','markdown','epub')),
     approved_title TEXT NOT NULL,
     source_language TEXT NOT NULL,
     target_language TEXT NOT NULL,

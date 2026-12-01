@@ -4,7 +4,7 @@ import re
 from collections.abc import Iterator
 from itertools import groupby
 
-from typbook.domain.models import ParagraphRole
+from typbook.domain.models import ParagraphRole, SourceType
 from typbook.domain.tables import TableGrid
 from typbook.renderer.book_elements import asset_filename, verbatim_content
 from typbook.renderer.colophon import (
@@ -116,16 +116,21 @@ def _table(grid: TableGrid) -> str:
     )
 
 
-def _role(passage: Passage, mode: str, links: EndnoteLinks) -> str:
+def _role(passage: Passage, mode: str, links: EndnoteLinks, preserve_lines: bool) -> str:
     if passage.role == ParagraphRole.DIVIDER:
         return "#scene-divider()"
     if passage.role == ParagraphRole.FOOTNOTE:
         text = passage.detached_note.labeled_text if passage.detached_note else passage.text
-        return f"#note-block[{_pair(text, mode)}]"
+        body = _pair(text, mode)
+        return f"#note-block[{_hard_lines(body) if preserve_lines else body}]"
     if passage.role == ParagraphRole.REFERENCE:
         target = _body(passage, "monolingual", links, break_urls=True)
+        if preserve_lines:
+            target = _hard_lines(target)
         if mode == "bilingual" and passage.text.source != passage.text.target:
             source = passage.marked_source(lambda text: _text(text, break_urls=True), _label)
+            if preserve_lines:
+                source = _hard_lines(source)
             return f"#bib-entry(source: [{source}])[{target}]"
         return f"#bib-entry[{target}]"
     if passage.role == ParagraphRole.VERBATIM:
@@ -136,6 +141,8 @@ def _role(passage: Passage, mode: str, links: EndnoteLinks) -> str:
             return _table(passage.source_table) + "\n\n" + target
         return target
     body = _body(passage, mode, links)
+    if preserve_lines or passage.role == ParagraphRole.VERSE:
+        body = _hard_lines(body)
     if passage.role == ParagraphRole.FIGURE:
         if passage.asset:
             path = typst_string("assets/" + asset_filename(passage.asset))
@@ -143,7 +150,7 @@ def _role(passage: Passage, mode: str, links: EndnoteLinks) -> str:
             return f"#book-figure({path}{caption})"
         return f"#caption[{body}]" if body.strip() else ""
     if passage.role == ParagraphRole.VERSE:
-        return f"#verse-block[{_hard_lines(body)}]"
+        return f"#verse-block[{body}]"
     if passage.role == ParagraphRole.CALLOUT:
         return f"#callout-block[{body}]"
     if passage.role.startswith("heading_"):
@@ -167,33 +174,38 @@ def _group(passage: Passage) -> str:
     return ""
 
 
-def _endnotes(notes: tuple[Note, ...], mode: str, links: EndnoteLinks, *, titled: bool) -> str:
+def _endnotes(
+    notes: tuple[Note, ...], mode: str, links: EndnoteLinks, *, titled: bool, preserve_lines: bool,
+) -> str:
     items = []
     for note in notes:
         label = escape_typst(note.label)
         if link := links.note(note):
             label = f'#link(label("noteref-{link.key}"))[{label}]<endnote-{link.key}>'
-        items.append(f"  (n: [{label}], body: [{_pair(note.text, mode, break_urls=True)}]),\n")
+        body = _pair(note.text, mode, break_urls=True)
+        items.append(f"  (n: [{label}], body: [{_hard_lines(body) if preserve_lines else body}]),\n")
     suffix = "" if titled else ", titled: false"
     return f"#endnotes((\n{''.join(items)}){suffix})"
 
 
-def _chapter_content(chapter: Chapter, mode: str, links: EndnoteLinks) -> Iterator[str]:
+def _chapter_content(
+    chapter: Chapter, mode: str, links: EndnoteLinks, preserve_lines: bool,
+) -> Iterator[str]:
     if has_sectioned_endnotes(chapter):
         for item in chapter_flow(chapter):
             if isinstance(item, Passage):
-                yield _role(item, mode, links)
+                yield _role(item, mode, links, preserve_lines)
             else:
-                yield _endnotes(item, mode, links, titled=False)
+                yield _endnotes(item, mode, links, titled=False, preserve_lines=preserve_lines)
         return
     for function, passages in groupby(chapter.paragraphs, _group):
-        group = [_role(passage, mode, links) for passage in passages]
+        group = [_role(passage, mode, links, preserve_lines) for passage in passages]
         if function == "notes-group" or (function == "heading-group" and len(group) > 1):
             yield f"#{function}[\n" + "\n".join(group) + "\n]"
         else:
             yield from group
     if chapter.endnotes:
-        yield _endnotes(chapter.endnotes, mode, links, titled=True)
+        yield _endnotes(chapter.endnotes, mode, links, titled=True, preserve_lines=preserve_lines)
 
 
 def _colophon_option(manuscript: Manuscript, date: str | None) -> str:
@@ -230,6 +242,7 @@ def build_typst(
     )
     blocks = [preamble]
     links = build_endnote_links(manuscript)
+    preserve_lines = manuscript.book.source_type == SourceType.EPUB
     for chapter in manuscript.chapters:
         heading = _body(chapter.title, mode, links)
         short = _text(strip_title_notes(chapter.title.text.target))
@@ -237,5 +250,5 @@ def build_typst(
         if recto:
             options += ", recto: true"
         blocks.append(f"#chapter([{heading}]{options})" if options else f"#chapter[{heading}]")
-        blocks.extend(_chapter_content(chapter, mode, links))
+        blocks.extend(_chapter_content(chapter, mode, links, preserve_lines))
     return "\n\n".join(blocks) + "\n"

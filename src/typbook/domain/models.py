@@ -45,6 +45,7 @@ class SourceType(StrEnum):
     NATIVE_PDF = "native_pdf"
     OCR = "ocr"
     MARKDOWN = "markdown"
+    EPUB = "epub"
 
 
 class OCRPageStatus(StrEnum):

@@ -74,11 +74,12 @@ def _footnote_items(chapter: Chapter) -> Iterator[Note]:
 class ChapterXhtml:
     def __init__(
         self, chapter: Chapter, index: int, bilingual: bool, source_lang: str,
-        endnote_links: EndnoteLinks,
+        endnote_links: EndnoteLinks, *, preserve_lines: bool = False,
     ):
         self.chapter = chapter
         self.bilingual = bilingual
         self.source_lang = source_lang
+        self.preserve_lines = preserve_lines
         self.sectioned_endnotes = has_sectioned_endnotes(chapter)
         self.endnote_links = endnote_links
         self.endnote_references: set[str] = set()
@@ -174,14 +175,16 @@ class ChapterXhtml:
         same_text = passage.text.source == passage.text.target
         text = self._source(passage, canonical=True) if same_text else self._target(passage)
         source = self._source(passage, canonical=False) if self.bilingual and not same_text else ""
+        if self.preserve_lines or role == ParagraphRole.VERSE:
+            text, source = text.replace("\n", "<br/>"), source.replace("\n", "<br/>")
         if role == ParagraphRole.FIGURE and passage.asset:
             if source:
                 text += self._source_paragraph(source)
             return figure(passage.asset, text, xml(passage.text.target.strip()))
         if role == ParagraphRole.VERSE:
             if source:
-                text += self._source_paragraph(source.replace("\n", "<br/>"))
-            return '<div class="verse-block">' + text.replace("\n", "<br/>") + '</div>'
+                text += self._source_paragraph(source)
+            return f'<div class="verse-block">{text}</div>'
         if role == ParagraphRole.CALLOUT:
             if source:
                 text += self._source_paragraph(source)
@@ -203,6 +206,10 @@ class ChapterXhtml:
             body += self._source_paragraph(source, f" {style}" if style else "")
         return f"<blockquote>{body}</blockquote>" if role == ParagraphRole.BLOCKQUOTE else body
 
+    def _note_text(self, text: str) -> str:
+        body = format_inline(text, xml, _emphasis)
+        return body.replace("\n", "<br/>") if self.preserve_lines else body
+
     def _footnotes(self, heading: str) -> str:
         if not self.notes:
             return ""
@@ -210,14 +217,14 @@ class ChapterXhtml:
         for note_id, note in self.notes.items():
             label = f"{xml(note.label)} " if note.label else ""
             links = "".join(f' <a class="backref" href="#{ref}">↩</a>' for ref in self.backrefs[note_id])
-            text = format_inline(note.text.target, xml, _emphasis)
+            text = self._note_text(note.text.target)
             parts.append(
                 f'<aside id="{note_id}" epub:type="footnote">'
                 f"<p>{label}{text}{links}</p>"
             )
             if self.bilingual and note.text.source != note.text.target:
                 parts.append(self._source_paragraph(
-                    label + format_inline(note.text.source, xml, _emphasis)
+                    label + self._note_text(note.text.source)
                 ))
             parts.append("</aside>")
         parts.append("</section>")
@@ -237,10 +244,10 @@ class ChapterXhtml:
                 attributes += f' id="note-{link.key}"'
                 href = f"{_chapter_filename(link.source_chapter)}#ref-{link.key}"
                 backlink = f' <a class="note-backref" href="{href}">↩</a>'
-            text = format_inline(note.text.target, xml, _emphasis)
+            text = self._note_text(note.text.target)
             parts.append(f'<li epub:type="endnote"{attributes}>{label}{text}{backlink}')
             if self.bilingual and note.text.source != note.text.target:
-                parts.append(self._source_paragraph(format_inline(note.text.source, xml, _emphasis)))
+                parts.append(self._source_paragraph(self._note_text(note.text.source)))
             parts.append("</li>")
         parts.append("</ol>")
         return "\n".join(parts)

@@ -117,6 +117,8 @@ def test_web_static_resources_and_cookie_bootstrap(workbench):
     assert "const AUDIT_PAGE_SIZE = 30" in script
     assert ".slice(start, start + AUDIT_PAGE_SIZE)" in script and "加载更多（剩余" in script
     assert "default_book_id" in script and "typbook-theme" in script
+    assert 'accept=".pdf,.epub,.md,.markdown"' in html
+    assert 'epub: "EPUB"' in script and "EPUB 原版电子书" in html
     assert "生成书前目录页" in html
     static = f"{html}\n{css}\n{script}"
     assert not re.search(r"[(（]\s*--toc\s*[)）]", static)
@@ -339,6 +341,100 @@ class FakeTranslator:
             return LLMResponse(self.translation(source), model, 20, 8, 12, 6)
         content = "\n".join(ET.tostring(node, encoding="unicode") for node in nodes)
         return LLMResponse(content, model, 20, 8, 12, 6)
+
+
+def _epub_for_ingest(image):
+    html_start = '<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">'
+    source = BytesIO()
+    with ZipFile(source, "w") as book:
+        book.writestr("mimetype", "application/epub+zip", compress_type=ZIP_STORED)
+        book.writestr(
+            "META-INF/container.xml",
+            '<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+            '<rootfiles><rootfile full-path="OPS/package.opf" media-type="application/oebps-package+xml"/>'
+            '</rootfiles></container>',
+        )
+        book.writestr(
+            "OPS/package.opf",
+            '<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="id">'
+            '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
+            '<dc:identifier id="id">urn:example:survey</dc:identifier>'
+            '<dc:title>Field Survey</dc:title><dc:creator>A. Reed</dc:creator><dc:language>fr</dc:language>'
+            '<meta property="dcterms:modified">2020-01-01T00:00:00Z</meta></metadata>'
+            '<manifest><item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>'
+            '<item id="front" href="front.xhtml" media-type="application/xhtml+xml"/>'
+            '<item id="main" href="main.xhtml" media-type="application/xhtml+xml"/>'
+            '<item id="photo" href="images/coast.png" media-type="image/png"/></manifest>'
+            '<spine><itemref idref="front"/><itemref idref="main"/></spine></package>',
+        )
+        book.writestr(
+            "OPS/nav.xhtml", html_start + '<head><title>Contents</title></head><body><nav epub:type="toc"><ol>'
+            '<li><a href="front.xhtml">Copyright Page</a></li><li><a href="main.xhtml">Chapter 1</a></li>'
+            '</ol></nav></body></html>',
+        )
+        book.writestr(
+            "OPS/front.xhtml", html_start + '<head><title>Copyright Page</title></head><body>'
+            '<h1>Copyright Page</h1><p>All rights reserved.</p></body></html>',
+        )
+        book.writestr(
+            "OPS/main.xhtml", html_start + '<head><title>Chapter 1</title></head><body>'
+            '<h1>Chapter 1</h1><p>The coastal survey was conducted in 1964.</p>'
+            '<figure><img src="images/coast.png" alt="Coast"/>'
+            '<figcaption>Figure 1. Estuary at low tide.</figcaption></figure></body></html>',
+        )
+        book.writestr("OPS/images/coast.png", image)
+    return source.getvalue()
+
+
+@pytest.mark.parametrize("source_mode", ["upload", "local"])
+def test_web_ingests_epub_with_assets_and_translates_offline(workbench, monkeypatch, source_mode):
+    client, workspace, _ = workbench
+    photo = pymupdf.Pixmap(pymupdf.csRGB, 80, 48, bytes((20, 60, 120)) * 80 * 48, False)
+    image = photo.tobytes("png")
+    epub = _epub_for_ingest(image)
+    name = "survey.EPUB"
+    if source_mode == "upload":
+        response = client.post(
+            "/api/books/ingest", headers=AUTH, files={"file": (name, epub, "application/epub+zip")},
+        )
+        expected_language = "fr"
+    else:
+        (workspace / name).write_bytes(epub)
+        response = client.post(
+            "/api/books/ingest", headers=AUTH, json={"path": name, "source_language": "de"},
+        )
+        expected_language = "de"
+    assert response.is_success, response.text
+    imported = response.json()
+    assert imported["source_type"] == "epub" and imported["auto_skipped_count"] == 1
+    summary = imported["book"]
+    assert summary["title"] == "Field Survey" and summary["author"] == "A. Reed"
+    assert summary["source_language"] == expected_language
+    assert summary["assets_count"] == summary["figures"] == 1
+    book_id = imported["book_id"]
+    book_url = f"/api/books/{book_id}"
+    front, main = client.get(book_url + "/chapters", headers=AUTH).json()["chapters"]
+    assert front["title_src"] == "Copyright Page" and front["skipped"]
+    assert main["title_src"] == "Chapter 1" and not main["skipped"]
+    figures = client.get(book_url + "/paragraphs", headers=AUTH, params={"role": "figure"}).json()
+    figure, = figures["paragraphs"]
+    assert figure["source_excerpt"] == "Figure 1. Estuary at low tide."
+    assert figure["asset_sha256"] == sha256(image).hexdigest()
+    asset = client.get(f"{book_url}/assets/{figure['asset_sha256']}", headers=AUTH)
+    assert asset.is_success and asset.headers["content-type"] == "image/png"
+    assert asset.content == image
+
+    entered, release = Event(), Event()
+    release.set()
+    fake = FakeTranslator(entered, release)
+    monkeypatch.setattr(job_workers, "make_translation_client", lambda *args: nullcontext(fake))
+    job = client.post(book_url + "/translate", headers=AUTH, json={"preset": "eco"})
+    assert job.is_success, job.text
+    job_url = f"/api/jobs/{job.json()['job_id']}"
+    events = data_frames(client.get(job_url + "/events", params={"token": TOKEN}))
+    assert events[-1]["state"] == "succeeded", events[-1]
+    translated = client.get(f"{book_url}/paragraphs/{figure['id']}", headers=AUTH).json()
+    assert translated["translation"] == "河口低潮照片。"
 
 
 def test_web_native_assets_budget_translation_and_proof(workbench, illustrated_book, monkeypatch):

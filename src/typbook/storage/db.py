@@ -1,3 +1,4 @@
+import re
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -5,7 +6,7 @@ from importlib.resources import files
 from pathlib import Path
 
 from typbook.domain.errors import StorageError
-from typbook.domain.models import ParagraphRole
+from typbook.domain.models import ParagraphRole, SourceType
 
 
 @contextmanager
@@ -42,9 +43,18 @@ def init_db(db_path: str | Path) -> None:
         _migrate(db)
 
 
-def _paragraphs_schema(db: sqlite3.Connection) -> str:
-    row = db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='paragraphs'").fetchone()
+def _table_schema(db: sqlite3.Connection, table: str) -> str:
+    row = db.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (table,)
+    ).fetchone()
     return row["sql"] if row else ""
+
+
+def _books_need_rebuild(schema: str) -> bool:
+    if not schema:
+        return False
+    allowed = re.search(r"\bCHECK\s*\(\s*source_type\s+IN\s*\(([^()]*)\)", schema, re.IGNORECASE)
+    return allowed is None or f"'{SourceType.EPUB}'" not in allowed[1]
 
 
 def _paragraphs_need_rebuild(schema: str) -> bool:
@@ -52,7 +62,9 @@ def _paragraphs_need_rebuild(schema: str) -> bool:
 
 
 def _needs_migration(db: sqlite3.Connection) -> bool:
-    schema = _paragraphs_schema(db)
+    if _books_need_rebuild(_table_schema(db, "books")):
+        return True
+    schema = _table_schema(db, "paragraphs")
     if not schema:
         return False
     paragraphs = {row["name"] for row in db.execute("PRAGMA table_info(paragraphs)")}
@@ -74,20 +86,22 @@ def _needs_migration(db: sqlite3.Connection) -> bool:
     )
 
 
-def _rebuild_paragraphs(db: sqlite3.Connection, statement: str) -> None:
+def _rebuild_table(db: sqlite3.Connection, table: str, statement: str) -> None:
     definitions = db.execute(
-        "SELECT sql FROM sqlite_master WHERE tbl_name='paragraphs'"
-        " AND type IN ('index','trigger') AND sql IS NOT NULL ORDER BY type, name"
+        "SELECT sql FROM sqlite_master WHERE tbl_name=?"
+        " AND type IN ('index','trigger') AND sql IS NOT NULL ORDER BY type, name",
+        (table,),
     ).fetchall()
-    old_columns = [row["name"] for row in db.execute("PRAGMA table_info(paragraphs)")]
+    old_columns = [row["name"] for row in db.execute(f"PRAGMA table_info({table})")]
     columns = ", ".join('"' + name.replace('"', '""') + '"' for name in old_columns)
-    db.execute(statement.replace("IF NOT EXISTS paragraphs (", "paragraphs_new (", 1))
-    db.execute(f"INSERT INTO paragraphs_new ({columns}) SELECT {columns} FROM paragraphs")
-    db.execute("DROP TABLE paragraphs")
+    replacement = f"{table}_new"
+    db.execute(statement.replace(f"IF NOT EXISTS {table} (", f"{replacement} (", 1))
+    db.execute(f"INSERT INTO {replacement} ({columns}) SELECT {columns} FROM {table}")
+    db.execute(f"DROP TABLE {table}")
     # Existing views and child tables continue to refer to the final table name.
     db.execute("PRAGMA legacy_alter_table = ON")
     try:
-        db.execute("ALTER TABLE paragraphs_new RENAME TO paragraphs")
+        db.execute(f"ALTER TABLE {replacement} RENAME TO {table}")
     finally:
         db.execute("PRAGMA legacy_alter_table = OFF")
     for row in definitions:
@@ -118,15 +132,19 @@ def _migrate(db: sqlite3.Connection) -> None:
             db.execute("ALTER TABLE clean_audit_logs ADD COLUMN evidence_json TEXT NOT NULL DEFAULT '{}'")
 
         # executescript() implicitly commits. Keep DDL and row migration in one transaction.
-        rebuild = _paragraphs_need_rebuild(_paragraphs_schema(db))
+        rebuild = {
+            "books": _books_need_rebuild(_table_schema(db, "books")),
+            "paragraphs": _paragraphs_need_rebuild(_table_schema(db, "paragraphs")),
+        }
         statement = ""
         for line in sql.splitlines(keepends=True):
             statement += line
             if sqlite3.complete_statement(statement):
-                if rebuild and statement.lstrip().startswith(
-                    "CREATE TABLE IF NOT EXISTS paragraphs ("
-                ):
-                    _rebuild_paragraphs(db, statement)
+                for table, needs_rebuild in rebuild.items():
+                    prefix = f"CREATE TABLE IF NOT EXISTS {table} ("
+                    if needs_rebuild and statement.lstrip().startswith(prefix):
+                        _rebuild_table(db, table, statement)
+                        break
                 else:
                     db.execute(statement)
                 statement = ""
@@ -156,15 +174,12 @@ def _migrate(db: sqlite3.Connection) -> None:
                 " INTEGER NOT NULL DEFAULT 0 CHECK (input_cache_write_tokens >= 0)"
             )
 
-        if books and "brief_prepared" not in books:
+        book_columns = {r["name"] for r in db.execute("PRAGMA table_info(books)")}
+        if "brief_prepared" not in book_columns:
             db.execute("ALTER TABLE books ADD COLUMN brief_prepared INTEGER NOT NULL DEFAULT 0")
-        if books and "ocr_ingest_sha256" not in books:
+        if "ocr_ingest_sha256" not in book_columns:
             db.execute("ALTER TABLE books ADD COLUMN ocr_ingest_sha256 TEXT NOT NULL DEFAULT ''")
         if books and "source_type" not in books:
-            db.execute(
-                "ALTER TABLE books ADD COLUMN source_type TEXT NOT NULL DEFAULT 'native_pdf'"
-                " CHECK (source_type IN ('native_pdf','ocr','markdown'))"
-            )
             db.execute("UPDATE books SET source_type='ocr' WHERE ocr_ingest_sha256<>''")
 
         chapters = {r["name"] for r in db.execute("PRAGMA table_info(chapters)")}

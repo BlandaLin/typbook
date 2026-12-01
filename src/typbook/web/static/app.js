@@ -247,10 +247,13 @@ async function saveBookMetadata(event) {
 
 function renderBook(book) {
   const source = book?.source_type;
-  $("s1SourceBadge").textContent = ({native_pdf: "NATIVE PDF", scanned_pdf: "SCANNED PDF", ocr: "SCANNED PDF", markdown: "MARKDOWN"})[source] || "—";
+  $("s1SourceBadge").textContent = ({
+    native_pdf: "NATIVE PDF", scanned_pdf: "SCANNED PDF", ocr: "SCANNED PDF",
+    markdown: "MARKDOWN", epub: "EPUB",
+  })[source] || "—";
   $("s1BookTitle").textContent = book?.title || "打开底本";
   $("s1BookMeta").textContent = book ? [book.author, book.page_count && `${book.page_count} 页`].filter(Boolean).join(" · ")
-    : "上传 PDF 或 Markdown，或在上方选择已有书目。";
+    : "上传 PDF、EPUB 原版电子书或 Markdown，或在上方选择已有书目。";
   $("editBookBtn").classList.toggle("hidden", !book);
   const scanned = source === "scanned_pdf" || source === "ocr";
   $("s1OcrNotice").classList.toggle("hidden", !scanned);

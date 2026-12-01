@@ -12,20 +12,21 @@ from pydantic import AliasChoices, BaseModel, Field
 
 from typbook.domain.errors import ScanOnlyPdfError, TypbookError
 from typbook.domain.models import BookRecord, SourceType
+from typbook.parser.epub_parser import EpubBookParser
 from typbook.parser.markdown_parser import MarkdownBookParser
 from typbook.parser.pymupdf_parser import PyMuPDFBookParser
 from typbook.storage.db import connect, init_db
 from typbook.storage.repository import BookRepository
 from typbook.web.book_catalog import auto_skipped_chapters, workspace_path
 
-SOURCE_SUFFIXES = {".pdf", ".md", ".markdown"}
+SOURCE_SUFFIXES = {".pdf", ".epub", ".md", ".markdown"}
 
 
 class IngestOptions(BaseModel):
     path: str | None = Field(default=None, validation_alias=AliasChoices("path", "local_path"))
     title: str | None = None
     author: str | None = None
-    source_language: str = Field(default="en", min_length=1)
+    source_language: str | None = Field(default=None, min_length=1)
     target_language: str = Field(default="zh-CN", min_length=1)
     allow_low_text: bool = False
 
@@ -33,7 +34,7 @@ class IngestOptions(BaseModel):
 def _source_suffix(source):
     suffix = source.suffix.lower()
     if suffix not in SOURCE_SUFFIXES:
-        raise HTTPException(400, "Select a PDF or UTF-8 Markdown file")
+        raise HTTPException(400, "Select a PDF, EPUB, or UTF-8 Markdown file")
     return suffix
 
 
@@ -76,17 +77,22 @@ def _pdf_metadata(source):
 
 
 def _parse(source, options, asset_root):
+    suffix = source.suffix.lower()
     args = {
         "title": options.title, "author": options.author,
-        "source_lang": options.source_language, "target_lang": options.target_language,
+        "target_lang": options.target_language,
         "allow_low_text": options.allow_low_text,
     }
-    if source.suffix.lower() != ".pdf":
-        parsed = MarkdownBookParser().parse(source, asset_root=asset_root, **args)
+    if suffix == ".epub":
+        parsed = EpubBookParser().parse(source, source_lang=options.source_language, **args)
+        return parsed.book, parsed, None
+    source_lang = options.source_language or "en"
+    if suffix != ".pdf":
+        parsed = MarkdownBookParser().parse(source, source_lang=source_lang, asset_root=asset_root, **args)
         return parsed.book, parsed, None
     meta = _pdf_metadata(source)
     try:
-        parsed = PyMuPDFBookParser().parse(source, **args)
+        parsed = PyMuPDFBookParser().parse(source, source_lang=source_lang, **args)
         return parsed.book, parsed, None
     except ScanOnlyPdfError as exc:
         with source.open("rb") as stream:
@@ -95,7 +101,7 @@ def _parse(source, options, asset_root):
             id=digest, source_sha256=digest, source_path=str(source), source_type=SourceType.OCR,
             title=options.title or meta.get("title") or source.stem,
             author=options.author if options.author is not None else meta.get("author") or "",
-            source_language=options.source_language, target_language=options.target_language,
+            source_language=source_lang, target_language=options.target_language,
         )
         return book, None, exc.diagnostics
 

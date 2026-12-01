@@ -9,6 +9,7 @@ from uuid import uuid4
 from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 
 from typbook.domain.errors import RenderError
+from typbook.domain.models import SourceType
 from typbook.renderer.base import RenderMode
 from typbook.renderer.book_elements import asset_filename
 from typbook.renderer.colophon import (
@@ -193,7 +194,10 @@ def _write_contents(
         archive.writestr(f"OEBPS/images/{asset_filename(asset)}", asset.data)
     endnote_links = build_endnote_links(manuscript)
     for index, chapter in enumerate(manuscript.chapters, 1):
-        renderer = ChapterXhtml(chapter, index, bilingual, source_lang, endnote_links)
+        renderer = ChapterXhtml(
+            chapter, index, bilingual, source_lang, endnote_links,
+            preserve_lines=book.source_type == SourceType.EPUB,
+        )
         archive.writestr(f"OEBPS/{chapter_path(index)}", renderer.render(lang, notes))
 
 

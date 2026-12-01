@@ -32,6 +32,7 @@ from typbook.cli.glossary import app as glossary_app
 from typbook.cli.ocr import ocr
 from typbook.cli.translation import translate
 from typbook.domain.errors import ScanOnlyPdfError, TypbookError
+from typbook.parser.epub_parser import EpubBookParser
 from typbook.parser.markdown_parser import MarkdownBookParser
 from typbook.parser.pymupdf_parser import PyMuPDFBookParser
 from typbook.renderer.base import RenderFormat, RenderMode
@@ -124,18 +125,22 @@ def status(db_path: Path) -> None:
 
 @app.command(no_args_is_help=True)
 def parse(
-    input_path: Path,
+    input_path: Annotated[Path, typer.Argument(help="Text-layer PDF, EPUB 2/3, or UTF-8 Markdown file.")],
     db_path: DatabaseArgument = None,
     db: DatabaseOption = None,
-    pages: Annotated[str | None, typer.Option(help="Inclusive physical or marked page range, e.g. 1-30.")] = None,
+    pages: Annotated[
+        str | None, typer.Option(help="Inclusive PDF page or marked Markdown page range, e.g. 1-30.")
+    ] = None,
     title: str | None = None,
     author: str | None = None,
-    source_lang: str = "en",
+    source_lang: Annotated[
+        str | None, typer.Option(help="Override the source language (EPUB metadata or en by default).")
+    ] = None,
     target_lang: str = "zh-CN",
     replace: Annotated[bool, typer.Option("--replace", help="Replace the book with the same source SHA256.")] = False,
     allow_low_text: Annotated[bool, typer.Option("--allow-low-text", help="Accept sparse readable text.")] = False,
 ) -> None:
-    """Import a text-layer PDF or a UTF-8 Markdown book into SQLite."""
+    """Import PDF, EPUB, or Markdown into SQLite."""
     start = perf_counter()
     with cli_errors():
         db = destination_database(db_path, db)
@@ -143,13 +148,16 @@ def parse(
         suffix = input_path.suffix.lower()
         if suffix == ".pdf":
             parser = PyMuPDFBookParser()
+        elif suffix == ".epub":
+            parser = EpubBookParser()
         elif suffix in {".md", ".markdown"}:
             parser = MarkdownBookParser()
         else:
-            raise ValueError("Expected a .pdf, .md or .markdown input file.")
+            raise ValueError("Expected a .pdf, .epub, .md or .markdown input file.")
+        language = "en" if source_lang is None and suffix != ".epub" else source_lang
         try:
             parsed = parser.parse(
-                input_path, pages=scope, title=title, author=author, source_lang=source_lang,
+                input_path, pages=scope, title=title, author=author, source_lang=language,
                 target_lang=target_lang, allow_low_text=allow_low_text,
             )
         except ScanOnlyPdfError as exc:
@@ -165,6 +173,8 @@ def parse(
             errors.print(Panel(Group(table, next_steps), title=str(exc), border_style="red"))
             raise typer.Exit(1) from exc
         if not parsed.paragraphs:
+            if suffix == ".epub":
+                raise TypbookError("No paragraphs or preserved elements found in the EPUB.")
             raise TypbookError("No pages to translate in the selected range.")
         db.parent.mkdir(parents=True, exist_ok=True)
         init_db(db)
@@ -173,10 +183,12 @@ def parse(
 
     stats = parsed.diagnostics
     table = Table("Metric", "Count", title=Text(parsed.book.title))
-    table.add_row("Pages (selected / total)", f"{len(stats.pages)} / {stats.total_pages}")
+    if suffix != ".epub":
+        table.add_row("Pages (selected / total)", f"{len(stats.pages)} / {stats.total_pages}")
     table.add_row("Chapters", str(len(parsed.chapters)))
     for role, count in sorted(Counter(p.role for p in parsed.paragraphs).items()):
         table.add_row(role.value, str(count))
+    table.add_row("Image assets", str(len(parsed.assets)))
     removed = Counter(log.rule for log in parsed.clean_logs)
     for rule in ("running_header", "running_footer", "page_number"):
         table.add_row(f"Removed {rule}", str(removed[rule]))

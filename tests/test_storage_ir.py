@@ -9,6 +9,7 @@ from typer.testing import CliRunner
 from typbook.cli.main import app
 from typbook.domain.errors import StorageError
 from typbook.domain.models import (
+    AssetRecord,
     BookRecord,
     ChapterRecord,
     CleanAuditRecord,
@@ -96,6 +97,86 @@ def test_legacy_source_type_and_cache_write_migrate_from_status(db_path, repo, b
             "SELECT input_cache_write_tokens FROM translation_runs"
         ).fetchone()[0] == 0
         assert BookRepository(db).paragraphs("c1")[0].source_text == "A river ran east."
+
+
+def test_epub_source_type_migration_preserves_books_and_dependents(tmp_path):
+    path = tmp_path / "legacy.db"
+    schema = files("typbook.storage").joinpath("schema.sql").read_text(encoding="utf-8")
+    legacy = BookRecord(id="legacy", title="Legacy", source_sha256="legacy-file", source_type="ocr")
+    chapter = ChapterRecord(id="chapter", book_id=legacy.id, position=1)
+    asset = AssetRecord(
+        sha256="a" * 64, book_id=legacy.id, mime_type="image/png", width=64, height=64, data=b"image",
+    )
+    paragraph = ParagraphRecord(
+        id="paragraph", chapter_id=chapter.id, position=1, source_text="A diagram.",
+        role="figure", asset_sha256=asset.sha256,
+    )
+    audit = CleanAuditRecord(book_id=legacy.id, rule="example", before_text="before", after_text="after")
+    ebook = BookRecord(id="epub", title="EPUB Edition", source_sha256="epub-file", source_type="epub")
+    with connect(path, create=True) as db:
+        db.executescript(schema.replace(",'epub'", "", 1))
+        repo = BookRepository(db)
+        repo.save_parsed_book(
+            ParseResult(legacy, (chapter,), (paragraph,), ParseDiagnostics(1, (), False), (audit,), [asset])
+        )
+        repo.update_translation(paragraph.id, "一幅图。", ParagraphStatus.DRAFTED)
+        repo.save_term(GlossaryTerm(book_id=legacy.id, term_src="diagram", term_tgt="图"))
+        repo.upsert_ocr_page(OCRPageRecord(book_id=legacy.id, page_num=1, status="done"))
+        repo.record_run(TranslationRunRecord(
+            book_id=legacy.id, stage="draft", model="example", preset="eco",
+            input_cache_hit_tokens=1, input_cache_miss_tokens=2, output_tokens=3,
+        ))
+        db.executescript("""
+            CREATE INDEX book_titles_index ON books(title);
+            CREATE VIEW book_titles AS SELECT title FROM books;
+            CREATE TABLE book_insertions (id TEXT NOT NULL);
+            CREATE TRIGGER record_book_insert AFTER INSERT ON books BEGIN
+                INSERT INTO book_insertions VALUES (new.id);
+            END;
+        """)
+        snapshot = {table: db.execute(f"SELECT * FROM {table}").fetchall() for table in TABLES}
+        with pytest.raises(sqlite3.IntegrityError, match="CHECK constraint failed"):
+            repo.create_book(ebook)
+
+    with connect(path, read_only=True) as db:
+        assert BookRepository(db).get_book(legacy.id) == legacy
+        assert "'epub'" not in db.execute("SELECT sql FROM sqlite_master WHERE name='books'").fetchone()[0]
+
+    with connect(path) as db:
+        assert {table: db.execute(f"SELECT * FROM {table}").fetchall() for table in TABLES} == snapshot
+        assert db.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert {row["name"] for row in db.execute("PRAGMA index_list(books)")} >= {
+            "books_source_sha", "book_titles_index",
+        }
+        BookRepository(db).create_book(ebook)
+
+    with connect(path) as db:
+        repo = BookRepository(db)
+        assert repo.get_book(ebook.id) == ebook
+        assert db.execute("SELECT id FROM book_insertions").fetchone()[0] == ebook.id
+        assert {row[0] for row in db.execute("SELECT title FROM book_titles")} == {legacy.title, ebook.title}
+        repo.delete_book(legacy.id)
+        for table in TABLES - {"books"}:
+            assert db.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 0
+
+
+def test_epub_source_type_migration_rolls_back_on_invalid_foreign_key(tmp_path):
+    path = tmp_path / "legacy.db"
+    schema = files("typbook.storage").joinpath("schema.sql").read_text(encoding="utf-8")
+    with connect(path, create=True) as db:
+        db.executescript(schema.replace(",'epub'", "", 1))
+        db.execute("PRAGMA foreign_keys = OFF")
+        with db:
+            db.execute("INSERT INTO chapters(id,book_id,position,title,summary) VALUES ('c','b',1,'','')")
+
+    with pytest.raises(StorageError, match="migration failed foreign key validation"), connect(path):
+        pytest.fail("An invalid migration was committed")
+
+    with connect(path, read_only=True) as db:
+        assert "'epub'" not in db.execute("SELECT sql FROM sqlite_master WHERE name='books'").fetchone()[0]
+        assert db.execute("SELECT book_id FROM chapters WHERE id='c'").fetchone()[0] == "b"
+        assert db.execute("SELECT name FROM sqlite_master WHERE name='books_new'").fetchone() is None
 
 
 def test_run_cache_writes_are_persisted_and_counted_in_input_usage(repo, book):

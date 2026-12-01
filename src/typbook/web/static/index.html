@@ -86,7 +86,7 @@
                 <span id="s1SourceBadge" class="text-[var(--foreground)] font-semibold">—</span>
               </div>
               <h1 id="s1BookTitle" class="proof-serif text-lg font-bold leading-snug pt-1">打开底本</h1>
-              <p id="s1BookMeta" class="text-xs text-[var(--muted-foreground)]">上传 PDF 或 Markdown，或在上方选择已有书目。</p>
+              <p id="s1BookMeta" class="text-xs text-[var(--muted-foreground)]">上传 PDF、EPUB 原版电子书或 Markdown，或在上方选择已有书目。</p>
               <button id="editBookBtn" type="button" class="utility-button hidden" aria-expanded="false" aria-controls="bookMetadataForm">编辑书名与作者</button>
               <form id="bookMetadataForm" class="space-y-2.5 text-xs hidden">
                 <label class="block">书名<input id="bookTitleInput" class="field" required maxlength="500" /></label>
@@ -121,9 +121,9 @@
 
             <div id="assetBadges" class="asset-badges" aria-label="保全资产"></div>
             <div id="uploadZone" class="grid text-xs">
-              <input id="uploadFile" type="file" accept=".pdf,.md,.markdown" hidden />
+              <input id="uploadFile" type="file" accept=".pdf,.epub,.md,.markdown" hidden />
               <button id="uploadBtn" class="py-2 px-3 border border-[var(--border)] bg-[var(--background)] hover:border-[var(--foreground)] font-medium cursor-pointer transition-colors">
-                选择或拖入底本
+                选择或拖入底本（PDF、EPUB、Markdown）
               </button>
             </div>
             <form id="localIngest" class="inline-form text-xs">

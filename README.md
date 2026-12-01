@@ -5,6 +5,7 @@
 Typbook 将书籍拆成按章组织的段落，把原文、术语表、各版译文和用量记录保存在本地 SQLite。可以随时从检查点续跑，也可以只处理指定章节或段落。
 
 - **原生 PDF 与扫描 PDF 双轨导入**。带文本层的 PDF 直接解析，扫描 PDF 支持逐页 OCR，也可导入外部工具生成的 Markdown。
+- **原生 EPUB 2 / EPUB 3 导入**。离线解析原版电子书，将章节、脚注、表格、诗节与配图一并保存到 SQLite。
 - **三层输入抗噪**。导入时清洗物理字形，翻译时按书籍来源添加上下文并匹配术语异写，质检时标记疑似粘连的年份。
 - **翻译和 OCR 受控并发**。用 `--concurrency N` 控制同时在途的请求数，默认 3。达到本次运行的费用阈值后，停止派发并保存已在途的结果。
 - **零 AI 译文质检**。`typbook audit` 离线检查英文残留、注号、数字和全局术语，可定位并重新排队待修段落。
@@ -15,10 +16,12 @@ flowchart LR
     A[带文本层的 PDF] --> P[解析层 · PyMuPDF]
     B[Markdown] --> M[解析层 · 确定性 Markdown]
     C[扫描 PDF] --> O[云端 OCR · 逐页保存]
+    E[原版 EPUB 2 / EPUB 3] --> X[解析层 · Python 标准库]
     O -->|CLI 导入| M
     O -->|逐页检查点| DB
-    P --> DB[(SQLite IR<br/>书 / 章 / 段落 / 术语 / 用量)]
+    P --> DB[(SQLite IR<br/>书 / 章 / 段落 / 图片 / 术语 / 用量)]
     M --> DB
+    X --> DB
     DB <--> T[翻译层 · 准备 / 初译 / 润色]
     T <--> API[OpenAI 兼容 API 或 Anthropic Messages]
     DB --> R[渲染层 · 单语 / 双语]
@@ -57,11 +60,11 @@ uv run typbook ui --workspace ./work --db ./previous/book.db --port 8765 --no-br
 
 工作台默认监听 `127.0.0.1:8765`，启动时打印带本次会话令牌的地址，并在浏览器打开。使用 `--no-browser` 时，可将终端打印的地址粘贴到浏览器。首次访问会写入带 `HttpOnly` 和 `SameSite=Strict` 的会话 Cookie，然后跳转到干净的地址。API 要求有效会话，并校验本机 Host 与请求 Origin。
 
-上传 PDF 或 Markdown，或通过书库打开工作区内已有的数据库。用 `--db` 可另外打开工作区之外的既有书库。三屏依次完成建书与离线预算、术语核准与翻译、双栏校样与导出。校样可预览库内图片与表格，并保留诗节换行。PDF 导出需要本机 Typst，可在系统配置中设置编译器和字体目录。Typst 源文件与配套模板、图片打包为 ZIP，带图 Markdown 同样附带图片下载。
+选择或拖入 PDF、EPUB 原版电子书或 Markdown，也可以填写工作区内的底本路径。通过书库打开已有的数据库，用 `--db` 可另外打开工作区之外的既有书库。三屏依次完成建书与离线预算、术语核准与翻译、双栏校样与导出。校样可预览库内图片与表格，并保留诗节换行。PDF 导出需要本机 Typst，可在系统配置中设置编译器和字体目录。Typst 源文件与配套模板、图片打包为 ZIP，带图 Markdown 同样附带图片下载。
 
 离线预算和校样审计无需模型。启动 OCR 或翻译时，所选服务会收到待处理内容。系统配置仅显示密钥来自环境、当前会话或尚未设置。临时输入的密钥留在当前进程，重启后需重新输入。`~/.typbook/config.json` 仅保留模型、编译器和字体等偏好。
 
-## 从原生 PDF 到译稿
+## 从原生 PDF 或 EPUB 到译稿
 
 以下示例把本地的 `source.pdf` 解析到 `work/book.db`。先查看章节编号与三个预设的离线预算。内置费率涵盖部分 DeepSeek、OpenAI、Gemini 和 Claude 模型。
 
@@ -69,6 +72,12 @@ uv run typbook ui --workspace ./work --db ./previous/book.db --port 8765 --no-br
 uv run typbook parse .\source.pdf --db .\work\book.db
 uv run typbook chapters .\work\book.db
 uv run typbook estimate .\work\book.db
+```
+
+导入 EPUB 2 或 EPUB 3 时，Typbook 按书脊顺序读取正文，用书内目录划分章节，并读取书名、作者和语言。`--title`、`--author` 和 `--source-lang` 可以覆盖元数据。正文受 DRM 加密的文件无法导入。
+
+```powershell
+uv run typbook parse .\source.epub .\work\book.db
 ```
 
 翻译前，用服务商当前的模型名和费率做一次预演。以下为 DeepSeek 的配置示例，采用 2026 年 11 月公布的高峰费率，单位为美元／百万 token。更新本地费率后可沿用同一组参数执行翻译，服务端实际命中量可在 `typbook status` 中查看。[DeepSeek 模型与价格](https://api-docs.deepseek.com/quick_start/pricing/)
@@ -194,7 +203,7 @@ uv run typbook status .\work\scan.db
 
 ## 三层输入抗噪
 
-1. 导入时记录来源为 `native_pdf`、`markdown` 或 `ocr`。物理清洗使用固定映射拆开拉丁连字、移除替换符与不可见控制字符，并合并 Markdown 和 OCR 段内符合条件的跨行断词。`1914¹` 保留上标注号。
+1. 导入时记录来源为 `native_pdf`、`epub`、`markdown` 或 `ocr`。物理清洗使用固定映射拆开拉丁连字、移除替换符与不可见控制字符，并合并 Markdown 和 OCR 段内符合条件的跨行断词。`1914¹` 保留上标注号。
 2. OCR 书籍的静态提示词引导模型按历史或学术语境理解明显的识别误差。术语匹配使用小写和去变音符的视图，七字母及以上的单个拉丁词允许一次插入、删除、替换或相邻换位。匹配保留数据库里的原文拼写。
 3. 本地审计标记疑似与注号粘连的年份，例如译文照抄 `19141` 或遗漏应恢复的 `1914`。标记为 `medium`，默认的 `audit --requeue` 只重新排队高等级问题。
 
