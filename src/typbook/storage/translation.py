@@ -3,7 +3,7 @@
 import json
 
 from typbook.domain.errors import StorageError
-from typbook.domain.models import ChapterStats, ParagraphStatus
+from typbook.domain.models import ChapterStats, ParagraphRole, ParagraphStatus
 
 # Match Python str.strip() for directly inserted captionless figure records.
 _WHITESPACE = "char(9,10,11,12,13,28,29,30,31,32,133,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288)"
@@ -43,6 +43,31 @@ class TranslationRepositoryMixin:
                 (book_id,),
             )
         ]
+
+    def paragraph_browse_rows(
+        self, book_id: str, *, chapter_id: str | None = None,
+        role: ParagraphRole | None = None, status: ParagraphStatus | None = None,
+    ):
+        """Read the browse projection in chapter order without building full paragraph models."""
+        columns = {row["name"] for row in self.db.execute("PRAGMA table_info(paragraphs)")}
+        versions = ", ".join(
+            f"CASE WHEN trim(p.{name},{_WHITESPACE})<>'' THEN p.{name} END"
+            for name in ("text_final", "text_polished", "text_draft", "translation") if name in columns
+        )
+        asset = "p.asset_sha256" if "asset_sha256" in columns else "NULL AS asset_sha256"
+        sql = f"""WITH ordered_chapters AS (
+                     SELECT id, position, row_number() OVER (ORDER BY position) AS chapter_seq
+                     FROM chapters WHERE book_id=?
+                 )
+                 SELECT p.id, p.chapter_id, c.chapter_seq, p.role, p.status, p.source_text,
+                        coalesce({versions}, '') AS text_final, {asset}, p.page_start, p.page_end
+                 FROM ordered_chapters c JOIN paragraphs p ON p.chapter_id=c.id WHERE 1=1"""
+        params = [book_id]
+        for column, value in (("chapter_id", chapter_id), ("role", role), ("status", status)):
+            if value is not None:
+                sql += f" AND p.{column}=?"
+                params.append(value)
+        return self.db.execute(sql + " ORDER BY c.position, p.position", params)
 
     def selected_chapters(self, book_id, chapter_seq_indices=None):
         chapters = self.chapters(book_id)

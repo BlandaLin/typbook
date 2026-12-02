@@ -10,7 +10,12 @@ from rich.table import Table
 from rich.text import Text
 from typer.core import TyperGroup
 
-from typbook.cli.book_scope import BookOption, selected_book
+from typbook.cli.book_scope import (
+    BookOption,
+    ChapterSelection,
+    selected_book,
+    selected_chapter_indices,
+)
 from typbook.domain.models import GlossaryTerm
 from typbook.storage.glossary import (
     GLOSSARY_FIELDS,
@@ -18,6 +23,7 @@ from typbook.storage.glossary import (
     write_glossary,
     write_glossary_rows,
 )
+from typbook.translator.consistency import scan_term_consistency, unify_term
 from typbook.translator.term_cluster import scan_book_terms
 
 TSV_FIELDS = ("id", "term_src", "term_tgt", "local_context", "sort_key", "approved")
@@ -33,7 +39,9 @@ class GlossaryGroup(TyperGroup):
         return super().parse_args(ctx, args)
 
 
-app = typer.Typer(cls=GlossaryGroup, help="Scan, import, export, or review a book's glossary.", no_args_is_help=True)
+app = typer.Typer(
+    cls=GlossaryGroup, help="Scan, audit, and manage a book's glossary.", no_args_is_help=True,
+)
 
 
 def _format(path: Path) -> str:
@@ -88,6 +96,69 @@ def import_terms(db_path: Path, input_file: Path, approve: bool = False, book: B
         entries = read_glossary(input_file.read_bytes(), _format(input_file))
         count = repo.import_glossary_terms(record.id, entries, approve=approve)
         typer.echo(f"Imported {count} terms")
+
+
+@app.command()
+def consistency(
+    db_path: Path,
+    chapters: ChapterSelection = None,
+    min_chapters: Annotated[int, typer.Option(min=1, help="Minimum chapters for unlocked names.")] = 2,
+    json_out: Annotated[Path | None, typer.Option(help="Write the full UTF-8 JSON report.")] = None,
+    book: BookOption = None,
+):
+    """Audit locked-term drift and split translations across chapters offline."""
+    with selected_book(db_path, book, read_only=True) as (repo, record):
+        scope = selected_chapter_indices(repo, record.id, chapters)
+        report = scan_term_consistency(repo, record.id, chapter_seqs=scope, min_chapters=min_chapters)
+        if json_out is not None:
+            _safe_destination(json_out, db_path, record.source_path)
+            json_out.write_text(report.to_json() + "\n", encoding="utf-8")
+
+    typer.echo(
+        f"Checked {report.terms_checked} terms across {report.chapters_checked} chapters. "
+        f"Found {len(report.findings)} consistency findings."
+    )
+    if report.findings:
+        table = Table("Source", "Type", "Locked", "Affected", "Variants (chapters / paragraphs)")
+        kinds = {"approved_drift": "Locked drift", "unapproved_split": "Cross-chapter split"}
+        for finding in report.findings:
+            variants = "\n".join(
+                f"{variant.text or 'Unidentified'} ({', '.join(map(str, variant.chapter_seqs))}"
+                f" / {variant.count})" for variant in finding.variants
+            )
+            table.add_row(
+                Text(finding.term_src), kinds[finding.kind], Text(finding.canonical_tgt or "—"),
+                str(len(finding.affected_paragraph_ids)), Text(variants or "—"),
+            )
+        console.print(table)
+
+
+@app.command()
+def unify(
+    db_path: Path,
+    term_src: str,
+    term_tgt: str,
+    replace: Annotated[
+        list[str] | None, typer.Option(help="Exact old variant. Repeat as needed.")
+    ] = None,
+    requeue: Annotated[bool, typer.Option(help="Reset affected paragraphs to pending.")] = False,
+    chapters: ChapterSelection = None,
+    book: BookOption = None,
+):
+    """Lock a book-wide translation and repair affected paragraphs."""
+    if bool(replace) == requeue:
+        raise typer.BadParameter("Choose exactly one repair mode: --replace OLD_VARIANT or --requeue.")
+    with selected_book(db_path, book) as (repo, record):
+        scope = selected_chapter_indices(repo, record.id, chapters)
+        result = unify_term(
+            repo, record.id, term_src, term_tgt, mode="requeue" if requeue else "replace",
+            replace_variants=replace, chapter_seqs=scope,
+        )
+    action = "Requeued" if requeue else "Updated"
+    summary = f"{action} {result['updated_paragraphs']} paragraphs"
+    if replace:
+        summary += f" ({result['replacements']} replacements)"
+    typer.echo(f"Locked {result['term_src']} → {result['term_tgt']}. {summary}.")
 
 
 @app.command("export")

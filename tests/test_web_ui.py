@@ -129,6 +129,16 @@ def test_web_static_resources_and_cookie_bootstrap(workbench):
         assert f'value="{theme}"' in html and label in html
     for label in ("版式主题", "模拟版面", "真实 PDF 样张", "刷新样张", "上一页", "下一页"):
         assert label in html
+    for label in ("规则校样", "译名一致性", "全书段落检索"):
+        assert label in html
+    for element in ("proofConsistency", "proofSearch", "proofRole", "proofStatus"):
+        assert f'id="{element}"' in html
+    for token in (
+        "已锁漂移", "跨章分裂", "锁定并精准替换", "锁定并重排待译", "/consistency/unify",
+        "scheduleProofSearch", "Ctrl+Enter 保存并下一条", "event.ctrlKey", "event.metaKey",
+        'event.key === "Enter"', "event.altKey", '"ArrowDown"', '"ArrowUp"',
+    ):
+        assert token in script
     static = f"{html}\n{css}\n{script}"
     assert not re.search(r"[(（]\s*--toc\s*[)）]", static)
     assert not re.search(r"(?<![A-Za-z])[A-Za-z]:[\\/]|s[k]-[A-Za-z0-9]", static)

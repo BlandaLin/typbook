@@ -166,9 +166,9 @@ def _excerpt(text: str, start: int, end: int) -> str:
     return ("…" if left else "") + sample + ("…" if right < len(text) and not sample.endswith("…") else "")
 
 
-def _discover(repo: BookRepository, book_id: str) -> set[tuple[str, ...]]:
+def _discover(sources: Iterable[tuple[str, bool]]) -> set[tuple[str, ...]]:
     keys = set()
-    for source, _ in repo.glossary_scan_sources(book_id):
+    for source, _ in sources:
         if _mostly_upper(source):
             continue
         text = unicodedata.normalize("NFC", source)
@@ -178,13 +178,13 @@ def _discover(repo: BookRepository, book_id: str) -> set[tuple[str, ...]]:
     return keys
 
 
-def _count_occurrences(repo, book_id, keys):
+def _count_occurrences(sources, keys):
     sizes = defaultdict(set)
     counts = {key: _Counts() for key in keys}
     for key in keys:
         sizes[key[0]].add(len(key))
     token_offset = 0
-    for source, translated in repo.glossary_scan_sources(book_id):
+    for source, translated in sources:
         count_capitals = not _mostly_upper(source)
         text = unicodedata.normalize("NFC", source)
         tokens = list(_WORD.finditer(text))
@@ -237,12 +237,14 @@ def _covered_subterms(qualified, counts):
 
 def scan_book_terms(
     repo: BookRepository, book_id: str, *, min_freq: int = 3, limit: int = 150,
+    sources: tuple[tuple[str, bool], ...] | None = None,
 ) -> list[TermCandidate]:
     """Rank names by capitalized frequency and report total matching occurrences."""
     if min_freq < 1 or limit < 1:
         raise ValueError("Minimum frequency and limit must be positive")
     repo.get_book(book_id)
-    counts = _count_occurrences(repo, book_id, _discover(repo, book_id))
+    keys = _discover(repo.glossary_scan_sources(book_id) if sources is None else sources)
+    counts = _count_occurrences(repo.glossary_scan_sources(book_id) if sources is None else sources, keys)
     qualified = {
         key for key, matches in counts.items()
         if matches.cap_frequency >= min_freq and (len(key) > 1 or (

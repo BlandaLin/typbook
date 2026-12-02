@@ -22,10 +22,12 @@ from typbook.translator.audit import (
 from typbook.web.book_catalog import find_book
 from typbook.web.book_export import router as export_router
 from typbook.web.book_preview import router as preview_router
+from typbook.web.routes_consistency import router as consistency_router
 
 router = APIRouter()
 router.include_router(export_router)
 router.include_router(preview_router)
+router.include_router(consistency_router)
 ChapterIndex = Annotated[int, Query(gt=0)]
 
 
@@ -66,27 +68,44 @@ def _details(paragraph):
     }
 
 
+def _browse_excerpt(text: str, needle: str) -> str:
+    text = " ".join(text.split())
+    if len(text) <= 120 or not needle:
+        return text[:120]
+    folded = text.casefold()
+    start = folded.find(needle)
+    if start < 0:
+        return text[:120]
+    end = start + len(needle)
+    if len(folded) != len(text):
+        offsets = [index for index, char in enumerate(text) for _ in char.casefold()]
+        start, end = offsets[start], offsets[end - 1] + 1
+    if end <= 120:
+        return text[:120]
+    origin = max(0, start - min(24, max(0, 119 - (end - start))))
+    return "…" + text[origin:origin + 119] if origin else text[:120]
+
+
 @router.get("/api/books/{book_id}/paragraphs")
 def paragraphs(
     request: Request, book_id: str, chapter: ChapterIndex | None = None,
-    role: ParagraphRole | None = None,
+    role: ParagraphRole | None = None, q: str | None = None, status: ParagraphStatus | None = None,
 ):
     path, book = find_book(request.app.state.workbench, book_id)
+    needle = (q or "").strip().casefold()
+    excerpt_needle = " ".join(needle.split())
     items = []
     with connect(path, read_only=True) as connection:
         repo = BookRepository(connection)
-        chapters = repo.selected_chapters(book.id, [chapter] if chapter is not None else None)
-        for seq, entry in enumerate(chapters, chapter or 1):
-            for paragraph in repo.paragraphs(entry.id):
-                if role is not None and paragraph.role != role:
-                    continue
-                items.append({
-                    "id": paragraph.id, "chapter_id": entry.id, "chapter_seq": seq,
-                    "role": paragraph.role, "status": paragraph.status,
-                    "source_excerpt": " ".join(paragraph.source_text.split())[:120],
-                    "asset_sha256": paragraph.asset_sha256,
-                    "page_start": paragraph.page_start, "page_end": paragraph.page_end,
-                })
+        chapter_id = None if chapter is None else repo.selected_chapters(book.id, [chapter])[0].id
+        for row in repo.paragraph_browse_rows(book.id, chapter_id=chapter_id, role=role, status=status):
+            source, target = row["source_text"], row["text_final"]
+            if needle and needle not in source.casefold() and needle not in target.casefold():
+                continue
+            item = dict(row)
+            item["source_excerpt"] = _browse_excerpt(item.pop("source_text"), excerpt_needle)
+            item["target_excerpt"] = _browse_excerpt(item.pop("text_final"), excerpt_needle)
+            items.append(item)
     return {"paragraphs": items}
 
 

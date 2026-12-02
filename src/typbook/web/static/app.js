@@ -34,6 +34,8 @@ const state = {
   book: null, bookLoading: false, job: null, stream: null, config: null, provider: "", proof: null,
   estimate: null, glossaryToolsBusy: false,
   auditItems: [], auditRendered: 0, auditLoading: false, exportRunning: false,
+  proofChoices: [], proofOrigin: "rules", proofView: "rules", proofSaving: false,
+  consistency: {report: null, loading: false, saving: false},
   specimen: {mode: "mock", revision: 0, timer: 0, pending: false, warning: "", pages: [], total: 0, index: 0},
 };
 const AUDIT_PAGE_SIZE = 30;
@@ -46,7 +48,8 @@ const html = value => String(value ?? "").replace(/[&<>"\x27]/g, char => ({
 const chapterTitle = ch => ch.title_tgt || ch.title_src || `第 ${ch.seq_index} 章`;
 const roleNames = {
   body: "正文", reference: "文献", figure: "图片", table: "表格", verse: "诗节",
-  verbatim: "代码 / 公式", callout: "侧栏", footnote: "脚注", heading: "标题",
+  verbatim: "代码 / 公式", callout: "侧栏", footnote: "脚注", caption: "图注", inset: "插段", blockquote: "引文",
+  heading_1: "一级标题", heading_2: "二级标题", heading_3: "三级标题", heading_4: "四级标题",
   endnote: "尾注", divider: "分隔线",
 };
 const skipReasons = {front_matter: "前辅文", back_matter: "尾注或索引"};
@@ -167,9 +170,15 @@ async function selectBook(id) {
   state.selected.clear();
   state.auditFilter = "all";
   state.proof = null;
+  state.proofSaving = false;
+  state.consistency = {report: null, loading: false, saving: false};
+  renderConsistency();
+  notice("", "consistencyStatus");
   clearBookPreview();
-  resetProofChoices();
-  $("proofChapter").value = "";
+  for (const id of ["proofChapter", "proofRole", "proofStatus", "proofSearch"]) $(id).value = "";
+  clearTimeout(proofSearchTimer);
+  proofChoicesRevision++;
+  setProofChoices("输入关键词或选择筛选条件");
   cancelAnimationFrame(tweenFrame);
   state.lastUsd = 0;
   $("estUsd").textContent = id ? "计算中…" : "—";
@@ -286,10 +295,9 @@ function renderBook(book) {
       </tr>`;
   }).join("") : `<tr><td class="empty-cell" colspan="6">${book ? "暂无已解析章节" : "选择或上传底本后显示章节"}</td></tr>`;
   const currentChapter = $("proofChapter").value;
-  $("proofChapter").replaceChildren(new Option("浏览全要素校样", ""),
+  $("proofChapter").replaceChildren(new Option("全部章节", ""),
     ...state.chapters.map(ch => new Option(chapterTitle(ch), ch.seq_index)));
   $("proofChapter").value = state.chapters.some(ch => String(ch.seq_index) === currentChapter) ? currentChapter : "";
-  if (!$("proofChapter").value) resetProofChoices();
   renderPreview();
   updateButtons();
 }
@@ -331,8 +339,18 @@ function updateButtons() {
   all(".g-approve").forEach(node => {
     node.disabled = !available || running || !node.closest("[data-grow]").querySelector(".g-edit").value.trim();
   });
-  $("requeueSelectedBtn").disabled = !state.selected.size || running;
-  $("requeueRuleBtn").disabled = state.auditFilter === "all" || running;
+  const proofWriting = running || state.proofSaving || state.consistency.saving;
+  $("requeueSelectedBtn").disabled = !state.selected.size || proofWriting;
+  $("requeueRuleBtn").disabled = state.auditFilter === "all" || proofWriting;
+  for (const id of ["proofSearch", "proofChapter", "proofRole", "proofStatus"]) $(id).disabled = !selected || state.bookLoading;
+  updateConsistencyControls();
+  if ($("proofSave")) {
+    const readOnly = state.proof?.editable === false;
+    $("proofSave").disabled = readOnly || proofWriting;
+    all("#proofForm textarea").forEach(input => {
+      input.readOnly = readOnly || state.proofSaving || state.consistency.saving;
+    });
+  }
   updateExportControls();
 }
 
@@ -435,7 +453,7 @@ async function refreshStep(status) {
   if (state.step === 3) {
     const {mode, pages, pending} = state.specimen;
     if (mode === "pdf" && !pages.length && !pending) refreshBookPreview();
-    await loadAudit();
+    await Promise.all([state.proofView === "consistency" ? loadConsistency() : loadAudit(), loadProofChoices()]);
   }
 }
 
@@ -709,6 +727,134 @@ function proofPath(id) {
   return bookPath(`/paragraphs/${encodeURIComponent(id)}`);
 }
 
+async function selectProofView(view) {
+  if (state.proofView === view) return;
+  state.proofView = view;
+  all("[data-proof-view]").forEach(tab => {
+    const active = tab.dataset.proofView === view;
+    tab.setAttribute("aria-selected", active);
+    tab.tabIndex = active ? 0 : -1;
+    $(tab.getAttribute("aria-controls")).classList.toggle("hidden", !active);
+  });
+  if (state.bookId && !state.bookLoading) await (view === "consistency" ? loadConsistency() : loadAudit());
+}
+
+let consistencyRevision = 0;
+function updateConsistencyControls() {
+  const {report, loading, saving} = state.consistency;
+  const enabled = Boolean(state.bookId) && !state.bookLoading && !loading && !saving;
+  $("consistencyRefresh").disabled = !enabled;
+  const summary = loading ? "正在检查译名一致性…" : !state.bookId ? "选择书目后检查译名" :
+    report ? `已查 ${report.chapters_checked} 章、${report.terms_checked} 个术语，发现 ${report.findings.length} 项` : "待检查译名";
+  if ($("consistencySummary").textContent !== summary) $("consistencySummary").textContent = summary;
+  $("consistencyList").setAttribute("aria-busy", loading || saving);
+  all(".consistency-fix").forEach(updateConsistencyForm);
+}
+
+function updateConsistencyForm(form) {
+  const {report, loading, saving} = state.consistency;
+  const locked = loading || saving || jobActive() || state.proofSaving;
+  const target = form.elements.term_tgt;
+  const term = target.value.trim();
+  const valid = !locked && term;
+  const finding = report.findings[Number(form.dataset.finding)];
+  target.disabled = locked;
+  form.querySelectorAll("[data-variant]").forEach(button => {
+    button.disabled = locked;
+    button.setAttribute("aria-pressed", button.dataset.variant === term);
+  });
+  form.querySelector('[value="requeue"]').disabled = !valid;
+  form.querySelector('[value="replace"]').disabled = !valid || !finding.variants.some(variant =>
+    variant.text && variant.text !== term);
+}
+
+function renderConsistency() {
+  const {report} = state.consistency;
+  $("consistencyList").innerHTML = (report?.findings || []).map((finding, index) => `
+    <article class="consistency-item space-y-2.5 tabular-nums">
+      <div class="consistency-heading">
+        <h3>${html(finding.term_src)}</h3>
+        <span class="asset-badge">${finding.kind === "approved_drift" ? "已锁漂移" : "跨章分裂"}</span>
+        <span class="text-[var(--muted-foreground)]">${finding.affected_paragraph_ids.length} 段</span>
+      </div>
+      <form class="consistency-fix" data-finding="${index}">
+        <ul class="consistency-variants">
+          ${finding.variants.map(variant => `
+            <li class="consistency-variant">
+              ${variant.text ? `<button type="button" class="utility-button" data-variant="${html(variant.text)}" aria-label="选为定译：${html(variant.text)}">${html(variant.text)}</button>` : "未提取到绑定译名"}
+              <span class="text-[var(--muted-foreground)]">${html(variant.count)} 段</span>
+              ${variant.chapter_seqs.map(seq => `<span class="asset-badge">第 ${html(seq)} 章</span>`).join("")}
+            </li>`).join("")}
+        </ul>
+        <input name="term_tgt" class="field" aria-label="${html(finding.term_src)} 的全书定译" value="${html(finding.canonical_tgt)}" placeholder="输入或选择全书定译" required />
+        <button type="submit" value="replace" class="utility-button primary-action">锁定并精准替换</button>
+        <button type="submit" value="requeue" class="utility-button">锁定并重排待译</button>
+      </form>
+    </article>`).join("") || (report ? '<p class="loading-status">未发现已锁漂移或跨章分裂。</p>' : "");
+  updateConsistencyControls();
+}
+
+async function loadConsistency() {
+  const epoch = state.epoch;
+  const revision = ++consistencyRevision;
+  const current = () => epoch === state.epoch && revision === consistencyRevision;
+  state.consistency.loading = true;
+  updateConsistencyControls();
+  try {
+    const report = await api(bookPath("/consistency"));
+    if (current()) {
+      state.consistency.report = report;
+      renderConsistency();
+    }
+  } catch (error) {
+    if (current()) throw error;
+  } finally {
+    if (current()) {
+      state.consistency.loading = false;
+      updateConsistencyControls();
+    }
+  }
+}
+
+async function saveConsistency(event) {
+  event.preventDefault();
+  const form = event.target;
+  const mode = event.submitter?.value;
+  if ((mode !== "replace" && mode !== "requeue") || event.submitter.disabled) return;
+  const finding = state.consistency.report.findings[Number(form.dataset.finding)];
+  const term_tgt = form.elements.term_tgt.value.trim();
+  const variants = finding.variants.filter(variant => variant.text && variant.text !== term_tgt);
+  const paragraph_ids = mode === "replace" ? [...new Set(variants.flatMap(variant => variant.paragraph_ids))] :
+    finding.affected_paragraph_ids;
+  if (paragraph_ids.includes(state.proof?.id) && proofIsDirty()) {
+    notice("请先保存或收起当前段落的修订。", "consistencyStatus");
+    return;
+  }
+  const body = {term_src: finding.term_src, term_tgt, mode, paragraph_ids};
+  if (mode === "replace") body.replace_variants = variants.map(variant => variant.text);
+  const epoch = state.epoch;
+  state.consistency.saving = true;
+  updateButtons();
+  notice("正在回修…", "consistencyStatus");
+  try {
+    const result = await api(bookPath("/consistency/unify"), {method: "POST", body});
+    if (epoch !== state.epoch) return;
+    const action = mode === "replace" ? "已替换" : "已重排待译";
+    notice(`已锁定「${result.term_tgt}」，${action} ${result.updated_paragraphs} 段。`, "consistencyStatus");
+    result.paragraph_ids.forEach(id => state.selected.delete(id));
+    const activeProof = result.paragraph_ids.includes(state.proof?.id) ? openProof(state.proof.id, state.proofOrigin) : null;
+    await Promise.all([loadConsistency(), loadGlossary(), loadAudit(), loadProofChoices(),
+      reloadChapters().then(updateEstimate), activeProof]);
+  } catch (error) {
+    if (epoch === state.epoch) throw error;
+  } finally {
+    if (epoch === state.epoch) {
+      state.consistency.saving = false;
+      updateButtons();
+    }
+  }
+}
+
 let auditRevision = 0;
 function setAuditBusy(busy) {
   state.auditLoading = busy;
@@ -819,31 +965,83 @@ async function requeue(byRule) {
   await Promise.all([loadAudit(), reloadChapters().then(updateEstimate)]);
 }
 
-function resetProofChoices() {
-  $("proofParagraph").replaceChildren(new Option("选择段落", ""));
-  $("proofParagraph").disabled = true;
+let proofChoicesRevision = 0;
+let proofSearchTimer = 0;
+function setProofChoices(label, paragraphs = [], query = "") {
+  state.proofChoices = paragraphs.map(p => p.id);
+  const options = paragraphs.map(p => {
+    const targetMatches = query && p.target_excerpt?.toLowerCase().includes(query);
+    const excerpt = targetMatches ? p.target_excerpt : p.source_excerpt || p.target_excerpt || "无图注";
+    return new Option(`第 ${p.chapter_seq} 章 · ${roleNames[p.role] || p.role} · ${excerpt}`, p.id);
+  });
+  const select = $("proofParagraph");
+  const fragment = document.createDocumentFragment();
+  for (const option of options) fragment.append(option);
+  select.replaceChildren(new Option(label, ""), fragment);
+  $("proofParagraph").disabled = !paragraphs.length;
+  syncProofChoice();
+}
+
+function syncProofChoice() {
+  const id = state.proof?.id;
+  $("proofParagraph").value = state.proofChoices.includes(id) ? id : "";
 }
 
 async function loadProofChoices() {
+  clearTimeout(proofSearchTimer);
   const epoch = state.epoch;
+  const revision = ++proofChoicesRevision;
+  const current = () => epoch === state.epoch && revision === proofChoicesRevision;
+  const q = $("proofSearch").value.trim();
   const chapter = $("proofChapter").value;
-  resetProofChoices();
-  if (!chapter) return;
-  const {paragraphs} = await api(bookPath(`/paragraphs?chapter=${encodeURIComponent(chapter)}`));
-  if (epoch !== state.epoch || chapter !== $("proofChapter").value) return;
-  $("proofParagraph").append(...paragraphs.map(p =>
-    new Option(`${roleNames[p.role] || p.role} · ${p.source_excerpt || "无图注"}`, p.id)));
-  $("proofParagraph").disabled = !paragraphs.length;
+  const role = $("proofRole").value;
+  const status = $("proofStatus").value;
+  const params = new URLSearchParams(Object.entries({q, chapter, role, status}).filter(([, value]) => value));
+  if (!state.bookId || state.bookLoading || !params.size) {
+    setProofChoices("输入关键词或选择筛选条件");
+    return;
+  }
+  setProofChoices("正在检索…");
+  try {
+    const {paragraphs} = await api(bookPath(`/paragraphs?${params}`));
+    if (!current()) return;
+    setProofChoices(paragraphs.length ? `选择段落（${paragraphs.length}）` : "无匹配段落", paragraphs, q.toLowerCase());
+  } catch (error) {
+    if (current()) {
+      setProofChoices("检索失败");
+      throw error;
+    }
+  }
 }
 
-async function openProof(id) {
+function scheduleProofSearch() {
+  clearTimeout(proofSearchTimer);
+  proofChoicesRevision++;
+  setProofChoices("正在检索…");
+  proofSearchTimer = setTimeout(() => loadProofChoices().catch(error => notice(error.message)), 220);
+}
+
+function proofQueue(origin) {
+  return origin === "paragraphs" ? state.proofChoices :
+    [...new Set(state.auditItems.map(issue => issue.paragraph_id).filter(Boolean))];
+}
+
+function proofIsDirty() {
+  return all("#proofForm textarea").some(input => input.value !== input.defaultValue);
+}
+
+async function openProof(id, origin = "rules", focus = false) {
   const epoch = state.epoch;
   const revision = ++proofRevision;
   const oldChapter = specimenChapter()?.seq_index;
   const paragraph = await api(proofPath(id));
   if (epoch !== state.epoch || revision !== proofRevision) return;
   state.proof = paragraph;
+  state.proofOrigin = origin;
+  syncProofChoice();
   renderProof();
+  $("proofEditor").scrollTop = 0;
+  if (focus) $("proofTranslation").focus();
   renderPreview();
   if (state.specimen.mode === "pdf" && specimenChapter()?.seq_index !== oldChapter) refreshBookPreview(true);
 }
@@ -898,9 +1096,14 @@ function renderProof() {
             `<textarea id="proofTranslation" class="field proof-text" rows="5" ${canEdit ? "required" : "readonly"}>${html(targetText)}</textarea>`}
         </section>
       </div>
-      <button type="submit" class="utility-button" ${canEdit && !jobActive() ? "" : "disabled"}>保存修订</button>
+      <div class="proof-save">
+        <button id="proofSave" type="submit" class="utility-button">保存修订</button>
+        ${canEdit ? '<span class="proof-shortcut" title="Alt+↓ 下一条，Alt+↑ 上一条">Ctrl+Enter 保存并下一条</span>' : ""}
+        <button id="proofSaveNext" type="submit" hidden>保存并下一条</button>
+      </div>
     </form>`;
   host.classList.remove("hidden");
+  updateButtons();
   $("closeProofBtn").addEventListener("click", () => {
     const oldChapter = specimenChapter()?.seq_index;
     closeProof();
@@ -908,20 +1111,66 @@ function renderProof() {
   });
   handle("proofForm", "submit", async event => {
     event.preventDefault();
+    if ($("proofSave").disabled) return;
     const epoch = state.epoch;
+    const revision = proofRevision;
+    const origin = state.proofOrigin;
+    const advance = event.submitter?.id === "proofSaveNext";
+    const queue = proofQueue(origin);
+    const following = advance ? queue.slice(queue.indexOf(p.id) + 1) : [];
     let body = {translation: $("proofTranslation").value};
     if (grid) {
       const headers = target.headers.map((_, col) => document.querySelector(`[data-cell="0:${col}"]`).value);
       const rows = target.rows.map((row, i) => row.map((_, col) => document.querySelector(`[data-cell="${i + 1}:${col}"]`).value));
       body = {table: {headers, rows, caption: body.translation}};
     }
-    const updated = await api(proofPath(p.id), {method: "PATCH", body});
-    if (epoch !== state.epoch || state.proof?.id !== p.id) return;
-    state.proof = updated;
-    renderProof();
-    renderPreview();
-    notice("修订已写入书库。");
-    await Promise.all([loadAudit(p.id), reloadChapters()]);
+    state.proofSaving = true;
+    updateButtons();
+    try {
+      const updated = await api(proofPath(p.id), {method: "PATCH", body});
+      if (epoch !== state.epoch) return;
+      if (revision === proofRevision) {
+        state.proof = updated;
+        renderProof();
+        renderPreview();
+      }
+      notice("修订已写入书库。");
+      await Promise.all([loadAudit(p.id), reloadChapters(), loadProofChoices(),
+        state.proofView === "consistency" ? loadConsistency() : null]);
+      if (!advance || epoch !== state.epoch || revision !== proofRevision) return;
+      const remaining = new Set(proofQueue(origin));
+      const next = following.find(id => remaining.has(id));
+      if (next) await openProof(next, origin, true);
+      else {
+        $("proofTranslation").focus();
+        notice("修订已保存，当前列表没有下一条待校样段落。");
+      }
+    } catch (error) {
+      if (epoch === state.epoch) throw error;
+    } finally {
+      if (epoch === state.epoch) {
+        state.proofSaving = false;
+        updateButtons();
+      }
+    }
+  });
+  handle("proofForm", "keydown", async event => {
+    if (event.isComposing || !event.target.matches("textarea")) return;
+    if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key === "Enter") {
+      event.preventDefault();
+      if (!event.repeat && !$("proofSave").disabled) $("proofForm").requestSubmit($("proofSaveNext"));
+      return;
+    }
+    if (!event.altKey || !["ArrowDown", "ArrowUp"].includes(event.key)) return;
+    event.preventDefault();
+    if (event.repeat || state.proofSaving || state.consistency.saving) return;
+    const origin = state.proofOrigin;
+    const queue = proofQueue(origin);
+    const offset = event.key === "ArrowDown" ? 1 : -1;
+    const id = queue[queue.indexOf(p.id) + offset];
+    if (id && (!proofIsDirty() || window.confirm("当前修订尚未保存，仍要切换段落？"))) {
+      await openProof(id, origin, true);
+    }
   });
 }
 
@@ -1440,12 +1689,40 @@ function bindActions() {
     if (id) await openProof(id);
   });
   handle("auditMoreBtn", "click", appendAuditPage);
+  handle("proofViews", "click", event => {
+    const view = event.target.closest("[data-proof-view]")?.dataset.proofView;
+    if (view) return selectProofView(view);
+  });
+  handle("proofViews", "keydown", event => {
+    const tabs = all("[data-proof-view]");
+    const index = tabs.indexOf(event.target);
+    const moves = {ArrowLeft: (index + tabs.length - 1) % tabs.length, ArrowRight: (index + 1) % tabs.length,
+      Home: 0, End: tabs.length - 1};
+    const next = tabs[moves[event.key]];
+    if (!next) return;
+    event.preventDefault();
+    next.focus();
+    return selectProofView(next.dataset.proofView);
+  });
+  handle("consistencyRefresh", "click", loadConsistency, "consistencyStatus");
+  handle("consistencyList", "click", event => {
+    const variant = event.target.closest("[data-variant]");
+    if (!variant) return;
+    variant.form.elements.term_tgt.value = variant.dataset.variant;
+    updateConsistencyForm(variant.form);
+  });
+  handle("consistencyList", "input", event => updateConsistencyForm(event.target.form));
+  handle("consistencyList", "submit", saveConsistency, "consistencyStatus");
+  $("proofRole").append(...Object.entries(roleNames).map(([value, label]) => new Option(label, value)));
+  handle("proofSearch", "input", scheduleProofSearch);
+  handle("proofRole", "change", loadProofChoices);
+  handle("proofStatus", "change", loadProofChoices);
   handle("proofChapter", "change", () => {
     closeProof();
     if (state.specimen.mode === "pdf") refreshBookPreview(true);
     return loadProofChoices();
   });
-  handle("proofParagraph", "change", event => event.target.value ? openProof(event.target.value) : undefined);
+  handle("proofParagraph", "change", event => event.target.value ? openProof(event.target.value, "paragraphs") : undefined);
   handle("requeueSelectedBtn", "click", () => requeue(false));
   handle("requeueRuleBtn", "click", () => requeue(true));
   all(".fmt-btn").forEach(btn => btn.addEventListener("click", () => {

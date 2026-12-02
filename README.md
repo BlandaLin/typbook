@@ -237,6 +237,22 @@ uv run typbook glossary export .\work\book.db .\work\glossary.json
 
 ## 本地译文质检
 
+### 跨章译名一致性
+
+`typbook glossary consistency` 离线检查已译段落，汇总已锁术语的漂移，并用括注或跨段共现证据发现未锁专名的译名分裂。报告列出受影响的段落、章号和可识别的译名变体。默认要求未锁专名至少出现于两章，可用 `--min-chapters` 调整门槛，或用 `--chapters` 限定检查范围。
+
+```powershell
+uv run typbook glossary consistency .\work\book.db --json-out .\work\consistency.json
+uv run typbook glossary unify .\work\book.db "Cadets" "立宪民主党" --replace "卡德党"
+uv run typbook glossary unify .\work\book.db "Cadets" "立宪民主党" --requeue --chapters 1,3
+```
+
+回修会同时锁定全书定译。可重复传入 `--replace` 来替换指定变体并保留注号及 Markdown 标记，也可用 `--requeue` 将缺少定译的已译段落重置为待译。重排立即写入本地库，重新生成译文需要另行启动翻译。
+
+工作台第 3 步可在「规则校样」与「译名一致性」之间切换。点击变体或输入自定义定译，再选择「锁定并精准替换」或「锁定并重排待译」。校样浏览可跨章检索原文和译文，并按章节、角色筛选。译文编辑框中，`Ctrl+Enter` 或 `Cmd+Enter` 保存并打开下一条，`Alt+↓` 与 `Alt+↑` 切换相邻条目。
+
+### 规则校样
+
 译完后运行 `typbook audit`，离线检查英文残留、注号缺失或改动、显著数字和年份缺失，以及已批准的全局术语偏离。默认以只读方式扫描已译段落和章标题，表格最多展示 50 条。用 `--severity high` 聚焦高优先级问题，`--json-out` 仍会导出所选章节的完整报告。数据库含多本书时用 `--book <ID>` 选书。
 
 ```powershell
