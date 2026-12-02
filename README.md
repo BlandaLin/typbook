@@ -6,6 +6,7 @@ Typbook 将书籍拆成按章组织的段落，把原文、术语表、各版译
 
 - **原生 PDF 与扫描 PDF 双轨导入**。带文本层的 PDF 直接解析，扫描 PDF 支持逐页 OCR，也可导入外部工具生成的 Markdown。
 - **原生 EPUB 2 / EPUB 3 导入**。离线解析原版电子书，将章节、脚注、表格、诗节与配图一并保存到 SQLite。
+- **Word 稿件出版（v0.9.2）**。直接导入 DOCX 的标题层级、行内强调、注释、表格和配图。PDF、Typst 源稿和 EPUB 3 可分别选用经典、瑞士网格或图文封面。
 - **三层输入抗噪**。导入时清洗物理字形，翻译时按书籍来源添加上下文并匹配术语异写，质检时标记疑似粘连的年份。
 - **翻译和 OCR 受控并发**。用 `--concurrency N` 控制同时在途的请求数，默认 3。达到本次运行的费用阈值后，停止派发并保存已在途的结果。
 - **多语种学术出版（v0.9.1）**。英语、法语、德语、俄语和日语底本均可译为简体或繁体中文，中文底本可反向译为学术英文。Typst 和 EPUB 3 按目标语种生成目录、注释与版权页。
@@ -19,6 +20,7 @@ flowchart LR
     B[Markdown] --> M[解析层 · 确定性 Markdown]
     C[扫描 PDF] --> O[云端 OCR · 逐页保存]
     E[原版 EPUB 2 / EPUB 3] --> X[解析层 · Python 标准库]
+    W[Word DOCX] --> X
     O -->|CLI 导入| M
     O -->|逐页检查点| DB
     P --> DB[(SQLite IR<br/>书 / 章 / 段落 / 图片 / 术语 / 用量)]
@@ -62,11 +64,15 @@ uv run typbook ui --workspace ./work --db ./previous/book.db --port 8765 --no-br
 
 工作台默认监听 `127.0.0.1:8765`，启动时打印带本次会话令牌的地址，并在浏览器打开。使用 `--no-browser` 时，可将终端打印的地址粘贴到浏览器。首次访问会写入带 `HttpOnly` 和 `SameSite=Strict` 的会话 Cookie，然后跳转到干净的地址。API 要求有效会话，并校验本机 Host 与请求 Origin。
 
-选择或拖入 PDF、EPUB 原版电子书或 Markdown，也可以填写工作区内的底本路径。通过书库打开已有的数据库，用 `--db` 可另外打开工作区之外的既有书库。三屏依次完成建书与离线预算、术语核准与翻译、双栏校样与导出。校样可预览库内图片与表格，并保留诗节换行。PDF 导出需要本机 Typst，可在系统配置中设置编译器和字体目录。Typst 源文件与配套模板、图片打包为 ZIP，带图 Markdown 同样附带图片下载。
+选择或拖入 PDF、EPUB 原版电子书、DOCX 或 Markdown，也可以填写工作区内的底本路径。通过书库打开已有的数据库，用 `--db` 可另外打开工作区之外的既有书库。三屏依次完成建书与离线预算、术语核准与翻译、双栏校样与导出。校样可预览库内图片与表格，并保留诗节换行。PDF 导出需要本机 Typst，可在系统配置中设置编译器和字体目录。Typst 源文件与配套模板、图片打包为 ZIP，带图 Markdown 同样附带图片下载。
 
 离线预算和校样审计无需模型。启动 OCR 或翻译时，所选服务会收到待处理内容。系统配置仅显示密钥来自环境、当前会话或尚未设置。临时输入的密钥留在当前进程，重启后需重新输入。`~/.typbook/config.json` 仅保留模型、编译器和字体等偏好。
 
-## 从原生 PDF 或 EPUB 到译稿
+### 离线环境体检
+
+在书库目录运行 `typbook doctor` 可查看 Python、五个核心包、可选 Web 组件、本机 Typst 版本和推荐中文字体。体检只读检查工作区根目录与 `.typbook/books/` 中的书库，以及共享记忆库（默认 `~/.typbook/memory.db`）。密钥环境变量仅显示 `configured` 或 `unset`。使用 `typbook doctor --json` 可读取结构化报告。工作台系统配置底部的「环境体检」卡片可刷新同一份报告，对应的 `GET /api/doctor` 使用当前会话令牌鉴权。
+
+## 从 PDF、EPUB 或 DOCX 到译稿
 
 以下示例把本地的 `source.pdf` 解析到 `work/book.db`。先查看章节编号与三个预设的离线预算。内置费率涵盖部分 DeepSeek、OpenAI、Gemini 和 Claude 模型。
 
@@ -82,9 +88,15 @@ uv run typbook estimate .\work\book.db
 uv run typbook parse .\source.epub .\work\book.db
 ```
 
+Word 底稿可直接导入。解析器读取文档属性中的书名与作者，按文中最高层级的标题切章，并将引用、代码段、参考文献、脚注和尾注保留为独立角色。规整表格按单元格保存；内嵌配图与相邻题注一起入库。解析只使用 Python 标准库和项目已有的中间表示。
+
+```powershell
+uv run typbook parse .\manuscript.docx .\work\book.db
+```
+
 ### 选择语种与出版版式
 
-用 `--source-lang` 指定底本语种，用 `--target-lang` 选择出版语种。源语种可取 `en`、`fr`、`de`、`ru`、`ja`、`zh`、`zh-Hans` 或 `zh-Hant`。省略源语种时，EPUB 优先读取 `dc:language`，其他格式默认英语。Web 工作台可在系统配置中保存导入语种，也可在单次导入时覆盖。
+用 `--source-lang` 指定底本语种，用 `--target-lang` 选择出版语种。源语种可取 `en`、`fr`、`de`、`ru`、`ja`、`zh`、`zh-Hans` 或 `zh-Hant`。省略源语种时，EPUB 和 DOCX 优先读取元数据中的语言，缺省为英语。Web 工作台可在系统配置中保存导入语种，也可在单次导入时覆盖。
 
 | 目标语种 | 兼容写法 | 出版效果 |
 | --- | --- | --- |
@@ -224,7 +236,7 @@ uv run typbook status .\work\scan.db
 
 ## 三层输入抗噪
 
-1. 导入时记录来源为 `native_pdf`、`epub`、`markdown` 或 `ocr`。物理清洗使用固定映射拆开拉丁连字、移除替换符与不可见控制字符，并合并 Markdown 和 OCR 段内符合条件的跨行断词。`1914¹` 保留上标注号。
+1. 导入时记录来源为 `native_pdf`、`epub`、`docx`、`markdown` 或 `ocr`。物理清洗使用固定映射拆开拉丁连字、移除替换符与不可见控制字符，并合并 Markdown 和 OCR 段内符合条件的跨行断词。`1914¹` 保留上标注号。
 2. OCR 书籍的静态提示词引导模型按历史或学术语境理解明显的识别误差。术语匹配使用小写和去变音符的视图，七字母及以上的单个拉丁词允许一次插入、删除、替换或相邻换位。匹配保留数据库里的原文拼写。
 3. 本地审计标记疑似与注号粘连的年份，例如译文照抄 `19141` 或遗漏应恢复的 `1914`。标记为 `medium`，默认的 `audit --requeue` 只重新排队高等级问题。
 
@@ -310,6 +322,14 @@ EPUB 3 由 Typbook 直接生成，包含封面、章节目录和阅读器原生�
 PDF 与 EPUB 3 均按原顺序呈现注释分节。正文注号和尾注之间存在唯一对应关系时，可双向跳转。正文标题保留上标注号，书前目录使用去除注号的标题。
 
 v0.5.2 从原生 PDF 保全配图、矢量图表和复杂表格的高清快照，也能按 OCR 定位框从扫描页裁图。图中文字被排除在正文抽取之外，附近的图注或表题进入翻译。规整表格按单元格翻译，诗歌保留分行，代码与独立公式原样透传，侧栏单独排版。图片随书存入 SQLite。EPUB 内含图片，Typst 和 Markdown 将引用的图片写到输出旁的 `assets/`。
+
+封面样式独立于内文主题。`--cover-style classic` 是默认的居中细线封面，`swiss` 使用顶部色带和左对齐网格，`illustrated` 在留白框内排入封面图。图文样式省略图片时采用瑞士网格。支持本地 PNG、JPEG、GIF、WebP 图片；Typst 源稿使用相对路径引用随稿导出的图片，EPUB 3 将图像登记为阅读器封面。
+
+```powershell
+uv run typbook render .\work\book.db --format epub --cover-style illustrated --cover-image .\art\river.png --subtitle "流域田野笔记" --translator "林川" --series-name "地理文库" --output .\out\river.epub
+```
+
+工作台第 3 步展开「出版封面」即可填写相同参数。封面图路径位于工作区内，真实 PDF 样张和导出共用这些设置。API 字段为 `cover_style`、`subtitle`、`translator`、`series_name` 和 `cover_image`。
 
 `typbook render --theme` 为 PDF、Typst 源稿和 EPUB 3 选择排版。
 

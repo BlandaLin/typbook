@@ -18,6 +18,7 @@ from typbook.domain.models import SourceType
 from typbook.renderer.base import RenderMode, RenderTheme
 from typbook.renderer.book_elements import asset_filename
 from typbook.renderer.colophon import edition_colophon
+from typbook.renderer.cover import DEFAULT_COVER, Cover
 from typbook.renderer.endnote_links import build_endnote_links
 from typbook.renderer.epub_elements import ELEMENT_STYLES, THEME_STYLES
 from typbook.renderer.epub_xhtml import (
@@ -26,13 +27,14 @@ from typbook.renderer.epub_xhtml import (
     ChapterXhtml,
     chapter_headings,
     chapter_path,
+    cover_page,
     xhtml,
     xml,
 )
 from typbook.renderer.manuscript import Chapter, Manuscript, strip_title_notes
 
 _XHTML_TYPE = "application/xhtml+xml"
-_TITLE_PAGE = "text/titlepage.xhtml"
+_COVER_PAGE = "text/cover.xhtml"
 _COLOPHON_PAGE = "text/colophon.xhtml"
 _CONTAINER = XML_DECLARATION + """\
 <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
@@ -60,8 +62,6 @@ blockquote { margin: 1em 0 1em 1em; padding-left: 1em; border-left: 1px solid #9
 .bilingual-src { color: #646464; font-size: .92em; }
 .heading-source { display: block; margin-top: .2em; }
 .bib-entry { padding-left: 2em; text-indent: -2em; }
-.titlepage { margin: 20% 0 0; text-align: center; }
-.titlepage p { text-indent: 0; }
 .noteref { text-decoration: none; }
 .footnotes { margin-top: 2em; padding-top: .65em; border-top: 1px solid #bbb; font-size: .85em; }
 .endnotes { margin: .4em 0 1.4em; padding-left: 2em; }
@@ -76,20 +76,25 @@ blockquote { margin: 1em 0 1em 1em; padding-left: 1em; border-left: 1px solid #9
 """
 
 
-def _title_page(
-    manuscript: Manuscript, lang: str, source_lang: str, bilingual: bool, theme: RenderTheme,
-) -> str:
-    title, book = manuscript.title, manuscript.book
-    body = [f'<section class="titlepage" epub:type="titlepage"><h1>{xml(title)}</h1>']
-    if bilingual and book.title != title:
-        body.append(
-            f'<p class="bilingual-src" xml:lang="{source_lang}" lang="{source_lang}">'
-            f"{xml(book.title)}</p>"
-        )
-    if book.author:
-        body.append(f"<p>{xml(book.author)}</p>")
-    body.append("</section>")
-    return xhtml(title, "\n".join(body), lang, theme=theme)
+_COVER_STYLES = """\
+.cover { margin: 0 auto; max-width: 34em; padding: 3% 6%; }
+.cover p { text-indent: 0; margin: .45em 0; }
+.cover h1 { margin: 0; padding: 0; border: 0; font-size: 2.25em; line-height: 1.18; }
+.cover .cover-series, .cover .cover-imprint { font-size: .8em; letter-spacing: .04em; }
+.cover .cover-subtitle { font-size: 1.25em; }
+.cover .cover-imprint { margin-top: 2.2em; }
+.cover .cover-plate { border: 1px solid #bbb; padding: .75em; margin: 1.5em auto; text-align: center; }
+.cover-plate img { display: block; max-width: 100%; max-height: 40vh; height: auto; margin: 0 auto; }
+.cover-classic { margin-top: 16%; text-align: center; }
+.cover-classic h1 { text-align: center; }
+.cover-classic h1::after { content: ""; display: block; width: 36%; margin: .7em auto; border-top: 1px solid; }
+.cover-swiss, .cover-illustrated { border-top: .6em solid #a53e30; text-align: left; }
+.cover-swiss h1, .cover-illustrated h1 { margin: 10% 0 .4em; text-align: left; }
+.cover-swiss footer, .cover-illustrated footer { margin-top: 12%; padding-top: .8em; border-top: 1px solid; }
+.cover-swiss .cover-subtitle, .cover-illustrated .cover-subtitle { border-top: 1px solid; padding: .5em 0; }
+.cover-illustrated { border-top-width: .2em; }
+.cover-illustrated .cover-plate { width: 85%; padding: 5%; }
+"""
 
 
 def _colophon_page(manuscript: Manuscript, date: str | None, theme: RenderTheme, lang: str) -> str:
@@ -103,12 +108,17 @@ def _colophon_page(manuscript: Manuscript, date: str | None, theme: RenderTheme,
     return xhtml(info.title, body, lang, theme=theme)
 
 
-def _package(manuscript: Manuscript, lang: str, *, colophon: bool) -> str:
+def _package(manuscript: Manuscript, lang: str, *, cover: Cover, colophon: bool) -> str:
     items = [
         f'<item id="nav" href="nav.xhtml" media-type="{_XHTML_TYPE}" properties="nav"/>',
         f'<item id="style" href="{STYLESHEET_PATH}" media-type="text/css"/>',
-        f'<item id="cover" href="{_TITLE_PAGE}" media-type="{_XHTML_TYPE}"/>',
+        f'<item id="cover" href="{_COVER_PAGE}" media-type="{_XHTML_TYPE}"/>',
     ]
+    if cover.image:
+        items.append(
+            f'<item id="cover-image" href="images/{cover.image_name}" media-type="{cover.image.mime_type}" '
+            'properties="cover-image"/>'
+        )
     spine = ['<itemref idref="cover"/>']
     if colophon:
         items.append(f'<item id="colophon" href="{_COLOPHON_PAGE}" media-type="{_XHTML_TYPE}"/>')
@@ -170,13 +180,13 @@ def _chapter_nav(chapter: Chapter, index: int) -> _NavItem:
 
 def _write_contents(
     archive: ZipFile, manuscript: Manuscript, bilingual: bool, *,
-    theme: RenderTheme, colophon: bool, colophon_date: str | None,
+    theme: RenderTheme, cover: Cover, colophon: bool, colophon_date: str | None,
 ) -> None:
     book = manuscript.book
     lang = normalize_target_language(book.target_language)
     source_lang = normalize_source_language(book.source_language)
     labels = publication_labels(lang)
-    entries = [_NavItem(_TITLE_PAGE, labels.cover_title)]
+    entries = [_NavItem(_COVER_PAGE, labels.cover_title)]
     if colophon:
         entries.append(_NavItem(_COLOPHON_PAGE, labels.colophon_title))
     entries.extend(_chapter_nav(chapter, index) for index, chapter in enumerate(manuscript.chapters, 1))
@@ -186,10 +196,12 @@ def _write_contents(
 
     archive.writestr("mimetype", b"application/epub+zip", compress_type=ZIP_STORED)
     archive.writestr("META-INF/container.xml", _CONTAINER)
-    archive.writestr("OEBPS/content.opf", _package(manuscript, lang, colophon=colophon))
+    archive.writestr("OEBPS/content.opf", _package(manuscript, lang, cover=cover, colophon=colophon))
     archive.writestr("OEBPS/nav.xhtml", xhtml(contents, nav, lang, stylesheet=STYLESHEET_PATH, theme=theme))
-    archive.writestr(f"OEBPS/{STYLESHEET_PATH}", _STYLES + ELEMENT_STYLES + THEME_STYLES)
-    archive.writestr(f"OEBPS/{_TITLE_PAGE}", _title_page(manuscript, lang, source_lang, bilingual, theme))
+    archive.writestr(f"OEBPS/{STYLESHEET_PATH}", _STYLES + ELEMENT_STYLES + THEME_STYLES + _COVER_STYLES)
+    archive.writestr(f"OEBPS/{_COVER_PAGE}", cover_page(manuscript, cover, lang, source_lang, bilingual, theme))
+    if cover.image:
+        archive.writestr(f"OEBPS/images/{cover.image_name}", cover.image.data)
     if colophon:
         archive.writestr(f"OEBPS/{_COLOPHON_PAGE}", _colophon_page(manuscript, colophon_date, theme, lang))
     for asset in manuscript.assets:
@@ -206,7 +218,7 @@ def _write_contents(
 def write_epub(
     manuscript: Manuscript, output: Path, *, mode: RenderMode,
     theme: RenderTheme | str = RenderTheme.ACADEMIC_A5,
-    colophon: bool = False, colophon_date: str | None = None,
+    colophon: bool = False, colophon_date: str | None = None, cover: Cover = DEFAULT_COVER,
 ) -> None:
     """Write the entire archive beside its destination before publishing it."""
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -219,7 +231,7 @@ def write_epub(
             with ZipFile(stream, "w", compression=ZIP_DEFLATED) as archive:
                 _write_contents(
                     archive, manuscript, mode == RenderMode.BILINGUAL,
-                    theme=RenderTheme(theme), colophon=colophon, colophon_date=colophon_date,
+                    theme=RenderTheme(theme), cover=cover, colophon=colophon, colophon_date=colophon_date,
                 )
         if temporary.stat().st_size == 0:
             raise RenderError("EPUB export produced an empty archive.")

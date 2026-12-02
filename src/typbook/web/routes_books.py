@@ -72,7 +72,7 @@ def _ingest_options(data):
 
 @router.post("/api/books/ingest")
 async def import_book(request: Request):
-    """Import a PDF, EPUB, or Markdown upload or a local workspace source."""
+    """Import a PDF, EPUB, DOCX or Markdown upload or a local workspace source."""
     state = request.app.state.workbench
     content_type = request.headers.get("content-type", "").split(";", 1)[0].lower()
     try:

@@ -108,7 +108,7 @@ def preview(request: Request, book_id: str, options: PreviewOptions | None = Non
     max_pages = max(1, min(options.max_pages, 6))
     dpi = max(72, min(options.dpi, 220))
     preview_id = uuid4().hex
-    settings = options.render_settings(prefs)
+    settings = options.render_settings(prefs, state.workspace)
     try:
         with TemporaryDirectory(dir=state.work_dir) as scratch:
             scratch = Path(scratch)

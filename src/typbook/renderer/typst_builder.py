@@ -10,6 +10,7 @@ from typbook.domain.tables import TableGrid
 from typbook.renderer.base import RenderTheme
 from typbook.renderer.book_elements import PARALLEL_TEXT_ROLES, asset_filename, verbatim_content
 from typbook.renderer.colophon import edition_colophon
+from typbook.renderer.cover import DEFAULT_COVER, Cover
 from typbook.renderer.endnote_links import (
     EndnoteLink,
     EndnoteLinks,
@@ -232,6 +233,7 @@ def build_typst(
     theme: RenderTheme | str = RenderTheme.ACADEMIC_A5,
     show_toc: bool = False, latin_font: str | None = None,
     recto: bool = False, colophon: bool = False, colophon_date: str | None = None,
+    cover: Cover = DEFAULT_COVER,
 ) -> str:
     theme = RenderTheme(theme)
     title = typst_string(manuscript.title)
@@ -245,6 +247,13 @@ def build_typst(
     font = f"  latin-font: {typst_string(latin_font)},\n" if latin_font is not None else ""
     recto_setting = "  recto: true,\n" if recto else ""
     imprint = _colophon_option(manuscript, colophon_date) if colophon else ""
+    cover_settings = {
+        "cover-style": cover.style, "subtitle": cover.subtitle, "translator": cover.translator,
+        "series-name": cover.series_name, "cover-image": "assets/" + cover.image_name if cover.image else "",
+    }
+    cover_options = "".join(
+        f"  {name}: {typst_string(value)},\n" for name, value in cover_settings.items() if value
+    )
     preamble = (
         f"#import {typst_string(template_name)}: *\n"
         f"#show: book.with(\n  title: {title},\n"
@@ -252,7 +261,7 @@ def build_typst(
         f"  running-title: {typst_string(strip_title_notes(manuscript.title))},\n"
         f"  target-lang: {typst_string(target_lang)}, source-lang: {typst_string(source_lang)},\n"
         f"{original_title}  mode: {typst_string(mode)},\n  theme: {typst_string(theme)},\n"
-        f"{toc}{font}{recto_setting}{imprint})"
+        f"{cover_options}{toc}{font}{recto_setting}{imprint})"
     )
     blocks = [preamble]
     links = build_endnote_links(manuscript)

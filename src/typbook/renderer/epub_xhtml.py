@@ -6,13 +6,15 @@ from collections.abc import Iterator
 from html import escape
 from unicodedata import decimal, normalize
 
+from typbook.domain.languages import publication_labels
 from typbook.domain.models import ParagraphRole
 from typbook.renderer.base import RenderTheme
 from typbook.renderer.book_elements import PARALLEL_TEXT_ROLES, verbatim_content
+from typbook.renderer.cover import Cover
 from typbook.renderer.endnote_links import EndnoteLinks, chapter_flow, has_sectioned_endnotes
 from typbook.renderer.epub_elements import figure, table
 from typbook.renderer.inline import format_inline
-from typbook.renderer.manuscript import Chapter, Note, Passage, strip_title_notes
+from typbook.renderer.manuscript import Chapter, Manuscript, Note, Passage, strip_title_notes
 
 XML_DECLARATION = '<?xml version="1.0" encoding="UTF-8"?>\n'
 STYLESHEET_PATH = "styles/book.css"
@@ -58,6 +60,33 @@ def xhtml(
         f'<head><title>{xml(title)}</title><link rel="stylesheet" href="{stylesheet}"/></head>\n'
         f'<body class="theme-{theme}">\n{body}\n</body>\n</html>\n'
     )
+
+
+def cover_page(
+    manuscript: Manuscript, cover: Cover, lang: str, source_lang: str, bilingual: bool, theme: RenderTheme,
+) -> str:
+    title, book = manuscript.title, manuscript.book
+    body = [f'<section epub:type="cover" class="cover cover-{cover.style}">']
+    if cover.series_name:
+        body.append(f'<p class="cover-series">{xml(cover.series_name)}</p>')
+    body.append(f'<h1>{xml(title)}</h1>')
+    if cover.subtitle:
+        body.append(f'<p class="cover-subtitle">{xml(cover.subtitle)}</p>')
+    if cover.image:
+        body.append(f'<div class="cover-plate"><img src="../images/{cover.image_name}" alt=""/></div>')
+    body.append('<footer>')
+    if book.author:
+        body.append(f'<p class="cover-author">{xml(book.author)}</p>')
+    if cover.translator:
+        name = xml(cover.translator)
+        credit = f"Translated by {name}" if lang == "en" else f"{name}　{'譯' if lang == 'zh-Hant' else '译'}"
+        body.append(f'<p class="cover-translator">{credit}</p>')
+    if bilingual and title != book.title:
+        body.append(
+            f'<p class="bilingual-src" xml:lang="{source_lang}" lang="{source_lang}">{xml(book.title)}</p>'
+        )
+    body.append(f'<p class="cover-imprint">{xml(publication_labels(lang).imprint)}</p></footer></section>')
+    return xhtml(title, "\n".join(body), lang, theme=theme)
 
 
 def _label_key(label: str) -> str:

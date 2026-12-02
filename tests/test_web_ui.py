@@ -121,7 +121,7 @@ def test_web_static_resources_and_cookie_bootstrap(workbench):
     assert "const AUDIT_PAGE_SIZE = 30" in script
     assert ".slice(start, start + AUDIT_PAGE_SIZE)" in script and "加载更多（剩余" in script
     assert "default_book_id" in script and "typbook-theme" in script
-    assert 'accept=".pdf,.epub,.md,.markdown"' in html
+    assert 'accept=".pdf,.epub,.docx,.md,.markdown"' in html
     assert 'epub: "EPUB"' in script and "EPUB 原版电子书" in html
     assert "生成书前目录页" in html
     for theme, label in (

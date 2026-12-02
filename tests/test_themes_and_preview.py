@@ -231,7 +231,8 @@ def test_preview_request_options_override_preferences(preview_client, tmp_path, 
     response = client.post(url, headers=AUTH, json={
         "chapters": [2], "typst_path": str(explicit), "toc": False, "latin_font": "Requested Serif",
         "recto": True, "colophon": True, "allow_partial": False, "font_paths": [str(tmp_path)],
-        "max_pages": 20, "dpi": 400,
+        "max_pages": 20, "dpi": 400, "cover_style": "illustrated", "cover_image": "art.png",
+        "series_name": "River Studies", "translator": "Editorial Team", "subtitle": "Field Atlas",
     })
     assert response.is_success, response.text
     proof = response.json()
@@ -242,6 +243,10 @@ def test_preview_request_options_override_preferences(preview_client, tmp_path, 
     assert options["typst"] == explicit and options["theme"] == "editorial-b5"
     assert options["show_toc"] is False and options["latin_font"] == "Requested Serif"
     assert options["recto"] and options["colophon"] and not options["allow_partial"]
+    assert options["cover_style"] == "illustrated" and options["cover_image"] == tmp_path / "art.png"
+    assert (options["series_name"], options["translator"], options["subtitle"]) == (
+        "River Studies", "Editorial Team", "Field Atlas",
+    )
     assert list(options["font_paths"]) == [str(tmp_path)]
     assert list(options["chapter_seq_indices"]) == [2]
 

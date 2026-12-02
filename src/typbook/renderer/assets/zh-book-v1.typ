@@ -71,6 +71,7 @@
 }
 
 #let book(title: "", author: "", running-title: auto, subtitle: none,
+  cover-style: "classic", translator: none, series-name: none, cover-image: none,
   original-title: none, mode: "monolingual", show-toc: false, latin-font: none,
   recto: false, colophon: none, theme: "academic-a5", target-lang: "zh-Hans", source-lang: "en", body) = {
   let traditional = target-lang == "zh-Hant"
@@ -121,23 +122,54 @@
   show footnote.entry: set par(first-line-indent: 0pt)
 
   // Front matter is unnumbered. The first chapter starts its own page sequence.
-  page(header: none, footer: none, align(center, {
+  let imprint = if english { [Typeset with Typbook] } else if traditional { [繁體排版 · Typbook] }
+    else { [中文排版 · Typbook] }
+  let credit = if translator != none {
+    if english { [Translated by #translator] } else if traditional { [#translator　譯] }
+    else { [#translator　译] }
+  }
+  let source-title = if original-title != none {
+    text(size: 9.5pt, ..original-locale, fill: luma(95), original-title)
+  }
+  let plate(height) = align(center, block(width: 90%, inset: 4mm, stroke: 0.4pt + luma(185),
+    image(cover-image, width: 100%, height: height, fit: "contain")))
+  let accent = rgb("#a53e30")
+  let front = if cover-style == "classic" { align(center, {
     set par(first-line-indent: 0pt, justify: false)
     v(0.35fr)
+    if series-name != none { block(below: 1em, text(size: 10pt, series-name)) }
     block(text(font: sans, size: 28pt, weight: "bold", title))
     block(above: 1.2em, below: 1.15em, line(length: 36%, stroke: 0.5pt + luma(120)))
     if subtitle != none { block(text(size: 15pt, fill: luma(55), subtitle)) }
     if author != "" { block(above: 1.15em, text(size: 12pt, author)) }
+    if credit != none { block(text(size: 10pt, credit)) }
+    if cover-image != none { v(5mm); plate(42mm) }
     v(1fr)
-    if original-title != none {
-      block(below: 0.7em, text(size: 9.5pt, ..original-locale,
-        fill: luma(95), original-title))
-    }
-    let imprint = if english { [Typeset with Typbook] } else if traditional { [繁體排版 · Typbook] }
-      else { [中文排版 · Typbook] }
+    if source-title != none { block(below: 0.7em, source-title) }
     block(text(size: 8pt, fill: luma(115), imprint))
     v(0.12fr)
-  }))
+  }) } else {
+    set par(first-line-indent: 0pt, justify: false)
+    let illustrated = cover-style == "illustrated" and cover-image != none
+    let rule() = line(length: 100%, stroke: 0.4pt + luma(160))
+    block(width: 100%, height: if illustrated { 1mm } else { 3mm }, fill: accent)
+    if series-name != none { block(above: 2mm, text(font: sans, size: 10pt, series-name)) }
+    v(if illustrated { 0.18fr } else { 0.65fr })
+    block(text(font: sans, size: if illustrated { 25pt } else { 29pt }, weight: "bold", title))
+    if subtitle != none { rule(); block(text(size: 14pt, fill: luma(70), subtitle)) }
+    if cover-image != none {
+      v(0.2fr)
+      plate(if illustrated { 56mm } else { 40mm })
+    }
+    v(1fr)
+    rule()
+    grid(columns: (1fr, 1fr), column-gutter: 1em,
+      text(size: 11pt, author), align(right, text(size: 10pt, credit)))
+    if source-title != none { block(above: 2mm, source-title) }
+    v(3mm)
+    block(text(font: sans, size: 8pt, fill: luma(95), imprint))
+  }
+  page(header: none, footer: none, front)
   if colophon != none {
     page(header: none, footer: none, numbering: none, colophon-page(colophon, sans: sans))
   }

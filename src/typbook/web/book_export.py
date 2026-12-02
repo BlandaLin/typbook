@@ -11,11 +11,11 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, PositiveInt
 
 from typbook.domain.errors import RenderError
-from typbook.renderer.base import RenderFormat, RenderMode, RenderTheme
+from typbook.renderer.base import CoverStyle, RenderFormat, RenderMode, RenderTheme
 from typbook.renderer.typst_renderer import TypstRenderer
 from typbook.storage.db import connect
 from typbook.storage.repository import BookRepository
-from typbook.web.book_catalog import find_book
+from typbook.web.book_catalog import find_book, workspace_path
 
 router = APIRouter()
 MEDIA_TYPES = {
@@ -36,10 +36,18 @@ class LayoutOptions(BaseModel):
     allow_partial: bool | None = None
     typst_path: str | None = None
     font_paths: list[str] | None = None
+    cover_style: CoverStyle = CoverStyle.CLASSIC
+    subtitle: str = ""
+    translator: str = ""
+    series_name: str = ""
+    cover_image: str | None = None
 
-    def render_settings(self, prefs):
+    def render_settings(self, prefs, workspace):
         return {
             "mode": self.mode, "theme": self.theme or prefs["theme"],
+            "cover_style": self.cover_style, "subtitle": self.subtitle, "translator": self.translator,
+            "series_name": self.series_name,
+            "cover_image": workspace_path(workspace, Path(self.cover_image)) if self.cover_image else None,
             "allow_partial": prefs["allow_partial"] if self.allow_partial is None
             else self.allow_partial,
             "font_paths": prefs["font_paths"] if self.font_paths is None else self.font_paths,
@@ -93,7 +101,7 @@ def render(request: Request, book_id: str, options: RenderOptions | None = None)
                     chapter_seq_indices=options.chapters,
                     typst=(options.typst_path if options.typst_path is not None
                            else prefs["typst_path"]) or None,
-                    **options.render_settings(prefs),
+                    **options.render_settings(prefs, state.workspace),
                 )
             output, media_type = _downloadable(result.output_path, options.format)
             export = Export(state.work_dir / export_id, output.name, media_type)

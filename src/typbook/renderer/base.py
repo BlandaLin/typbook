@@ -30,6 +30,12 @@ class RenderTheme(StrEnum):
     BILINGUAL_SPREAD = "bilingual-spread"
 
 
+class CoverStyle(StrEnum):
+    CLASSIC = "classic"
+    SWISS = "swiss"
+    ILLUSTRATED = "illustrated"
+
+
 @dataclass(frozen=True)
 class RenderResult:
     output_path: Path
@@ -51,6 +57,8 @@ class BookRenderer(Protocol):
         chapter_seq_indices: Collection[int] | None = None,
         show_toc: bool = False, latin_font: str | None = None,
         recto: bool = False, colophon: bool = False, colophon_date: str | None = None,
+        cover_style: CoverStyle | str = CoverStyle.CLASSIC, subtitle: str = "",
+        translator: str = "", series_name: str = "", cover_image: str | Path | None = None,
     ) -> RenderResult:
         """Export the selected book in chapter order and report render diagnostics."""
         ...

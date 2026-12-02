@@ -8,8 +8,16 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from typbook.domain.errors import RenderError
-from typbook.renderer.base import BookRenderer, RenderFormat, RenderMode, RenderResult, RenderTheme
+from typbook.renderer.base import (
+    BookRenderer,
+    CoverStyle,
+    RenderFormat,
+    RenderMode,
+    RenderResult,
+    RenderTheme,
+)
 from typbook.renderer.book_elements import asset_filename
+from typbook.renderer.cover import DEFAULT_COVER, Cover
 from typbook.renderer.epub_renderer import write_epub
 from typbook.renderer.manuscript import Manuscript, read_manuscript
 from typbook.renderer.markdown_renderer import build_markdown
@@ -61,8 +69,21 @@ def _template_path(source: Path, output: Path, bundled: bytes) -> Path:
     raise RenderError(f"Both template paths in {source.parent} are occupied.")
 
 
-def _asset_outputs(manuscript: Manuscript, parent: Path) -> dict[Path, bytes]:
-    return {parent / "assets" / asset_filename(asset): asset.data for asset in manuscript.assets}
+def _asset_outputs(
+    manuscript: Manuscript, parent: Path, cover_input: Path | None, cover: Cover = DEFAULT_COVER,
+) -> dict[Path, bytes]:
+    directory = parent / "assets"
+    assets = {directory / asset_filename(asset): asset.data for asset in manuscript.assets}
+    if cover.image:
+        assets[directory / cover.image_name] = cover.image.data
+    root = parent.resolve()
+    for path, data in assets.items():
+        destination = path.resolve()
+        if not destination.is_relative_to(root):
+            raise RenderError("Exported images must stay inside the output directory.")
+        if destination == cover_input and destination.read_bytes() != data:
+            raise RenderError("Exported image would overwrite the input cover.")
+    return assets
 
 
 def _write_assets(assets: dict[Path, bytes]) -> None:
@@ -83,6 +104,8 @@ class TypstRenderer(BookRenderer):
         chapter_seq_indices: Collection[int] | None = None,
         show_toc: bool = False, latin_font: str | None = None,
         recto: bool = False, colophon: bool = False, colophon_date: str | None = None,
+        cover_style: CoverStyle | str = CoverStyle.CLASSIC, subtitle: str = "",
+        translator: str = "", series_name: str = "", cover_image: str | Path | None = None,
     ) -> RenderResult:
         format, mode, theme = RenderFormat(format), RenderMode(mode), RenderTheme(theme)
         if mode == RenderMode.SOURCE and format != RenderFormat.MARKDOWN:
@@ -102,14 +125,21 @@ class TypstRenderer(BookRenderer):
         warnings: tuple[str, ...] = ()
         database = repository.database_path
         original = manuscript.book.source_path
+        cover = Cover.from_options(cover_style, subtitle, translator, series_name, cover_image, book_id)
+        cover_input = Path(cover_image).resolve() if cover_image is not None else None
+        if cover_input is not None:
+            reserved = [output, output.with_suffix(".typ")] if pdf else [output]
+            if cover_input in {path.resolve() for path in reserved}:
+                raise RenderError("Output would overwrite the cover image.")
 
         if format == RenderFormat.EPUB:
             _validate_paths([output], database, original)
             write_epub(
-                manuscript, output, mode=mode, theme=theme, colophon=colophon, colophon_date=colophon_date,
+                manuscript, output, mode=mode, theme=theme, cover=cover,
+                colophon=colophon, colophon_date=colophon_date,
             )
         elif format == RenderFormat.MARKDOWN:
-            assets = _asset_outputs(manuscript, output.parent)
+            assets = _asset_outputs(manuscript, output.parent, cover_input)
             _validate_paths([output, *assets], database, original)
             content = build_markdown(manuscript, mode=mode)
             output.parent.mkdir(parents=True, exist_ok=True)
@@ -119,11 +149,11 @@ class TypstRenderer(BookRenderer):
             source = output.with_suffix(".typ") if pdf else output
             bundled = files("typbook.renderer").joinpath("assets", TEMPLATE_NAME).read_bytes()
             template = _template_path(source, output, bundled)
-            assets = _asset_outputs(manuscript, source.parent)
+            assets = _asset_outputs(manuscript, source.parent, cover_input, cover)
             _validate_paths([source, template, *assets] + ([output] if pdf else []), database, original)
             content = build_typst(
                 manuscript, mode=mode, theme=theme, template_name=template.name,
-                show_toc=show_toc, latin_font=latin_font,
+                show_toc=show_toc, latin_font=latin_font, cover=cover,
                 recto=recto, colophon=colophon, colophon_date=colophon_date,
             )
             output.parent.mkdir(parents=True, exist_ok=True)

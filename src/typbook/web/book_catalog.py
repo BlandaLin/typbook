@@ -14,6 +14,7 @@ from typbook.domain.headings import is_reference_heading
 from typbook.domain.languages import language_key
 from typbook.domain.models import ParagraphRole, ParagraphStatus
 from typbook.storage.db import connect
+from typbook.storage.health import workspace_databases as _databases
 from typbook.storage.repository import BookRepository
 
 ASSET_ROLES = {
@@ -45,17 +46,6 @@ def workspace_path(workspace: Path, path: Path) -> Path:
     if not resolved.is_relative_to(workspace):
         raise HTTPException(400, "Path must stay within the workspace")
     return resolved
-
-
-def _databases(workspace):
-    for directory in (workspace / ".typbook" / "books", workspace):
-        # These two directories are the entire discovery scope. Reject links into other trees.
-        for candidate in sorted(directory.glob("*.db")):
-            try:
-                if candidate.resolve() == candidate and candidate.is_file():
-                    yield candidate
-            except (OSError, RuntimeError):
-                continue
 
 
 def _fingerprint(path):

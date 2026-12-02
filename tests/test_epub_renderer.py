@@ -103,7 +103,7 @@ def test_epub_container_package_and_navigation(repo, epub_book, tmp_path):
     spine = [item.get("idref") for item in package.findall("./opf:spine/opf:itemref", NS)]
     links = [link.get("href") for link in nav.findall("./x:ol/x:li/x:a", NS)]
     assert links == [manifest[item].get("href") for item in spine]
-    assert links == ["text/titlepage.xhtml", "text/ch001.xhtml", "text/ch002.xhtml"]
+    assert links == ["text/cover.xhtml", "text/ch001.xhtml", "text/ch002.xhtml"]
     for name, doc in docs.items():
         if name.endswith(".xhtml"):
             assert doc.tag == f"{{{XHTML}}}html"

@@ -161,6 +161,8 @@ async function selectBook(id) {
     $("tmReuseExact").checked = false;
     $("newSeriesForm").classList.add("hidden");
     $("newSeriesName").value = "";
+    $("optCoverStyle").value = "classic";
+    for (const id of ["optSubtitle", "optTranslator", "optSeriesName", "optCoverImage"]) $(id).value = "";
   }
   state.bookId = id;
   state.book = state.books.find(book => book.id === id);
@@ -276,11 +278,11 @@ function renderBook(book) {
   $("colophonLabel").textContent = labels ? `附《${labels.colophon_title}》` : "附译本版权页";
   $("s1SourceBadge").textContent = ({
     native_pdf: "NATIVE PDF", scanned_pdf: "SCANNED PDF", ocr: "SCANNED PDF",
-    markdown: "MARKDOWN", epub: "EPUB",
+    markdown: "MARKDOWN", epub: "EPUB", docx: "DOCX",
   })[source] || "—";
   $("s1BookTitle").textContent = book?.title || "打开底本";
   $("s1BookMeta").textContent = book ? [book.author, book.page_count && `${book.page_count} 页`].filter(Boolean).join(" · ")
-    : "上传 PDF、EPUB 原版电子书或 Markdown，或在上方选择已有书目。";
+    : "上传 PDF、EPUB 原版电子书、DOCX 或 Markdown，或在上方选择已有书目。";
   $("editBookBtn").classList.toggle("hidden", !book);
   const scanned = source === "scanned_pdf" || source === "ocr";
   $("s1OcrNotice").classList.toggle("hidden", !scanned);
@@ -1260,6 +1262,11 @@ function renderProof() {
 const renderMode = () => state.fmt === "pdf-bi" ? "bilingual"
   : state.fmt === "pdf-mono" ? "monolingual" : $("optRenderMode").value;
 const layoutTheme = () => $("optTheme").value;
+const coverLayout = () => ({
+  cover_style: $("optCoverStyle").value, subtitle: $("optSubtitle").value,
+  translator: $("optTranslator").value, series_name: $("optSeriesName").value,
+  cover_image: $("optCoverImage").value.trim() || null,
+});
 const typstLayout = () => ({
   toc: $("optToc").checked, latin_font: $("optLatinFont").value, recto: $("optRecto").checked,
 });
@@ -1373,7 +1380,7 @@ function refreshBookPreview(defer = false) {
   const chapter = specimenChapter();
   const colophon = $("optColophon").checked;
   const body = {
-    theme: layoutTheme(), mode: renderMode(), ...typstLayout(),
+    theme: layoutTheme(), mode: renderMode(), ...typstLayout(), ...coverLayout(),
     colophon, allow_partial: true, max_pages: colophon ? 5 : 3,
   };
   if (chapter && !chapter.skipped) body.chapters = [chapter.seq_index];
@@ -1410,6 +1417,7 @@ function renderFormats() {
   const pdf = state.fmt.startsWith("pdf");
   const typst = pdf || state.fmt === "typst";
   $("renderModeOption").hidden = pdf;
+  $("coverOptions").hidden = state.fmt === "markdown";
   $("typstOptions").classList.toggle("hidden", !typst);
   $("colophonOptions").classList.toggle("hidden", !typst && state.fmt !== "epub");
   $("typstStatus").classList.toggle("hidden", !pdf);
@@ -1449,7 +1457,7 @@ async function exportBook() {
   if (body.format === "pdf" || body.format === "typst") {
     Object.assign(body, typstLayout());
   }
-  if (body.format !== "markdown") body.colophon = $("optColophon").checked;
+  if (body.format !== "markdown") Object.assign(body, coverLayout(), {colophon: $("optColophon").checked});
   if ($("optSelected").checked) body.chapters = checkedChapters();
   state.exportRunning = true;
   updateExportControls();
@@ -1552,6 +1560,51 @@ function chooseOCR(style) {
   $("forgetOcrKey").checked = false;
 }
 
+function doctorRows(report) {
+  const states = {ok: "正常", missing: "缺失", unavailable: "未能检测", error: "检查失败",
+    attention: "需要检查", unexpected_schema: "库结构不匹配", unsupported: "版本过低"};
+  const {python, packages, typst, fonts, memory, workspace} = report;
+  const rows = [["Python", `${python.version} · ${states[python.status]}`]];
+  for (const [kind, items] of Object.entries(packages)) {
+    const missing = Object.keys(items).filter(name => items[name].status !== "ok");
+    rows.push([kind === "core" ? "核心依赖" : "工作台依赖", missing.length
+      ? `请检查 ${missing.join("、")}` : `${Object.keys(items).length} 项就绪`]);
+  }
+  const missingFonts = Object.entries(fonts.families).filter(([, names]) => !names.length);
+  rows.push(["Typst", typst.version || states[typst.status]],
+    ["中文字体", missingFonts.length ? `缺少 ${missingFonts.map(([name]) => name).join("、")}` : states[fonts.status]],
+    ["API 环境变量", Object.entries(report.api_keys).map(([name, status]) =>
+      `${name.replace(/_API_KEY$/, "")} ${status}`).join(" · ")],
+    ["共享记忆库", memory.status === "missing" ? "尚未创建" : states[memory.status]],
+    ["工作区", `${workspace.database_count} 个库 · ${workspace.book_count} 本书 · ${states[workspace.status]}`]);
+  for (const item of workspace.databases.filter(db => db.status !== "ok")) {
+    rows.push([item.path, states[item.status]]);
+  }
+  return rows;
+}
+
+async function refreshDoctor() {
+  const button = $("refreshDoctorBtn"), status = $("doctorStatus");
+  if (button.disabled) return;
+  button.disabled = true;
+  status.textContent = "正在检查本机环境…";
+  try {
+    const rows = doctorRows(await api("/doctor"));
+    const list = document.createElement("dl");
+    for (const [name, detail] of rows) {
+      const term = document.createElement("dt"), value = document.createElement("dd");
+      term.textContent = name;
+      value.textContent = detail;
+      list.append(term, value);
+    }
+    status.replaceChildren(list);
+  } catch (error) {
+    status.textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+}
+
 let settingsTrigger;
 function closeSettings() {
   $("settingsModal").classList.add("hidden");
@@ -1592,6 +1645,7 @@ async function openSettings(message = "", focus = "closeSettingsBtn") {
   void dialog.offsetWidth;
   dialog.classList.add("modal-enter");
   $(focus).focus();
+  refreshDoctor();
 }
 
 async function saveSettings() {
@@ -1856,6 +1910,7 @@ function bindActions() {
     });
   }
   for (const id of ["optRenderMode", "optRecto", "optColophon"]) handle(id, "change", updateSpecimen);
+  handle("coverOptions", "change", updateSpecimen);
   handle("optSelected", "change", updateExportControls);
   handle("exportBookBtn", "click", exportBook);
   all("[data-preview-mode]").forEach(button => button.addEventListener("click", () => {
@@ -1873,6 +1928,7 @@ function bindActions() {
     ? openSettings("请填写当前服务商的 API 密钥并保存。", "cfgApiKey") : openSettings());
   handle("configureTypstBtn", "click", () => openSettings("填入 Typst 可执行文件路径，再保存配置。", "cfgTypst"));
   handle("closeSettingsBtn", "click", closeSettings);
+  handle("refreshDoctorBtn", "click", refreshDoctor);
   handle("settingsModal", "click", event => { if (event.target === $("settingsModal")) closeSettings(); });
   handle("settingsDialog", "keydown", event => {
     if (event.key === "Escape") closeSettings();

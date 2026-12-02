@@ -71,12 +71,13 @@ def _image_alt(text: str) -> str:
 
 
 class _ChapterMarkdown:
-    def __init__(self, chapter_index: int, mode: str):
+    def __init__(self, chapter_index: int, mode: str, endnotes: tuple[Note, ...]):
         self.index = chapter_index
         self.mode = mode
         self.source_only = mode == "source"
         self.plain = partial(_plain, source_only=self.source_only)
         self.definitions = []
+        self.endnotes = {note.label: note for note in endnotes if note.label}
 
     def _note_marker(self, note: Note, kind: str = "fn") -> str:
         return f"[^c{self.index}-{kind}{note.ordinal}]"
@@ -87,17 +88,32 @@ class _ChapterMarkdown:
 
     def footnote(self, note: Note) -> str:
         marker = self._note_marker(note)
-        text = (
-            self.plain(note.labeled_text.source) if self.source_only
-            else _note_copy(note.text, self.mode)
-        )
+        if self.source_only and _NOTE_DEFINITION.fullmatch(note.printed_prefix):
+            marker = note.printed_prefix.removesuffix(":")
+            text = self.plain(note.text.source)
+        else:
+            text = self.plain(note.labeled_text.source) if self.source_only else _note_copy(note.text, self.mode)
         self.definitions.append(_definition(marker, text))
         return marker
 
     def _marker(self, ref: Reference) -> str:
         if ref.note:
             return self.footnote(ref.note)
+        if self.source_only and (endnote := self.endnotes.get(ref.label)):
+            return self._note_marker(endnote, "en")
         return self.plain(f"[{ref.label}]") if self.source_only else _mark(ref.label)
+
+    def _translated(self, passage: Passage) -> str:
+        unplaced = list(passage.references)
+
+        def marker(match: re.Match) -> str:
+            for index, ref in enumerate(unplaced):
+                if ref.label == match[1]:
+                    return self._marker(unplaced.pop(index))
+            return match[0]
+
+        text = INLINE_NOTE.sub(marker, _plain(passage.text.target))
+        return text + "".join(map(self._marker, unplaced))
 
     def paragraph(self, passage: Passage) -> str:
         if passage.role == ParagraphRole.DIVIDER:
@@ -126,7 +142,7 @@ class _ChapterMarkdown:
         if self.source_only or passage.text.source == passage.text.target:
             target = passage.marked_source(self.plain, self._marker)
         else:
-            target = _plain(passage.text.target) + "".join(map(self._marker, passage.references))
+            target = self._translated(passage)
             if self.mode == "bilingual":
                 source = passage.marked_source(_plain, lambda ref: _mark(ref.label))
 
@@ -166,7 +182,7 @@ def build_markdown(manuscript: Manuscript, *, mode: str = "monolingual") -> str:
         if manuscript.book.author:
             blocks.append(_plain(manuscript.book.author))
     for index, chapter in enumerate(manuscript.chapters, 1):
-        renderer = _ChapterMarkdown(index, mode)
+        renderer = _ChapterMarkdown(index, mode, chapter.endnotes)
         blocks.append(renderer.paragraph(chapter.title))
         bibliography = _bibliography_heading(chapter.title)
         for passage in chapter.paragraphs:

@@ -54,7 +54,7 @@ def _books_need_rebuild(schema: str) -> bool:
     if not schema:
         return False
     allowed = re.search(r"\bCHECK\s*\(\s*source_type\s+IN\s*\(([^()]*)\)", schema, re.IGNORECASE)
-    return allowed is None or f"'{SourceType.EPUB}'" not in allowed[1]
+    return allowed is None or any(f"'{kind}'" not in allowed[1] for kind in SourceType)
 
 
 def _paragraphs_need_rebuild(schema: str) -> bool:

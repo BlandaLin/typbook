@@ -13,6 +13,7 @@ from pydantic import AliasChoices, Field
 from typbook.domain.errors import ScanOnlyPdfError, TypbookError
 from typbook.domain.languages import language_key
 from typbook.domain.models import BookRecord, SourceType
+from typbook.parser.docx_parser import DocxBookParser
 from typbook.parser.epub_parser import EpubBookParser
 from typbook.parser.markdown_parser import MarkdownBookParser
 from typbook.parser.pymupdf_parser import PyMuPDFBookParser
@@ -21,7 +22,7 @@ from typbook.storage.repository import BookRepository
 from typbook.web.book_catalog import auto_skipped_chapters, workspace_path
 from typbook.web.import_languages import ImportLanguages
 
-SOURCE_SUFFIXES = {".pdf", ".epub", ".md", ".markdown"}
+SOURCE_SUFFIXES = {".pdf", ".epub", ".docx", ".md", ".markdown"}
 
 
 class IngestOptions(ImportLanguages):
@@ -34,7 +35,7 @@ class IngestOptions(ImportLanguages):
 def _source_suffix(source):
     suffix = source.suffix.lower()
     if suffix not in SOURCE_SUFFIXES:
-        raise HTTPException(400, "Select a PDF, EPUB, or UTF-8 Markdown file")
+        raise HTTPException(400, "Select a PDF, EPUB, DOCX or UTF-8 Markdown file")
     return suffix
 
 
@@ -83,8 +84,9 @@ def _parse(source, options, asset_root):
         "target_lang": options.target_language,
         "allow_low_text": options.allow_low_text,
     }
-    if suffix == ".epub":
-        parsed = EpubBookParser().parse(source, source_lang=options.source_language, **args)
+    if suffix in {".epub", ".docx"}:
+        parser = EpubBookParser() if suffix == ".epub" else DocxBookParser()
+        parsed = parser.parse(source, source_lang=options.source_language, **args)
         return parsed.book, parsed, None
     source_lang = options.source_language or "en"
     if suffix != ".pdf":

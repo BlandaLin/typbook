@@ -66,7 +66,8 @@ class Passage:
         start = 0
         for ref in self.references:
             parts.extend((escape(self.text.source[start:ref.offset]), marker(ref)))
-            start = ref.offset
+            inline = INLINE_NOTE.match(self.text.source, ref.offset)
+            start = inline.end() if inline and inline[1] == ref.label else ref.offset
         parts.append(escape(self.text.source[start:]))
         return "".join(parts)
 
@@ -95,13 +96,13 @@ class Manuscript:
 # Both bracketed and unbracketed markers occur in the text layer; the translated
 # paragraph can retain the marker, change its punctuation, or omit it entirely.
 _NOTE_PREFIX = re.compile(
-    r"^\s*(?:\[\^([0-9]{1,3}|[*†‡§])\]:|[\[【(（](\d+|[*†‡§])[\]】)）]"
+    r"^\s*(?:\[\^([0-9]{1,10}|[*†‡§])\]:|[\[【(（](\d+|[*†‡§])[\]】)）]"
     r"|(\d+|[*†‡§])(?:[.)）、．:：]|\s))\s*"
 )
 _TRANSLATOR_NOTE = re.compile(
     r"^(?:[【\[(（]?[译譯](?:者)?[注註]|translator[’']?s?\s+note\b)", re.IGNORECASE
 )
-INLINE_NOTE = re.compile(r"\[\^([0-9]{1,3}|[*†‡§])\]")
+INLINE_NOTE = re.compile(r"\[\^([0-9]{1,10}|[*†‡§])\]")
 _CHAPTER_NUMBER = re.compile(
     r"^\W*(?:chapter\s+([0-9]+|[ivxlcdm]+)\b|第\s*([0-9零〇一二两三四五六七八九十百千]+)\s*章)"
 )
@@ -153,9 +154,9 @@ def _reference_keys(row: ParagraphRecord, *, preserve_inline: bool = False):
         if not label or not isinstance(label, str) or (page is not None and not isinstance(page, int)):
             continue
         if isinstance(offset, int) and 0 <= offset <= len(row.source_text):
-            # The text already contains this anchor. Keep its printed note at its IR position.
+            # Legacy printed markers keep their detached notes. Explicit inline anchors are replaced.
             marker = INLINE_NOTE.match(row.source_text, offset)
-            if marker and marker[1] == label and not preserve_inline:
+            if marker and marker[1] == label and not (preserve_inline or ref.get("inline")):
                 continue
             if preserve_inline:
                 indexed.add((label, offset))

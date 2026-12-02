@@ -33,7 +33,7 @@ def _unsafe(path: str) -> bool:
     )
 
 
-def resolve_href(base: str, href: str) -> tuple[str, str] | None:
+def resolve_href(base: str, href: str, kind: str = "EPUB") -> tuple[str, str] | None:
     """Resolve relative URL paths, including parent links that stay inside the archive."""
     try:
         if _unsafe(href):
@@ -50,56 +50,57 @@ def resolve_href(base: str, href: str) -> tuple[str, str] | None:
         if resolved in {"", ".", ".."} or resolved.startswith("../") or _unsafe(resolved):
             raise ValueError
     except ValueError as exc:
-        raise TypbookError(f"Unsafe EPUB path: {href!r}") from exc
+        raise TypbookError(f"Unsafe {kind} path: {href!r}") from exc
     return resolved, unquote(parts.fragment)
 
 
 class Archive:
-    def __init__(self, archive: ZipFile):
+    def __init__(self, archive: ZipFile, kind: str = "EPUB"):
         self.archive = archive
+        self.kind = kind
         self.entries = {}
         self.bytes_read = 0
         for entry in archive.infolist():
             name = entry.orig_filename
             if _unsafe(name) or ".." in name.split("/"):
-                raise TypbookError(f"Unsafe EPUB ZIP member: {name!r}")
+                raise TypbookError(f"Unsafe {kind} ZIP member: {name!r}")
             if not entry.is_dir():
                 path = posixpath.normpath(name)
                 if path in self.entries:
-                    raise TypbookError(f"Duplicate EPUB ZIP member: {path!r}")
+                    raise TypbookError(f"Duplicate {kind} ZIP member: {path!r}")
                 self.entries[path] = entry
 
     def read(self, path: str, limit: int = MAX_ENTRY_BYTES) -> bytes:
         entry = self.entries.get(path)
         if entry is None:
-            raise TypbookError(f"Missing EPUB resource: {path!r}")
+            raise TypbookError(f"Missing {self.kind} resource: {path!r}")
         if entry.file_size > limit:
-            raise TypbookError(f"EPUB resource exceeds the size limit: {path!r}")
+            raise TypbookError(f"{self.kind} resource exceeds the size limit: {path!r}")
         if self.bytes_read + entry.file_size > MAX_READ_BYTES:
-            raise TypbookError("EPUB resources exceed the total size limit")
+            raise TypbookError(f"{self.kind} resources exceed the total size limit")
         if entry.flag_bits & 1:
-            raise TypbookError(f"Encrypted EPUB ZIP resource is unsupported: {path!r}")
+            raise TypbookError(f"Encrypted {self.kind} ZIP resource is unsupported: {path!r}")
         if entry.compress_type not in {ZIP_STORED, ZIP_DEFLATED}:
-            raise TypbookError(f"Unsupported EPUB ZIP compression: {path!r}")
+            raise TypbookError(f"Unsupported {self.kind} ZIP compression: {path!r}")
         try:
             with self.archive.open(entry) as stream:
                 data = stream.read(min(limit, entry.file_size) + 1)
         except (BadZipFile, DeflateError, OSError, RuntimeError, NotImplementedError) as exc:
-            raise TypbookError(f"Cannot read EPUB resource: {path!r}") from exc
+            raise TypbookError(f"Cannot read {self.kind} resource: {path!r}") from exc
         if len(data) != entry.file_size:
-            raise TypbookError(f"Invalid EPUB resource size: {path!r}")
+            raise TypbookError(f"Invalid {self.kind} resource size: {path!r}")
         self.bytes_read += len(data)
         return data
 
-    def xml(self, path: str) -> ET.Element:
-        data = self.read(path, MAX_XML_BYTES)
+    def xml(self, path: str, limit: int = MAX_XML_BYTES) -> ET.Element:
+        data = self.read(path, limit)
         # EPUB 2 NCX can name an external DTD; ElementTree does not fetch it.
         if b"<!ENTITY" in data.replace(b"\x00", b"").upper():
-            raise TypbookError(f"XML entity declarations are unsupported in EPUB: {path!r}")
+            raise TypbookError(f"XML entity declarations are unsupported in {self.kind}: {path!r}")
         try:
             return ET.fromstring(data)
         except (ET.ParseError, LookupError, ValueError) as exc:
-            raise TypbookError(f"Invalid EPUB XML: {path!r}") from exc
+            raise TypbookError(f"Invalid {self.kind} XML: {path!r}") from exc
 
     def html(self, path: str) -> str:
         data = self.read(path)

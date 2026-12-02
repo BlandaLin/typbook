@@ -46,6 +46,7 @@ class SourceType(StrEnum):
     OCR = "ocr"
     MARKDOWN = "markdown"
     EPUB = "epub"
+    DOCX = "docx"
 
 
 class OCRPageStatus(StrEnum):

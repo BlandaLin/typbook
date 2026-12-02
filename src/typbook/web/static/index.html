@@ -86,7 +86,7 @@
                 <span id="s1SourceBadge" class="text-[var(--foreground)] font-semibold">—</span>
               </div>
               <h1 id="s1BookTitle" class="proof-serif text-lg font-bold leading-snug pt-1">打开底本</h1>
-              <p id="s1BookMeta" class="text-xs text-[var(--muted-foreground)]">上传 PDF、EPUB 原版电子书或 Markdown，或在上方选择已有书目。</p>
+              <p id="s1BookMeta" class="text-xs text-[var(--muted-foreground)]">上传 PDF、EPUB 原版电子书、DOCX 或 Markdown，或在上方选择已有书目。</p>
               <button id="editBookBtn" type="button" class="utility-button hidden" aria-expanded="false" aria-controls="bookMetadataForm">编辑书名与作者</button>
               <form id="bookMetadataForm" class="space-y-2.5 text-xs hidden">
                 <label class="block">书名<input id="bookTitleInput" class="field" required maxlength="500" /></label>
@@ -122,7 +122,7 @@
             <div id="assetBadges" class="asset-badges" aria-label="保全资产"></div>
             <div class="grid grid-cols-2 gap-2 text-xs">
               <label>底本语种<select id="importSourceLang" class="field">
-                <option value="">自动（EPUB 元数据）</option>
+                <option value="">自动（EPUB / DOCX 元数据）</option>
                 <option value="en">英语</option><option value="fr">法语</option>
                 <option value="de">德语</option><option value="ru">俄语</option>
                 <option value="ja">日语</option><option value="zh">中文</option>
@@ -134,9 +134,9 @@
               </select></label>
             </div>
             <div id="uploadZone" class="grid text-xs">
-              <input id="uploadFile" type="file" accept=".pdf,.epub,.md,.markdown" hidden />
+              <input id="uploadFile" type="file" accept=".pdf,.epub,.docx,.md,.markdown" hidden />
               <button id="uploadBtn" class="py-2 px-3 border border-[var(--border)] bg-[var(--background)] hover:border-[var(--foreground)] font-medium cursor-pointer transition-colors">
-                选择或拖入底本（PDF、EPUB、Markdown）
+                选择或拖入底本（PDF、EPUB、DOCX、Markdown）
               </button>
             </div>
             <form id="localIngest" class="inline-form text-xs">
@@ -512,6 +512,22 @@
                   <span id="fontStatus" class="font-mono text-[var(--muted-foreground)]"></span>
                 </div>
               </div>
+              <details id="coverOptions">
+                <summary class="cursor-pointer">出版封面</summary>
+                <div class="space-y-2.5 mt-2">
+                  <label class="specimen-field"><span>封面样式</span>
+                    <select id="optCoverStyle" class="field">
+                      <option value="classic">经典学术</option>
+                      <option value="swiss">瑞士网格</option>
+                      <option value="illustrated">图文封面</option>
+                    </select>
+                  </label>
+                  <label class="specimen-field">副标题<input id="optSubtitle" class="field" /></label>
+                  <label class="specimen-field">译者<input id="optTranslator" class="field" /></label>
+                  <label class="specimen-field">丛书名<input id="optSeriesName" class="field" /></label>
+                  <label class="specimen-field">封面图<input id="optCoverImage" class="field" placeholder="工作区内的图片路径" /></label>
+                </div>
+              </details>
               <div id="colophonOptions">
                 <label class="flex items-center gap-2 cursor-pointer">
                   <input id="optColophon" type="checkbox" class="accent-[var(--primary)]" />
@@ -675,6 +691,14 @@
           <label class="space-y-1"><span class="config-label">TYPST</span><input id="cfgTypst" class="field" placeholder="留空以自动探测 PATH" /></label>
           <label class="space-y-1"><span class="config-label">FONT PATHS</span><textarea id="cfgFonts" class="field" rows="2" placeholder="每行一个目录"></textarea></label>
         </div>
+
+        <section class="doctor-card" aria-labelledby="doctorHeading">
+          <div class="flex items-center justify-between">
+            <h2 id="doctorHeading" class="font-semibold">环境体检</h2>
+            <button id="refreshDoctorBtn" type="button" class="utility-button">刷新体检</button>
+          </div>
+          <div id="doctorStatus" role="status" aria-live="polite"></div>
+        </section>
       </div>
 
       <div class="settings-footer px-5 py-3 border-t border-[var(--border)] bg-[var(--background)] flex justify-end">

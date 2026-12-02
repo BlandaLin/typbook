@@ -27,16 +27,18 @@ from typbook.cli.common import (
     page_range,
     print_unpriced_models,
 )
+from typbook.cli.doctor import print_report
 from typbook.cli.estimate import estimate
 from typbook.cli.glossary import app as glossary_app
 from typbook.cli.memory import app as memory_app
 from typbook.cli.ocr import ocr
 from typbook.cli.translation import translate
 from typbook.domain.errors import ScanOnlyPdfError, TypbookError
+from typbook.parser.docx_parser import DocxBookParser
 from typbook.parser.epub_parser import EpubBookParser
 from typbook.parser.markdown_parser import MarkdownBookParser
 from typbook.parser.pymupdf_parser import PyMuPDFBookParser
-from typbook.renderer.base import RenderFormat, RenderMode, RenderTheme
+from typbook.renderer.base import CoverStyle, RenderFormat, RenderMode, RenderTheme
 from typbook.renderer.typst_renderer import TypstRenderer
 from typbook.storage.db import connect, init_db
 from typbook.storage.repository import BookRepository
@@ -126,7 +128,7 @@ def status(db_path: Path) -> None:
 
 @app.command(no_args_is_help=True)
 def parse(
-    input_path: Annotated[Path, typer.Argument(help="Text-layer PDF, EPUB 2/3, or UTF-8 Markdown file.")],
+    input_path: Annotated[Path, typer.Argument(help="Text-layer PDF, EPUB 2/3, DOCX or UTF-8 Markdown file.")],
     db_path: DatabaseArgument = None,
     db: DatabaseOption = None,
     pages: Annotated[
@@ -135,13 +137,13 @@ def parse(
     title: str | None = None,
     author: str | None = None,
     source_lang: Annotated[
-        str | None, typer.Option(help="Override the source language (EPUB metadata or en by default).")
+        str | None, typer.Option(help="Override the source language (EPUB/DOCX metadata or en by default).")
     ] = None,
     target_lang: Annotated[str, typer.Option(help="Publication language: zh-Hans, zh-Hant, or en.")] = "zh-Hans",
     replace: Annotated[bool, typer.Option("--replace", help="Replace the book with the same source SHA256.")] = False,
     allow_low_text: Annotated[bool, typer.Option("--allow-low-text", help="Accept sparse readable text.")] = False,
 ) -> None:
-    """Import PDF, EPUB, or Markdown into SQLite."""
+    """Import PDF, EPUB, DOCX or Markdown into SQLite."""
     start = perf_counter()
     with cli_errors():
         db = destination_database(db_path, db)
@@ -151,11 +153,13 @@ def parse(
             parser = PyMuPDFBookParser()
         elif suffix == ".epub":
             parser = EpubBookParser()
+        elif suffix == ".docx":
+            parser = DocxBookParser()
         elif suffix in {".md", ".markdown"}:
             parser = MarkdownBookParser()
         else:
-            raise ValueError("Expected a .pdf, .epub, .md or .markdown input file.")
-        language = "en" if source_lang is None and suffix != ".epub" else source_lang
+            raise ValueError("Expected a .pdf, .epub, .docx, .md or .markdown input file.")
+        language = "en" if source_lang is None and suffix not in {".epub", ".docx"} else source_lang
         try:
             parsed = parser.parse(
                 input_path, pages=scope, title=title, author=author, source_lang=language,
@@ -174,8 +178,8 @@ def parse(
             errors.print(Panel(Group(table, next_steps), title=str(exc), border_style="red"))
             raise typer.Exit(1) from exc
         if not parsed.paragraphs:
-            if suffix == ".epub":
-                raise TypbookError("No paragraphs or preserved elements found in the EPUB.")
+            if suffix in {".epub", ".docx"}:
+                raise TypbookError(f"No paragraphs or preserved elements found in the {suffix[1:].upper()}.")
             raise TypbookError("No pages to translate in the selected range.")
         db.parent.mkdir(parents=True, exist_ok=True)
         init_db(db)
@@ -184,7 +188,7 @@ def parse(
 
     stats = parsed.diagnostics
     table = Table("Metric", "Count", title=Text(parsed.book.title))
-    if suffix != ".epub":
+    if suffix not in {".epub", ".docx"}:
         table.add_row("Pages (selected / total)", f"{len(stats.pages)} / {stats.total_pages}")
     table.add_row("Chapters", str(len(parsed.chapters)))
     for role, count in sorted(Counter(p.role for p in parsed.paragraphs).items()):
@@ -210,6 +214,14 @@ app.command()(audit)
 app.command()(estimate)
 app.command()(translate)
 app.command(no_args_is_help=True)(ocr)
+
+
+@app.command()
+def doctor(
+    as_json: Annotated[bool, typer.Option("--json", help="Print the machine-readable report.")] = False,
+) -> None:
+    """Check the local Python, Typst, fonts, credentials, and SQLite databases offline."""
+    print_report(as_json=as_json)
 
 
 @app.command(no_args_is_help=True)
@@ -247,6 +259,11 @@ def render(
     theme: Annotated[RenderTheme, typer.Option(help="Layout theme for Typst and EPUB 3.")] = (
         RenderTheme.ACADEMIC_A5
     ),
+    cover_style: Annotated[CoverStyle, typer.Option(help="Publication cover design.")] = CoverStyle.CLASSIC,
+    subtitle: str = "",
+    translator: str = "",
+    series_name: str = "",
+    cover_image: Annotated[Path | None, typer.Option(help="Local publication cover image.")] = None,
 ) -> None:
     """Export a book to PDF, EPUB 3, portable Typst source, or Markdown."""
     with selected_book(db_path, book, read_only=True) as (repo, record):
@@ -256,7 +273,8 @@ def render(
             format=format, mode=mode, font_paths=font_path or (), typst=typst,
             allow_partial=allow_partial, strict_fonts=not allow_fallback_fonts,
             chapter_seq_indices=seq, show_toc=toc, latin_font=latin_font,
-            recto=recto, colophon=colophon, theme=theme,
+            recto=recto, colophon=colophon, theme=theme, cover_style=cover_style,
+            subtitle=subtitle, translator=translator, series_name=series_name, cover_image=cover_image,
         )
     table = Table(title=Text(record.approved_title or record.title))
     table.add_column("Metric")
