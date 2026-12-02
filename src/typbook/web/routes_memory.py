@@ -20,7 +20,7 @@ class SeriesCreate(BaseModel):
     name: Name
     description: str = Field(default="", max_length=2000)
     source_language: Name = "en"
-    target_language: Name = "zh-CN"
+    target_language: Name = "zh-Hans"
 
 
 class PullOptions(BaseModel):

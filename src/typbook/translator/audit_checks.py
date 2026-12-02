@@ -7,6 +7,8 @@ from decimal import Decimal
 from enum import StrEnum
 from unicodedata import category
 
+from typbook.domain.languages import is_cyrillic, is_han, is_kana, is_latin
+
 
 class AuditSeverity(StrEnum):
     HIGH = "high"
@@ -40,6 +42,8 @@ _ENGLISH_RUN = re.compile(
     rf"(?<![{_LATIN}0-9_'’-])(?:[A-Za-z][a-z]+|[aAI])"
     rf"(?:[ \t]+(?:[a-z]{{2,}}|a))*(?![{_LATIN}0-9_'’-])"
 )
+_EUROPEAN_WORD = rf"[{_LATIN}]+(?:['’‑-][{_LATIN}]+)*"
+_EUROPEAN_RUN = re.compile(rf"{_EUROPEAN_WORD}(?:[ \t]+{_EUROPEAN_WORD})*")
 _YEAR_RANGE = re.compile(
     r"(?<![A-Za-z0-9_])(?P<start>1[0-9]{3}|20[0-9]{2})(?:\s*年)?\s*[-‐‑‒–—−~～至到]\s*"
     r"(?P<end>[0-9]{2})(?![A-Za-z0-9_]|[-.][0-9])"
@@ -67,7 +71,10 @@ def _term_pattern(term: str) -> re.Pattern[str]:
     literal = re.escape(term)
     if term.isascii():
         return re.compile(rf"(?<![A-Za-z0-9_]){literal}(?![A-Za-z0-9_])", re.IGNORECASE | re.ASCII)
-    return re.compile(literal)
+    word = rf"[{_LATIN}\u0400-\u052f0-9_]"
+    left = rf"(?<!{word})" if is_latin(term[0]) or is_cyrillic(term[0]) else ""
+    right = rf"(?!{word})" if is_latin(term[-1]) or is_cyrillic(term[-1]) else ""
+    return re.compile(left + literal + right, re.IGNORECASE)
 
 
 def _mask_aside(match: re.Match[str]) -> str:
@@ -75,8 +82,8 @@ def _mask_aside(match: re.Match[str]) -> str:
     return _MASK if _LATIN_WORD.search(aside) and not _CJK.search(aside) else match[0]
 
 
-def _english_leak(
-    source: str, target: str, approved: list[re.Pattern[str]]
+def _latin_leak(
+    source: str, target: str, approved: list[re.Pattern[str]], language: str,
 ) -> tuple[AuditSeverity, str] | None:
     visible = _NOTE_REF.sub(_MASK, _LINK.sub(_MASK, target))
     # Mask brackets before quotes. Repeat when masking exposes an enclosing aside.
@@ -117,10 +124,56 @@ def _english_leak(
     if len(letters) * 100 >= 45 * size and len(_HAN.findall(visible)) * 100 < 15 * size:
         return AuditSeverity.HIGH, "Translation is predominantly Latin text."
     if mixed:
+        if language in {"fr", "de"}:
+            label = "French" if language == "fr" else "German"
+            for match in _EUROPEAN_RUN.finditer(visible):
+                words = match[0].split()
+                if any(w.islower() for w in words) and (len(words) > 1 or len(words[0]) >= 5):
+                    return AuditSeverity.MEDIUM, f"{label} text in translation ({match[0]})"
+            return None
         for match in _ENGLISH_RUN.finditer(visible):
             run = match[0]
             if len(run.split()) >= 2 or (len(run) >= 5 and run.islower()):
                 return AuditSeverity.MEDIUM, f"English text in translation ({run})"
+    return None
+
+
+# x marks a source-script character, h a shared Han character in Japanese.
+# Require several nearby kana, allowing kanji between them, or a sustained
+# Han/Cyrillic passage. Short isolated names alone provide little evidence.
+_SCRIPT_RUNS = {
+    "ru": (is_cyrillic, re.compile(r"x+(?: +x+)+|x{14,}"), 8, "Cyrillic"),
+    "ja": (is_kana, re.compile(r"x(?:[h ]{0,6}x){3,}"), 4, "Japanese"),
+    "zh": (is_han, re.compile(r"x(?: *x){5,}"), 6, "Chinese"),
+}
+
+
+def _script_leak(source: str, target: str, approved: list[re.Pattern[str]], language: str):
+    predicate, pattern, minimum, label = _SCRIPT_RUNS[language]
+
+    def mask_original(match: re.Match[str]) -> str:
+        aside = _ASIDE_LABEL.sub("", match[0])
+        letters = [c for c in aside if c.isalpha()]
+        limit = {"ru": 40, "ja": 18, "zh": 12}[language]
+        if (len(letters) <= limit and len(aside.split()) <= 5 and not re.search(r"[。！？!?;；]", aside)
+                and all(predicate(c) or (language == "ja" and is_han(c)) for c in letters)):
+            return _MASK
+        return match[0]
+
+    visible = _FOREIGN_BRACKET_ASIDE.sub(mask_original, _NOTE_REF.sub(_MASK, _LINK.sub(_MASK, target)))
+    for term in approved:
+        visible = term.sub(_MASK, visible)
+    script = "".join(
+        "x" if predicate(c) else "h" if language == "ja" and is_han(c) else " " if c.isspace() else "|"
+        for c in visible
+    )
+    for match in pattern.finditer(script):
+        if match[0].count("x") < minimum:
+            continue
+        size = len(re.sub(r"[\s\0]", "", visible))
+        high = source.strip() == target.strip() or script.count("x") * 100 >= 45 * size
+        return (AuditSeverity.HIGH if high else AuditSeverity.MEDIUM,
+                f"{label} text in translation ({visible[match.start():match.end()][:80]})")
     return None
 
 
@@ -180,12 +233,20 @@ def _find_issues(
     source: str,
     target: str,
     *,
-    cjk: bool,
+    source_language: str,
+    target_language: str,
     ocr: bool,
     approved: list[re.Pattern[str]],
     glossary: list[tuple[re.Pattern[str], str, str]],
 ) -> Iterator[tuple[AuditSeverity, str, str]]:
-    if cjk and (leak := _english_leak(source, target, approved)):
+    leak = None
+    if target_language.startswith("zh") and source_language in {"ru", "ja"}:
+        leak = _script_leak(source, target, approved, source_language)
+    elif target_language == "en" and source_language.startswith("zh"):
+        leak = _script_leak(source, target, approved, "zh")
+    elif target_language.startswith(("zh", "ja", "ko")) and not source_language.startswith("zh"):
+        leak = _latin_leak(source, target, approved, source_language)
+    if leak:
         yield leak[0], "untranslated_or_english_leak", leak[1]
 
     src_refs = Counter(_NOTE_REF.findall(source))

@@ -4,16 +4,12 @@ import re
 from collections.abc import Iterator
 from itertools import groupby
 
+from typbook.domain.languages import normalize_source_language, normalize_target_language
 from typbook.domain.models import ParagraphRole, SourceType
 from typbook.domain.tables import TableGrid
 from typbook.renderer.base import RenderTheme
 from typbook.renderer.book_elements import PARALLEL_TEXT_ROLES, asset_filename, verbatim_content
-from typbook.renderer.colophon import (
-    COLOPHON_FOOTER,
-    COLOPHON_RULES,
-    COLOPHON_TITLE,
-    colophon_metadata,
-)
+from typbook.renderer.colophon import edition_colophon
 from typbook.renderer.endnote_links import (
     EndnoteLink,
     EndnoteLinks,
@@ -221,13 +217,13 @@ def _chapter_content(
 
 
 def _colophon_option(manuscript: Manuscript, date: str | None) -> str:
-    metadata = colophon_metadata(manuscript.title, manuscript.book.title, manuscript.book.author, date)
-    rows = "".join(f"    ({typst_string(label)}, {typst_string(value)}),\n" for label, value in metadata)
-    rules = "".join(f"    {typst_string(rule)},\n" for rule in COLOPHON_RULES)
+    info = edition_colophon(manuscript.book, manuscript.title, date)
+    rows = "".join(f"    ({typst_string(label)}, {typst_string(value)}),\n" for label, value in info.metadata)
+    rules = "".join(f"    {typst_string(rule)},\n" for rule in info.rules)
     return (
-        f"  colophon: (title: {typst_string(COLOPHON_TITLE)},\n"
+        f"  colophon: (title: {typst_string(info.title)},\n"
         f"  metadata: (\n{rows}  ), rules: (\n{rules}  ),\n"
-        f"  footer: {typst_string(COLOPHON_FOOTER)}),\n"
+        f"  footer: {typst_string(info.footer)}),\n"
     )
 
 
@@ -239,6 +235,8 @@ def build_typst(
 ) -> str:
     theme = RenderTheme(theme)
     title = typst_string(manuscript.title)
+    source_lang = normalize_source_language(manuscript.book.source_language)
+    target_lang = normalize_target_language(manuscript.book.target_language)
     original_title = (
         f"  original-title: {typst_string(manuscript.book.title)},\n"
         if manuscript.title != manuscript.book.title else ""
@@ -252,6 +250,7 @@ def build_typst(
         f"#show: book.with(\n  title: {title},\n"
         f"  author: {typst_string(manuscript.book.author)},\n"
         f"  running-title: {typst_string(strip_title_notes(manuscript.title))},\n"
+        f"  target-lang: {typst_string(target_lang)}, source-lang: {typst_string(source_lang)},\n"
         f"{original_title}  mode: {typst_string(mode)},\n  theme: {typst_string(theme)},\n"
         f"{toc}{font}{recto_setting}{imprint})"
     )

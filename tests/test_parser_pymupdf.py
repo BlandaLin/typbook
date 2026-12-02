@@ -599,7 +599,7 @@ def test_cli_parse_status_estimate_and_atomic_replace(tmp_path):
     with connect(db) as conn:
         repo = BookRepository(conn)
         book, = repo.list_books()
-        assert (book.author, book.source_language, book.target_language) == ("Test author", "de", "zh-CN")
+        assert (book.author, book.source_language, book.target_language) == ("Test author", "de", "zh-Hans")
         parsed = PARSER.parse(path)
         para, = parsed.paragraphs
         repo.update_translation(para.id, "draft", "drafted")

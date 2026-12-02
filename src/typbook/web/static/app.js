@@ -140,8 +140,12 @@ async function refreshBooks(preferred = state.bookId, refresh = false) {
   state.books = books;
   const book = [preferred, default_book_id].map(id => books.find(item => item.id === id)).find(Boolean) || books[0];
   $("bookSwitcher").replaceChildren(new Option(books.length ? "选择书目" : "暂无书目", ""),
-    ...books.map(item => new Option(item.title, item.id)));
+    ...books.map(item => new Option(editionLabel(item), item.id)));
   await selectBook(book?.id || "");
+}
+
+function editionLabel(book) {
+  return `${book.title} (${book.source_language} → ${book.target_language})`;
 }
 
 function setBookBusy(busy) {
@@ -257,7 +261,7 @@ async function saveBookMetadata(event) {
   if (epoch !== state.epoch) return;
   state.book = book;
   state.books = state.books.map(item => item.id === book.id ? book : item);
-  $("bookSwitcher").selectedOptions[0].textContent = book.title;
+  $("bookSwitcher").selectedOptions[0].textContent = editionLabel(book);
   renderBook(book);
   if (state.specimen.mode === "pdf") refreshBookPreview(true);
   toggleMetadataForm(false);
@@ -267,6 +271,9 @@ async function saveBookMetadata(event) {
 
 function renderBook(book) {
   const source = book?.source_type;
+  const labels = state.config?.publication_labels?.[book?.target_language];
+  $("tocLabel").textContent = labels ? `生成书前目录（${labels.toc_title}）` : "生成书前目录页";
+  $("colophonLabel").textContent = labels ? `附《${labels.colophon_title}》` : "附译本版权页";
   $("s1SourceBadge").textContent = ({
     native_pdf: "NATIVE PDF", scanned_pdf: "SCANNED PDF", ocr: "SCANNED PDF",
     markdown: "MARKDOWN", epub: "EPUB",
@@ -445,6 +452,12 @@ async function skipChapters(body) {
 
 async function ingest(body) {
   notice("正在解析底本…");
+  const languages = {source_language: $("importSourceLang").value, target_language: $("importTargetLang").value};
+  if (body instanceof FormData) {
+    for (const [key, value] of Object.entries(languages)) body.set(key, value);
+  } else {
+    Object.assign(body, languages);
+  }
   const result = await api("/books/ingest", {method: "POST", body});
   await refreshBooks(result.book_id || result.book.id);
   if (state.bookId === result.book_id && result.auto_skipped_count > 0) {
@@ -1274,6 +1287,8 @@ function renderPreview() {
   $("previewTextPair").dataset.paired = paired;
   $("previewSourceText").hidden = !paired;
   $("previewSourceText").textContent = paired ? excerpt(source) : "";
+  $("previewSourceText").lang = state.book?.source_language || "";
+  $("previewText").lang = (target ? state.book?.target_language : state.book?.source_language) || "";
   $("previewSourceBadge").classList.toggle("hidden", Boolean(target) || !source);
   $("previewText").textContent = excerpt(target || source || "选择段落时显示文字样张。");
   renderPreviewControls();
@@ -1464,8 +1479,17 @@ async function exportBook() {
   }
 }
 
+function savePreference(field, value) {
+  preferenceWrites = preferenceWrites.catch(() => {}).then(async () => {
+    state.config = await api("/config", {method: "PATCH", body: {[field]: value}});
+  });
+  return preferenceWrites;
+}
+
 function showConfig(config) {
   state.config = config;
+  $("importSourceLang").value = config.source_language || "";
+  $("importTargetLang").value = config.target_language;
   renderConnection();
   $("concurrencyRange").value = config.concurrency;
   $("concurrencyReadout").textContent = config.concurrency;
@@ -1626,6 +1650,9 @@ function bindActions() {
   window.addEventListener("resize", moveNavRuler);
 
   handle("bookSwitcher", "change", event => selectBook(event.target.value));
+  for (const [id, field] of [["importSourceLang", "source_language"], ["importTargetLang", "target_language"]]) {
+    handle(id, "change", event => savePreference(field, event.target.value || null));
+  }
   handle("refreshBooksBtn", "click", () => refreshBooks(state.bookId, true));
   handle("editBookBtn", "click", () => toggleMetadataForm($("bookMetadataForm").classList.contains("hidden")));
   handle("bookMetadataForm", "submit", saveBookMetadata);
@@ -1825,10 +1852,7 @@ function bindActions() {
       const value = target.type === "checkbox" ? target.checked : target.value;
       updateExportControls();
       if (id !== "optPartial") updateSpecimen();
-      preferenceWrites = preferenceWrites.catch(() => {}).then(async () => {
-        state.config = await api("/config", {method: "PATCH", body: {[field]: value}});
-      });
-      await preferenceWrites;
+      await savePreference(field, value);
     });
   }
   for (const id of ["optRenderMode", "optRecto", "optColophon"]) handle(id, "change", updateSpecimen);

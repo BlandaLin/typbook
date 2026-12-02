@@ -8,9 +8,10 @@ from tempfile import mkdtemp
 
 import pymupdf
 from fastapi import HTTPException
-from pydantic import AliasChoices, BaseModel, Field
+from pydantic import AliasChoices, Field
 
 from typbook.domain.errors import ScanOnlyPdfError, TypbookError
+from typbook.domain.languages import language_key
 from typbook.domain.models import BookRecord, SourceType
 from typbook.parser.epub_parser import EpubBookParser
 from typbook.parser.markdown_parser import MarkdownBookParser
@@ -18,16 +19,15 @@ from typbook.parser.pymupdf_parser import PyMuPDFBookParser
 from typbook.storage.db import connect, init_db
 from typbook.storage.repository import BookRepository
 from typbook.web.book_catalog import auto_skipped_chapters, workspace_path
+from typbook.web.import_languages import ImportLanguages
 
 SOURCE_SUFFIXES = {".pdf", ".epub", ".md", ".markdown"}
 
 
-class IngestOptions(BaseModel):
+class IngestOptions(ImportLanguages):
     path: str | None = Field(default=None, validation_alias=AliasChoices("path", "local_path"))
     title: str | None = None
     author: str | None = None
-    source_language: str | None = Field(default=None, min_length=1)
-    target_language: str = Field(default="zh-CN", min_length=1)
     allow_low_text: bool = False
 
 
@@ -106,8 +106,7 @@ def _parse(source, options, asset_root):
         return book, None, exc.diagnostics
 
 
-def _save(state, candidate, parsed):
-    database = workspace_path(state.workspace, Path(".typbook/books") / f"{candidate.id}.db")
+def _save_at(state, database, candidate, parsed):
     excluded = []
     with state.jobs.writer(database):
         database.parent.mkdir(parents=True, exist_ok=True)
@@ -125,13 +124,33 @@ def _save(state, candidate, parsed):
                         repo.save_parsed_book(parsed)
                         repo.set_chapter_skipped(candidate.id, excluded)
                 book = candidate
+            elif (language_key(book.source_language), language_key(book.target_language, target=True)) != (
+                candidate.source_language, candidate.target_language,
+            ):
+                return None
         state.catalog.invalidate(database)
     return database, book, len(excluded)
+
+
+def _save(state, candidate, parsed):
+    directory = Path(".typbook/books")
+    # Retain the original digest-based database and give other editions their own IR.
+    stem = candidate.id
+    for name in (stem, f"{stem}_{candidate.source_language}_{candidate.target_language}"):
+        database = workspace_path(state.workspace, directory / f"{name}.db")
+        saved = _save_at(state, database, candidate, parsed)
+        if saved is not None:
+            return saved
+    raise HTTPException(409, "A book with different language settings already occupies this edition path")
 
 
 def ingest(state, options, upload=None):
     if (upload is None) == (options.path is None):
         raise HTTPException(400, "Provide either an uploaded file or a local workspace path")
+    defaults = state.config.preferences(discover_typst=False)
+    options = options.model_copy(update={
+        key: defaults[key] for key in ImportLanguages.model_fields if key not in options.model_fields_set
+    })
     source = _stage(state, upload) if upload else workspace_path(state.workspace, Path(options.path))
     keep_source = upload is None
     try:

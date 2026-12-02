@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from itertools import pairwise
 
+from typbook.domain.languages import language_key
 from typbook.domain.models import GlossaryTerm
 from typbook.storage.repository import BookRepository
 from typbook.translator.terms import normalize_term
@@ -57,6 +58,27 @@ _STOP = frozenset({
 _ORDINALS = {"first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth", "tenth"}
 _NAME_MODIFIERS = _ORDINALS | {"great", "little", "lower", "new", "old", "upper"}
 _HONORIFICS = {"dr", "mr", "mrs", "ms", "prof", "rev", "sr", "jr"}
+_STOPS_BY_LANGUAGE = {
+    "fr": {
+        "le", "la", "les", "l", "d", "un", "une", "des", "du", "de", "ce", "cet", "cette", "ces",
+        "il", "ils", "elle", "elles", "nous", "vous", "on", "mais", "en", "et", "ou", "où", "dans",
+        "par", "pour", "sur", "puis", "selon", "au", "aux", "après", "alors", "comme",
+    },
+    "de": {
+        "der", "die", "das", "dem", "den", "des", "ein", "eine", "einer", "einem", "einen", "eines",
+        "im", "in", "ins", "am", "an", "auf", "aus", "bei", "bis", "mit", "nach", "für", "über",
+        "und", "oder", "als", "aber", "auch", "es", "er", "sie", "wir", "man", "zu", "zum", "zur",
+        "von", "vor", "seine", "ihre", "dieser", "diesem", "diese", "dieses", "dabei", "dann", "jedoch",
+    },
+    "ru": {
+        "и", "в", "во", "на", "у", "к", "ко", "из", "по", "с", "со", "о", "об", "от", "до", "за",
+        "без", "над", "при", "под", "но", "или", "не", "как", "а", "этот", "эта", "это", "эти",
+        "он", "она", "они", "мы", "вы", "его", "её", "ее", "их", "когда", "после", "затем", "однако",
+    },
+}
+_GERMAN_TITLES = {"dr", "prof", "herr", "frau", "professor", "professorin"}
+_GERMAN_REPORTING = {"sagt", "sagte", "sagen", "schreibt", "schrieb", "erklärte",
+                     "erwiderte", "betonte", "argumentierte", "antwortete", "meinte"}
 _REPORTING_VERBS = {
     "added", "argued", "arrived", "asserted", "declared", "died", "explained", "joined", "left", "lived",
     "met", "opposed", "replied", "resigned", "responded", "said", "spoke", "testified", "visited", "voted", "wrote",
@@ -65,8 +87,10 @@ _MAX_WORDS = 7
 
 
 @lru_cache(maxsize=16384)
-def _normalized_word(word: str) -> str:
+def _normalized_word(word: str, language: str) -> str:
     word = _POSSESSIVE.sub("", normalize_term(word)).replace("’", "'").replace("‑", "-")
+    if language != "en":
+        return word
     if word.endswith("ies") and len(word) >= 7:
         return word[:-3] + "y"
     if word.endswith(("sses", "shes", "ches", "xes", "zzes")):
@@ -76,15 +100,17 @@ def _normalized_word(word: str) -> str:
     return word
 
 
-def _term_key(term: str) -> tuple[str, ...]:
-    return tuple(_normalized_word(m[0]) for m in _WORD.finditer(unicodedata.normalize("NFC", term)))
+def _term_key(term: str, language: str) -> tuple[str, ...]:
+    return tuple(_normalized_word(m[0], language) for m in _WORD.finditer(unicodedata.normalize("NFC", term)))
 
 
-def _title_word(word: str) -> bool:
+def _title_word(word: str, language: str) -> bool:
     if len(word) <= 1 or not word[0].isupper() or _ROMAN.fullmatch(word):
         return False
     lower = word.lower().replace("’", "'")
     stem = lower.partition("'")[0]
+    if language in _STOPS_BY_LANGUAGE:
+        return stem not in _STOPS_BY_LANGUAGE[language] and stem not in (_GERMAN_TITLES | _HONORIFICS)
     if lower.endswith("n't") and (stem[:-1] in _STOP or lower in {"don't", "won't", "shan't"}):
         return False
     return stem not in _HONORIFICS and (stem not in _STOP or stem in _NAME_MODIFIERS)
@@ -99,8 +125,16 @@ def _mostly_upper(text: str) -> bool:
     return upper > 0 and upper >= 9 * sum(char.islower() for char in text)
 
 
-def _has_name_evidence(text: str, tokens: list[re.Match[str]], i: int) -> bool:
+def _has_name_evidence(text: str, tokens: list[re.Match[str]], i: int, language: str) -> bool:
     first = tokens[i]
+    if language == "de":
+        # German capitalizes common nouns too. A title, reporting verb or acronym
+        # is stronger evidence for a single-word name than capitalization alone.
+        previous = tokens[i - 1][0].lower() if i else ""
+        following = tokens[i + 1][0].lower() if i + 1 < len(tokens) else ""
+        return (first[0].isupper() or previous in _GERMAN_TITLES
+                or (following in _GERMAN_REPORTING and _abuts(text, first, tokens[i + 1]))
+                or (previous in _GERMAN_REPORTING and _abuts(text, tokens[i - 1], first)))
     if i and (tokens[i - 1][0].lower() in _HONORIFICS
               or not _SENTENCE_END.search(text[tokens[i - 1].end():first.start()])):
         return True
@@ -114,18 +148,18 @@ def _has_name_evidence(text: str, tokens: list[re.Match[str]], i: int) -> bool:
     )
 
 
-def _title_spans(text: str, tokens: list[re.Match[str]]):
+def _title_spans(text: str, tokens: list[re.Match[str]], language: str):
     for i, first in enumerate(tokens):
-        if not _title_word(first[0]):
+        if not _title_word(first[0], language):
             continue
-        if first[0].lower() not in _NAME_MODIFIERS and _has_name_evidence(text, tokens, i):
+        if first[0].lower() not in _NAME_MODIFIERS and _has_name_evidence(text, tokens, i, language):
             yield i, i + 1
         connectors = 0
         for j in range(i + 1, min(i + _MAX_WORDS, len(tokens))):
             word = tokens[j][0]
             if not _abuts(text, tokens[j - 1], tokens[j]):
                 break
-            if _title_word(word) and word.lower() not in _ORDINALS:
+            if _title_word(word, language) and word.lower() not in _ORDINALS:
                 connectors = 0
                 yield i, j + 1
             elif word in _CONNECTORS and connectors < 2:
@@ -166,19 +200,19 @@ def _excerpt(text: str, start: int, end: int) -> str:
     return ("…" if left else "") + sample + ("…" if right < len(text) and not sample.endswith("…") else "")
 
 
-def _discover(sources: Iterable[tuple[str, bool]]) -> set[tuple[str, ...]]:
+def _discover(sources: Iterable[tuple[str, bool]], language: str) -> set[tuple[str, ...]]:
     keys = set()
     for source, _ in sources:
         if _mostly_upper(source):
             continue
         text = unicodedata.normalize("NFC", source)
         tokens = list(_WORD.finditer(text))
-        for i, j in _title_spans(text, tokens):
-            keys.add(tuple(_normalized_word(token[0]) for token in tokens[i:j]))
+        for i, j in _title_spans(text, tokens, language):
+            keys.add(tuple(_normalized_word(token[0], language) for token in tokens[i:j]))
     return keys
 
 
-def _count_occurrences(sources, keys):
+def _count_occurrences(sources, keys, language):
     sizes = defaultdict(set)
     counts = {key: _Counts() for key in keys}
     for key in keys:
@@ -188,7 +222,7 @@ def _count_occurrences(sources, keys):
         count_capitals = not _mostly_upper(source)
         text = unicodedata.normalize("NFC", source)
         tokens = list(_WORD.finditer(text))
-        words = [_normalized_word(token[0]) for token in tokens]
+        words = [_normalized_word(token[0], language) for token in tokens]
         spaces = [_abuts(text, left, right) for left, right in pairwise(tokens)]
         seen = set()
         for i, word in enumerate(words):
@@ -201,7 +235,7 @@ def _count_occurrences(sources, keys):
                 matches.total_frequency += 1
                 if count_capitals and tokens[i][0][0].isupper() and tokens[stop - 1][0][0].isupper():
                     matches.cap_starts.add(token_offset + i)
-                    if size == 1 and _has_name_evidence(text, tokens, i):
+                    if size == 1 and _has_name_evidence(text, tokens, i, language):
                         matches.non_initial_cap += 1
                     spelling = " ".join(token[0] for token in tokens[i:stop])
                     matches.spellings[_POSSESSIVE.sub("", spelling)] += 1
@@ -242,17 +276,18 @@ def scan_book_terms(
     """Rank names by capitalized frequency and report total matching occurrences."""
     if min_freq < 1 or limit < 1:
         raise ValueError("Minimum frequency and limit must be positive")
-    repo.get_book(book_id)
-    keys = _discover(repo.glossary_scan_sources(book_id) if sources is None else sources)
-    counts = _count_occurrences(repo.glossary_scan_sources(book_id) if sources is None else sources, keys)
+    language = language_key(repo.get_book(book_id).source_language)
+    keys = _discover(repo.glossary_scan_sources(book_id) if sources is None else sources, language)
+    counts = _count_occurrences(repo.glossary_scan_sources(book_id) if sources is None else sources, keys, language)
     qualified = {
         key for key, matches in counts.items()
-        if matches.cap_frequency >= min_freq and (len(key) > 1 or (
+        if matches.cap_frequency >= min_freq and (language != "de" or matches.paragraphs >= 2)
+        and (len(key) > 1 or (
             matches.non_initial_cap and 100 * matches.cap_frequency >= 55 * matches.total_frequency
         ))
     }
     excluded = _covered_subterms(qualified, counts)
-    excluded.update(_term_key(t.term_src) for t in repo.approved_terms(book_id))
+    excluded.update(_term_key(t.term_src, language) for t in repo.approved_terms(book_id))
     results = []
     for key in qualified - excluded:
         matches = counts[key]
@@ -268,10 +303,11 @@ def scan_book_terms(
 def add_pending_terms(repo: BookRepository, book_id: str, candidates: Iterable[TermCandidate]) -> int:
     """Add unreviewed names without replacing existing entries or guessing translations."""
     with repo.atomic():
-        existing = {_term_key(t.term_src) for t in repo.list_glossary_terms(book_id)}
+        language = language_key(repo.get_book(book_id).source_language)
+        existing = {_term_key(t.term_src, language) for t in repo.list_glossary_terms(book_id)}
         added = 0
         for candidate in candidates:
-            key = _term_key(candidate.term_src)
+            key = _term_key(candidate.term_src, language)
             if key not in existing:
                 repo.save_term(GlossaryTerm(
                     book_id=book_id, term_src=candidate.term_src, term_tgt="", note=candidate.context,

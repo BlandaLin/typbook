@@ -11,6 +11,7 @@ from pydantic import ValidationError
 
 from typbook.domain.errors import StorageError
 from typbook.domain.headings import is_reference_heading
+from typbook.domain.languages import language_key
 from typbook.domain.models import ParagraphRole, ParagraphStatus
 from typbook.storage.db import connect
 from typbook.storage.repository import BookRepository
@@ -181,7 +182,8 @@ def book_summary(repo, path, book, public_id):
     return {
         "id": public_id, "title": book.title, "author": book.author,
         "approved_title": book.approved_title, "db_path": str(path), "source_type": source_type,
-        "source_language": book.source_language, "target_language": book.target_language,
+        "source_language": language_key(book.source_language),
+        "target_language": language_key(book.target_language, target=True),
         "brief_prepared": book.brief_prepared, "chapter_count": chapter_count,
         "page_count": max((row["last_page"] for row in rows if row["last_page"]), default=None),
         "paragraph_count": sum(roles.values()),

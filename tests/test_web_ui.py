@@ -494,6 +494,34 @@ def _epub_for_ingest(image):
     return source.getvalue()
 
 
+def test_language_preferences_and_separate_web_editions(workbench):
+    client, workspace, config_path = workbench
+    response = client.patch("/api/config", headers=AUTH, json={"source_lang": "RU-ru", "target_lang": "zh-HK"})
+    assert response.is_success, response.text
+    prefs = json.loads(config_path.read_text(encoding="utf-8"))
+    assert (prefs["source_language"], prefs["target_language"]) == ("ru", "zh-Hant")
+    source = workspace / "study.md"
+    source.write_text("# 史料\n\n資料彙編。", encoding="utf-8")
+    imported = client.post("/api/books/ingest", headers=AUTH, json={"path": source.name})
+    assert imported.is_success, imported.text
+    first = imported.json()["book"]
+    assert (first["source_language"], first["target_language"]) == ("ru", "zh-Hant")
+    reverse = client.post(
+        "/api/books/ingest", headers=AUTH, files={"file": (source.name, source.read_bytes())},
+        data={"source_language": "zh-TW", "target_language": "En"},
+    )
+    assert reverse.is_success, reverse.text
+    second = reverse.json()["book"]
+    assert second["id"] != first["id"]
+    assert (second["source_language"], second["target_language"]) == ("zh-Hant", "en")
+    books = client.get("/api/books", headers=AUTH).json()["books"]
+    assert {book["id"] for book in books} == {first["id"], second["id"]}
+    resumed = client.post("/api/books/ingest", headers=AUTH, json={
+        "path": source.name, "source_lang": "zh-HK", "target_lang": "en-US",
+    })
+    assert resumed.is_success and resumed.json()["book_id"] == second["id"]
+
+
 @pytest.mark.parametrize("source_mode", ["upload", "local"])
 def test_web_ingests_epub_with_assets_and_translates_offline(workbench, monkeypatch, source_mode):
     client, workspace, _ = workbench

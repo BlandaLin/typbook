@@ -13,7 +13,7 @@ from typbook.renderer.manuscript import Chapter, Manuscript, Note, Passage, stri
 
 _NOTES_TITLES = {
     "notes", "endnotes", "notesandendnotes", "notestothechapters", "notestochapters",
-    "注释", "注釋", "尾注", "尾註", "篇末注", "书末注", "書末註",
+    "注释", "注釋", "註釋", "尾注", "尾註", "篇末注", "书末注", "書末註",
 }
 _CHAPTER = re.compile(r"^chapter\s+(\d+|[ivxlcdm]+)\b")
 _APPENDIX = re.compile(r"^(?:appendix\s+|附录\s*|附錄\s*)([a-z]|\d+)(?![a-z0-9])")

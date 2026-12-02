@@ -33,7 +33,7 @@ def paragraph_evidence(paragraph) -> str:
     return "\n".join(translation_cells(grid).values()) if grid is not None else ""
 
 
-def save_grid_text(paragraph, grid, *, book_id, stage, polish):
+def save_grid_text(paragraph, grid, *, book_id, stage, polish, target_language="zh-Hans"):
     source = source_grid(paragraph)
     cleaned = {}
     events = []
@@ -41,7 +41,7 @@ def save_grid_text(paragraph, grid, *, book_id, stage, polish):
     for coord in translation_cells(source):
         cleaned[coord], cell_events = postclean(
             values[coord], book_id=book_id, paragraph_id=paragraph.id, page=paragraph.page_start,
-            stage=stage,
+            stage=stage, target_language=target_language,
         )
         events.extend(cell_events)
     final = source.replace_cells(cleaned)

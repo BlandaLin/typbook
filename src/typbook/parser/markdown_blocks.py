@@ -21,7 +21,7 @@ from typbook.parser.markdown_elements import (
     pipe_grid,
     starts_table,
 )
-from typbook.parser.text import DIVIDER, WRAPPED_WORD_HYPHEN, join_text
+from typbook.parser.text import DIVIDER, join_text, unwrap_words
 
 FENCE = re.compile(r"^[ \t]*(`{3,}|~{3,})(.*)$")
 HEADING = re.compile(r"^[ \t]*(#{1,6})(?:[ \t]+|$)(.*)$")
@@ -124,7 +124,7 @@ def _text_block(
     text: str, role: Role = Role.BODY, *, prose: bool = False, normalize_notes: bool = True,
 ) -> Block:
     if prose:
-        text = WRAPPED_WORD_HYPHEN.sub("", text)
+        text = unwrap_words(text)
     if normalize_notes:
         text = SUPERSCRIPT_CONTEXT.sub(_superscript_note, text)
     text = INLINE_MARKDOWN.sub(lambda match: match[1] or match[0], text)

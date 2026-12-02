@@ -6,6 +6,7 @@ from functools import partial
 from itertools import groupby
 from threading import Event
 
+from typbook.domain.languages import language_key
 from typbook.domain.models import RunStage, TranslationRunRecord
 from typbook.domain.tables import TableGrid
 from typbook.translator.batch_execution import batch_responses, translate_parallel
@@ -66,6 +67,7 @@ class _Session:
         *, polish_client=None, polish_reasoning="low",
     ):
         self.repo, self.book_id = repo, book_id
+        self.target_language = language_key(repo.get_book(book_id).target_language, target=True)
         self.client = _OfflineClient() if client is None else client
         self.polish_client = self.client if polish_client is None else polish_client
         self.polish_reasoning = polish_reasoning
@@ -166,12 +168,14 @@ class _Session:
             for p, raw in result.translations:
                 if isinstance(raw, TableGrid):
                     raw_text, final_text, meta, events = save_grid_text(
-                        p, raw, book_id=self.book_id, stage=stage, polish=polish
+                        p, raw, book_id=self.book_id, stage=stage, polish=polish,
+                        target_language=self.target_language,
                     )
                     save_result(p.id, raw_text, final_text, preset=self.preset, meta_json=meta)
                 else:
                     final, events = postclean(
-                        raw, book_id=self.book_id, paragraph_id=p.id, page=p.page_start, stage=stage
+                        raw, book_id=self.book_id, paragraph_id=p.id, page=p.page_start,
+                        stage=stage, target_language=self.target_language,
                     )
                     save_result(p.id, raw, final, preset=self.preset)
                 for event in events:
@@ -211,6 +215,7 @@ class _Session:
             return batch_responses(
                 chat, model, system, group, polish, self.terms, anchor,
                 self.stop_retries, self.aborted, self.stopping, self.tm_matches,
+                target_language=self.target_language,
             )
 
         def sequential(group, anchor=None):

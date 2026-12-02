@@ -9,15 +9,15 @@ from uuid import uuid4
 from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 
 from typbook.domain.errors import RenderError
+from typbook.domain.languages import (
+    normalize_source_language,
+    normalize_target_language,
+    publication_labels,
+)
 from typbook.domain.models import SourceType
 from typbook.renderer.base import RenderMode, RenderTheme
 from typbook.renderer.book_elements import asset_filename
-from typbook.renderer.colophon import (
-    COLOPHON_FOOTER,
-    COLOPHON_RULES,
-    COLOPHON_TITLE,
-    colophon_metadata,
-)
+from typbook.renderer.colophon import edition_colophon
 from typbook.renderer.endnote_links import build_endnote_links
 from typbook.renderer.epub_elements import ELEMENT_STYLES, THEME_STYLES
 from typbook.renderer.epub_xhtml import (
@@ -46,7 +46,9 @@ body {
   font-family: "Source Serif 4", "Noto Serif CJK SC", "Songti SC", SimSun, serif;
   line-height: 1.75;
 }
-p { margin: .5em 0; text-indent: 2em; }
+p { margin: .5em 0; text-indent: 2em; text-indent: var(--body-indent, 2em); }
+html[lang="zh-Hant"] body { font-family: "Source Han Serif TC", "Noto Serif CJK TC", "Songti TC", serif; }
+html[lang="en"] body { font-family: "Source Serif 4", Georgia, serif; hyphens: auto; --body-indent: 1.5em; }
 h1, h2, h3, h4 { line-height: 1.35; break-after: avoid; }
 h1 { font-size: 1.65em; margin: 0 0 1em; }
 h2 { font-size: 1.3em; margin: 1.4em 0 .6em; }
@@ -90,16 +92,15 @@ def _title_page(
     return xhtml(title, "\n".join(body), lang, theme=theme)
 
 
-def _colophon_page(manuscript: Manuscript, date: str | None, theme: RenderTheme) -> str:
-    book = manuscript.book
-    metadata = colophon_metadata(manuscript.title, book.title, book.author, date)
-    details = "".join(f"<dt>{xml(label)}</dt><dd>{xml(value)}</dd>" for label, value in metadata)
-    rules = "".join(f"<li>{xml(rule)}</li>" for rule in COLOPHON_RULES)
+def _colophon_page(manuscript: Manuscript, date: str | None, theme: RenderTheme, lang: str) -> str:
+    info = edition_colophon(manuscript.book, manuscript.title, date)
+    details = "".join(f"<dt>{xml(label)}</dt><dd>{xml(value)}</dd>" for label, value in info.metadata)
+    rules = "".join(f"<li>{xml(rule)}</li>" for rule in info.rules)
     body = (
-        f'<section class="colophon" epub:type="colophon"><h1>{COLOPHON_TITLE}</h1>'
-        f"<dl>{details}</dl><ol>{rules}</ol><footer>{COLOPHON_FOOTER}</footer></section>"
+        f'<section class="colophon" epub:type="colophon"><h1>{xml(info.title)}</h1>'
+        f"<dl>{details}</dl><ol>{rules}</ol><footer>{xml(info.footer)}</footer></section>"
     )
-    return xhtml(COLOPHON_TITLE, body, "zh-CN", theme=theme)
+    return xhtml(info.title, body, lang, theme=theme)
 
 
 def _package(manuscript: Manuscript, lang: str, *, colophon: bool) -> str:
@@ -172,17 +173,16 @@ def _write_contents(
     theme: RenderTheme, colophon: bool, colophon_date: str | None,
 ) -> None:
     book = manuscript.book
-    lang, source_lang = xml(book.target_language), xml(book.source_language)
-    contents, cover, notes = (
-        ("目录", "封面", "注释") if book.target_language.lower().startswith("zh")
-        else ("Contents", "Cover", "Notes")
-    )
-    entries = [_NavItem(_TITLE_PAGE, cover)]
+    lang = normalize_target_language(book.target_language)
+    source_lang = normalize_source_language(book.source_language)
+    labels = publication_labels(lang)
+    entries = [_NavItem(_TITLE_PAGE, labels.cover_title)]
     if colophon:
-        entries.append(_NavItem(_COLOPHON_PAGE, COLOPHON_TITLE))
+        entries.append(_NavItem(_COLOPHON_PAGE, labels.colophon_title))
     entries.extend(_chapter_nav(chapter, index) for index, chapter in enumerate(manuscript.chapters, 1))
     toc = [entry.render() for entry in entries]
-    nav = f'<nav epub:type="toc" id="toc"><h1>{contents}</h1><ol>{"".join(toc)}</ol></nav>'
+    contents = labels.toc_title
+    nav = f'<nav epub:type="toc" id="toc"><h1>{xml(contents)}</h1><ol>{"".join(toc)}</ol></nav>'
 
     archive.writestr("mimetype", b"application/epub+zip", compress_type=ZIP_STORED)
     archive.writestr("META-INF/container.xml", _CONTAINER)
@@ -191,7 +191,7 @@ def _write_contents(
     archive.writestr(f"OEBPS/{STYLESHEET_PATH}", _STYLES + ELEMENT_STYLES + THEME_STYLES)
     archive.writestr(f"OEBPS/{_TITLE_PAGE}", _title_page(manuscript, lang, source_lang, bilingual, theme))
     if colophon:
-        archive.writestr(f"OEBPS/{_COLOPHON_PAGE}", _colophon_page(manuscript, colophon_date, theme))
+        archive.writestr(f"OEBPS/{_COLOPHON_PAGE}", _colophon_page(manuscript, colophon_date, theme, lang))
     for asset in manuscript.assets:
         archive.writestr(f"OEBPS/images/{asset_filename(asset)}", asset.data)
     endnote_links = build_endnote_links(manuscript)
@@ -200,7 +200,7 @@ def _write_contents(
             chapter, index, bilingual, source_lang, endnote_links,
             preserve_lines=book.source_type == SourceType.EPUB, theme=theme,
         )
-        archive.writestr(f"OEBPS/{chapter_path(index)}", renderer.render(lang, notes))
+        archive.writestr(f"OEBPS/{chapter_path(index)}", renderer.render(lang, labels.notes_title))
 
 
 def write_epub(

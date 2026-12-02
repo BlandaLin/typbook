@@ -98,6 +98,22 @@ class CaptureDraft:
         return LLMResponse("新译文", model, 10, 0, 10, 3)
 
 
+def test_legacy_language_tags_reuse_the_same_series_and_tm_rows(shared, volume):
+    repo, _ = volume("Reprint", QUOTE, target_language="zh-Hans")
+    repo.save_draft_result("p1", TRANSLATION, TRANSLATION)
+    with MemoryStore(shared) as store:
+        with store.db:
+            store.db.execute("UPDATE series_glossaries SET target_language='zh-CN'")
+            store.db.execute("UPDATE tm_entries SET target_language='zh-CN'")
+        assert store.list_series()[0]["target_language"] == "zh-Hans"
+        assert store.ingest_book_tm(repo, "Reprint", SERIES) == 1
+        assert store.list_series()[0]["tm_count"] == 1
+        for tag in ("zh-Hans", "ZH", "zh-CN"):
+            match, = store.query_tm_candidates(QUOTE, series_name=SERIES, target_language=tag)
+            assert match.exact and match.source_book == "Reprint"
+        assert not store.query_tm_candidates(QUOTE, series_name=SERIES, target_language="zh-HK")
+
+
 def test_fuzzy_match_is_dynamic_only_and_preserves_source(shared, volume):
     repo, _ = volume("New", VARIANT)
     baseline = build_chapter_prefix(translation_prefix(repo.get_book("New"), [], "eco"), "")

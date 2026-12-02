@@ -6,6 +6,7 @@ from pathlib import Path
 import pymupdf
 
 from typbook.domain.errors import TypbookError
+from typbook.domain.languages import normalize_source_language, normalize_target_language
 from typbook.domain.models import BookRecord, SourceType
 from typbook.parser.base import BookParser, ParseResult
 from typbook.parser.geometry import (
@@ -24,7 +25,7 @@ class PyMuPDFBookParser(BookParser):
     def parse(
         self, source: Path, *, pages: tuple[int, int] | None = None,
         title: str | None = None, author: str | None = None,
-        source_lang: str = "en", target_lang: str = "zh-CN", allow_low_text: bool = False,
+        source_lang: str = "en", target_lang: str = "zh-Hans", allow_low_text: bool = False,
     ) -> ParseResult:
         source = Path(source).resolve()
         with source.open("rb") as stream:
@@ -57,7 +58,8 @@ class PyMuPDFBookParser(BookParser):
                           source_type=SourceType.NATIVE_PDF,
                           title=title or meta.get("title") or source.stem,
                           author=author if author is not None else (meta.get("author") or ""),
-                          source_language=source_lang, target_language=target_lang)
+                          source_language=normalize_source_language(source_lang),
+                          target_language=normalize_target_language(target_lang))
         removed, intentional_blanks = strip_marginals(geometry, book.id, outline)
         logs = [log for log in removed if log.page in numbers]
         profile = build_profile([p for p in geometry if p.number not in covers])

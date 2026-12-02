@@ -3,6 +3,11 @@
 import json
 
 from typbook.domain.errors import StorageError
+from typbook.domain.languages import (
+    language_key,
+    normalize_source_language,
+    normalize_target_language,
+)
 from typbook.domain.models import ChapterStats, ParagraphRole, ParagraphStatus
 
 # Match Python str.strip() for directly inserted captionless figure records.
@@ -15,6 +20,31 @@ STATUS_FOR_COUNTS = (
 
 
 class TranslationRepositoryMixin:
+    def set_translation_languages(self, book_id, *, source=None, target=None):
+        with self.atomic():
+            book = self.get_book(book_id)
+            src = normalize_source_language(source) if source is not None else book.source_language
+            tgt = normalize_target_language(target) if target is not None else book.target_language
+            if (src, tgt) == (book.source_language, book.target_language):
+                return
+            if (language_key(src), language_key(tgt, target=True)) != (
+                language_key(book.source_language), language_key(book.target_language, target=True),
+            ):
+                translated = self.db.execute(
+                    """SELECT EXISTS(SELECT 1 FROM chapters WHERE book_id=? AND (title_tgt<>'' OR summary<>''))
+                       OR EXISTS(SELECT 1 FROM glossary_terms WHERE book_id=? AND term_tgt<>'')
+                       OR EXISTS(SELECT 1 FROM paragraphs p JOIN chapters c ON c.id=p.chapter_id
+                           WHERE c.book_id=? AND (p.translation<>'' OR p.text_final<>''
+                           OR p.text_draft<>'' OR p.text_polished<>''))""",
+                    (book_id, book_id, book_id),
+                ).fetchone()[0]
+                if translated or book.brief_prepared or book.approved_title:
+                    raise ValueError("This edition contains translated material. Parse into a new database "
+                                     "for a different language pair.")
+            self.db.execute(
+                "UPDATE books SET source_language=?,target_language=? WHERE id=?", (src, tgt, book_id),
+            )
+
     def list_chapter_stats(self, book_id, *, include_dividers=True):
         role_filter = "" if include_dividers else " AND p.role<>'divider'"
         counts = ", ".join(

@@ -57,5 +57,5 @@ class BookParser(Protocol):
     def parse(
         self, source: Path, *, pages: tuple[int, int] | None = None,
         title: str | None = None, author: str | None = None,
-        source_lang: str = "en", target_lang: str = "zh-CN", allow_low_text: bool = False,
+        source_lang: str = "en", target_lang: str = "zh-Hans", allow_low_text: bool = False,
     ) -> ParseResult: ...

@@ -89,7 +89,7 @@ def test_epub_container_package_and_navigation(repo, epub_book, tmp_path):
     assert identifier.text.startswith("urn:uuid:")
     assert package.findtext("./opf:metadata/dc:title", namespaces=NS) == f"河流 {SPECIAL}"
     assert package.findtext("./opf:metadata/dc:creator", namespaces=NS) == f"林泉 {SPECIAL}"
-    assert package.findtext("./opf:metadata/dc:language", namespaces=NS) == "zh-CN"
+    assert package.findtext("./opf:metadata/dc:language", namespaces=NS) == "zh-Hans"
     modified = package.findtext('.//opf:meta[@property="dcterms:modified"]', namespaces=NS)
     assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", modified)
 

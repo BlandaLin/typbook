@@ -2,6 +2,9 @@
 
 import re
 from dataclasses import dataclass, replace
+from unicodedata import combining
+
+from typbook.domain.languages import is_cyrillic, is_latin
 
 # Keep tabs and line endings. Other listed controls have no visible glyph.
 FORMAT_CONTROLS = dict.fromkeys(
@@ -12,7 +15,7 @@ FORMAT_CONTROLS = dict.fromkeys(
 GLYPH_NORMALIZATION = FORMAT_CONTROLS | str.maketrans({
     "ﬀ": "ff", "ﬁ": "fi", "ﬂ": "fl", "ﬃ": "ffi", "ﬄ": "ffl", "ﬅ": "ft", "ﬆ": "st",
 })
-WRAPPED_WORD_HYPHEN = re.compile(r"(?<=[A-Za-z])-\n(?=[a-z])")
+_WRAPPED_WORD = re.compile(r"([^\W\d_][\u0300-\u036f]*-)\r?\n(?=(.))")
 MARKER = re.compile(r"(?:[0-9]{1,3}|[*†‡§])")
 NOTE_LABEL_PATTERN = r"(?:\[(\d+)\]|(\d+)[.)]?|[*†‡§])"
 NOTE_LABEL = re.compile(NOTE_LABEL_PATTERN)
@@ -124,11 +127,26 @@ def cjk(char: str) -> bool:
             or "\U00020000" <= char <= "\U000323af" or "\uff00" <= char <= "\uffef")
 
 
+def wrapped_word(left: str, right: str) -> bool:
+    """Remove a line-end hyphen only between letters of the same alphabet."""
+    if not left.endswith("-") or not right or not right[0].islower():
+        return False
+    i = len(left) - 2
+    while i >= 0 and combining(left[i]):
+        i -= 1
+    return i >= 0 and ((is_latin(left[i]) and is_latin(right[0]))
+                       or (is_cyrillic(left[i]) and is_cyrillic(right[0])))
+
+
+def unwrap_words(text: str) -> str:
+    return _WRAPPED_WORD.sub(lambda m: m[1][:-1] if wrapped_word(m[1], m[2]) else m[0], text)
+
+
 def join_text(left, left_refs, right, right_refs, *, separator=None):
     """Choose the actual prefix first, then translate both sets of insertion points."""
     if separator is not None:
         prefix = left + separator
-    elif re.search(r"[A-Za-z]-$", left) and re.match(r"[a-z]", right):
+    elif wrapped_word(left, right):
         prefix = left[:-1]
     elif left and right and not (cjk(left[-1]) and cjk(right[0])):
         prefix = left + " "

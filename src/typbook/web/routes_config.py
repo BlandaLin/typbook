@@ -1,8 +1,11 @@
 """Configuration endpoints expose preferences and credential sources."""
 
+from dataclasses import asdict
+
 from fastapi import APIRouter, HTTPException, Request
 
 from typbook.domain.errors import RenderError
+from typbook.domain.languages import TARGET_LANGUAGES, publication_labels
 from typbook.renderer.typst_compiler import find_compiler
 from typbook.web.state import OCR_PROFILES, PROVIDERS, ConfigPatch
 
@@ -17,6 +20,7 @@ def _profiles(config):
         typst_available = False
     return {
         **config,
+        "publication_labels": {lang: asdict(publication_labels(lang)) for lang in TARGET_LANGUAGES},
         "typst_available": typst_available,
         "providers": {
             name: {field: item[field] for field in ("base_url", "fast_model", "smart_model")}

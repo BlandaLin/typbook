@@ -223,7 +223,7 @@ class ChapterXhtml:
     def _footnotes(self, heading: str) -> str:
         if not self.notes:
             return ""
-        parts = [f'<section class="footnotes"><h2>{heading}</h2>']
+        parts = [f'<section class="footnotes"><h2>{xml(heading)}</h2>']
         for note_id, note in self.notes.items():
             label = f"{xml(note.label)} " if note.label else ""
             links = "".join(f' <a class="backref" href="#{ref}">↩</a>' for ref in self.backrefs[note_id])

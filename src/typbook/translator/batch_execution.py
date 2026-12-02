@@ -27,7 +27,7 @@ class BatchResponse:
 
 def batch_responses(
     chat, model, system, group, polish, terms, anchor, stop_retries, aborted, stopping,
-    tm_matches=None,
+    tm_matches=None, *, target_language="zh-Hans",
 ):
     def request(prompt):
         if stopping():
@@ -40,10 +40,10 @@ def batch_responses(
 
     def prose_prompt(paragraphs):
         return batch_prompt(paragraphs, polish=polish, terms=terms, anchor=anchor,
-                            tm_matches=tm_matches)
+                            tm_matches=tm_matches, target_language=target_language)
 
     if group[0].role == ParagraphRole.TABLE:
-        yield from _table_responses(group[0], request, polish, terms, anchor, stop_retries)
+        yield from _table_responses(group[0], request, polish, terms, anchor, stop_retries, target_language)
         return
     if group[0].role == ParagraphRole.VERSE:
         yield from _verse_responses(group[0], request, prose_prompt, stop_retries, polish)
@@ -102,7 +102,7 @@ def _recover_units(paragraph, keys, request, prompt, parse, assemble, stop_retri
                 break
 
 
-def _table_responses(paragraph, request, polish, terms, anchor, stop_retries):
+def _table_responses(paragraph, request, polish, terms, anchor, stop_retries, target_language):
     source = source_grid(paragraph)
     if source is None:
         yield BatchResponse(None, failure=(paragraph, "Invalid source table grid"))
@@ -115,7 +115,8 @@ def _table_responses(paragraph, request, polish, terms, anchor, stop_retries):
     drafts = dict(draft.cells()) if draft is not None else None
 
     def prompt(selected):
-        return table_prompt(selected, drafts=drafts, polish=polish, terms=terms, anchor=anchor)
+        return table_prompt(selected, drafts=drafts, polish=polish, terms=terms, anchor=anchor,
+                            target_language=target_language)
 
     response = request(prompt(cells))
     if response is None:

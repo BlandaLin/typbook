@@ -1,7 +1,25 @@
-// Chinese reading edition. Font files are supplied by the environment.
+// Reading editions. Font files are supplied by the environment.
 #let serif = ("Source Han Serif SC", "Noto Serif CJK SC")
 #let sans = ("Source Han Sans SC", "Noto Sans CJK SC")
 #let kai = ("LXGW WenKai GB", ..serif)
+#let typefaces(lang) = {
+  if lang == "zh-Hant" {
+    let tc-serif = ("Source Han Serif TC", "Noto Serif CJK TC", ..serif)
+    (serif: tc-serif, sans: ("Source Han Sans TC", "Noto Sans CJK TC", ..sans),
+      kai: ("LXGW WenKai TC", ..tc-serif))
+  } else if lang == "en" {
+    let western = ("Libertinus Serif", "New Computer Modern")
+    (serif: western, sans: western, kai: western)
+  } else { (serif: serif, sans: sans, kai: kai) }
+}
+#let source-locale(lang) = {
+  if lang == "en" { (lang: "en", region: "US") }
+  else if lang == "zh-Hant" { (lang: "zh", region: "TW") }
+  else if lang == "zh-Hans" { (lang: "zh", region: "CN") }
+  else { (lang: lang, region: none) }
+}
+#let original-language = state("typbook.original-language", source-locale("en"))
+#let edition-language = state("typbook.edition-language", "zh-Hans")
 #let running-chapter = state("typbook.running-chapter", [])
 #let reading-mode = state("typbook.reading-mode", "monolingual")
 #let reading-theme = state("typbook.reading-theme", "academic-a5")
@@ -39,7 +57,7 @@
   else { heading(level: level, clean) }
 }
 
-#let colophon-page(info) = {
+#let colophon-page(info, sans: sans) = {
   set par(first-line-indent: 0pt, justify: false, leading: 0.55em)
   v(13mm)
   block(below: 1.15em, text(font: sans, size: 18pt, weight: "bold", info.title))
@@ -54,7 +72,11 @@
 
 #let book(title: "", author: "", running-title: auto, subtitle: none,
   original-title: none, mode: "monolingual", show-toc: false, latin-font: none,
-  recto: false, colophon: none, theme: "academic-a5", body) = {
+  recto: false, colophon: none, theme: "academic-a5", target-lang: "zh-Hans", source-lang: "en", body) = {
+  let traditional = target-lang == "zh-Hant"
+  let english = target-lang == "en"
+  let original-locale = source-locale(source-lang)
+  let (serif: serif, sans: sans, kai: kai) = typefaces(target-lang)
   let modern = theme != "academic-a5"
   let body-size = if modern { 11pt } else { 12pt }
   let s = body-size / 12pt
@@ -63,13 +85,18 @@
   set document(title: title, author: author)
   set text(font: body-font, size: body-size, lang: "zh", region: "CN",
     cjk-latin-spacing: auto, hyphenate: false)
-  show emph: it => text(font: kai, it.body)
+  set text(lang: "zh", region: "TW") if traditional
+  set text(lang: "en", region: "US", hyphenate: true) if english
   set par(justify: true, first-line-indent: (amount: 2em, all: true),
     leading: leading, spacing: leading)
+  set par(first-line-indent: 1.5em) if english
   show: content => {
-    show regex("[“”‘’…—–‥]"): set text(font: serif) if latin-font != none
-    show regex("\\p{Latin}+(?:[’‘]\\p{Latin}+)+"): set text(lang: "en", region: "US")
-    content
+    if english { content } else {
+      show emph: it => text(font: kai, it.body)
+      show regex("[“”‘’…—–‥]"): set text(font: serif) if latin-font != none
+      show regex("\\p{Latin}+(?:[’‘]\\p{Latin}+)+"): set text(lang: "en", region: "US")
+      content
+    }
   }
   let margins = if theme == "editorial-b5" { (top: 25mm, x: 25mm, bottom: 27mm) }
     else if modern { (top: 22mm, x: 20mm, bottom: 24mm) }
@@ -103,19 +130,23 @@
     if author != "" { block(above: 1.15em, text(size: 12pt, author)) }
     v(1fr)
     if original-title != none {
-      block(below: 0.7em, text(size: 9.5pt, lang: "en", region: "US",
+      block(below: 0.7em, text(size: 9.5pt, ..original-locale,
         fill: luma(95), original-title))
     }
-    block(text(size: 8pt, fill: luma(115))[中文排版 · Typbook])
+    let imprint = if english { [Typeset with Typbook] } else if traditional { [繁體排版 · Typbook] }
+      else { [中文排版 · Typbook] }
+    block(text(size: 8pt, fill: luma(115), imprint))
     v(0.12fr)
   }))
   if colophon != none {
-    page(header: none, footer: none, numbering: none, colophon-page(colophon))
+    page(header: none, footer: none, numbering: none, colophon-page(colophon, sans: sans))
   }
   if show-toc {
     page(header: none, footer: none, numbering: none, {
       set par(first-line-indent: 0pt, justify: false)
-      outline(title: [目录], indent: 2em, depth: 3)
+      if english or traditional {
+        outline(title: if english { [Contents] } else { [目錄] }, indent: 2em, depth: 3)
+      } else { outline(title: [目录], indent: 2em, depth: 3) }
     })
   }
   if recto { pagebreak(to: "odd", weak: true) }
@@ -144,6 +175,8 @@
   counter(page).update(1)
   reading-theme.update(theme)
   reading-mode.update(mode)
+  original-language.update(original-locale)
+  edition-language.update(target-lang)
   body
 }
 
@@ -161,6 +194,7 @@
 #let stacked-pair(src, tgt) = {
   context if reading-mode.get() == "bilingual" {
     block(below: 0.35em, {
+      set text(..original-language.get())
       set text(size: 0.82em, fill: luma(90), weight: "regular")
       set par(first-line-indent: 0pt, justify: false)
       src
@@ -175,7 +209,7 @@
     grid(columns: (0.92fr, 1.08fr), column-gutter: 1.4em,
       grid.vline(x: 1, stroke: 0.4pt + luma(205)),
       {
-        set text(size: 9.5pt, fill: luma(80), weight: "regular", lang: "en", region: "US")
+        set text(size: 9.5pt, fill: luma(80), weight: "regular", ..original-language.get())
         set par(first-line-indent: 0pt, justify: false, leading: 0.68em)
         src
       },
@@ -229,8 +263,8 @@
   if modern { v(0.6em) }
 }
 
-#let verse-block(body) = block(inset: (left: 2em), above: 0.8em, below: 0.8em, {
-  set text(font: kai)
+#let verse-block(body) = context block(inset: (left: 2em), above: 0.8em, below: 0.8em, {
+  set text(font: typefaces(edition-language.get()).kai)
   set par(first-line-indent: 0pt, justify: false, leading: 0.85em)
   body
 })
@@ -295,7 +329,11 @@
   set text(size: 10pt)
   set par(first-line-indent: 0pt, justify: false)
   if titled {
-    block(above: 2em, below: 0.7em, sticky: true, text(font: sans, weight: "bold")[注释])
+    context {
+      let lang = edition-language.get()
+      let title = if lang == "en" { [Notes] } else if lang == "zh-Hant" { [註釋] } else { [注释] }
+      block(above: 2em, below: 0.7em, sticky: true, text(font: typefaces(lang).sans, weight: "bold", title))
+    }
   }
   grid(columns: (20pt, 1fr), column-gutter: 0.75em, row-gutter: 0.6em,
     align: (right, left), ..items.map(item => (item.n, item.body)).flatten())

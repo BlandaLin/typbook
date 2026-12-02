@@ -4,18 +4,30 @@ import re
 from collections import defaultdict
 from collections.abc import Iterable
 from functools import cached_property
-from unicodedata import category, name, normalize
+from unicodedata import category, normalize
+
+from typbook.domain.languages import is_cyrillic, is_latin
+
+_GRAPHEME = re.compile(r".[\u0300-\u036f\u3099\u309a]*", re.DOTALL)
+
+
+def _fold(group: str) -> str:
+    # Latin accents can be lost in OCR. Keep Cyrillic letters and voiced kana distinct.
+    if not is_latin(group[0]):
+        return normalize("NFC", group.lower())
+    return "".join(c for c in normalize("NFD", group.lower()) if category(c) != "Mn")
 
 
 def normalize_term(text: str) -> str:
-    lowered = text.lower()
-    return lowered if lowered.isascii() else "".join(
-        c for c in normalize("NFD", lowered) if category(c) != "Mn"
-    )
+    return text.lower() if text.isascii() else _GRAPHEME.sub(lambda m: _fold(m[0]), text)
 
 
-def _latin_word(word: str) -> bool:
-    return word.isalpha() and (word.isascii() or all("LATIN " in name(c, "") for c in word))
+def _alphabet(word: str) -> str | None:
+    if word.isascii():
+        return "latin" if word.isalpha() else None
+    if all(is_cyrillic(c) for c in word):
+        return "cyrillic"
+    return "latin" if all(is_latin(c) for c in word) else None
 
 
 def _one_edit(left: str, right: str) -> bool:
@@ -43,7 +55,7 @@ class _Source:
 
     @cached_property
     def offsets(self) -> list[int]:
-        return [i for i, c in enumerate(self.text) for _ in normalize_term(c)]
+        return [m.start() for m in _GRAPHEME.finditer(self.text) for _ in _fold(m[0])]
 
     def spelling(self, start: int, end: int) -> str:
         if self.text.isascii():
@@ -60,21 +72,21 @@ class TermEvidence:
         self.sources = tuple(_Source(source) for source in sources)
 
     @cached_property
-    def words(self) -> dict[int, dict[str, tuple[_Source, int, int]]]:
+    def words(self) -> dict[tuple[str, int], dict[str, tuple[_Source, int, int]]]:
         by_length = defaultdict(dict)
         for source in self.sources:
             for match in re.finditer(r"\w+", source.normalized):
                 word = match[0]
-                if len(word) >= 6 and _latin_word(word):
-                    by_length[len(word)].setdefault(word, (source, *match.span()))
+                if len(word) >= 6 and (alphabet := _alphabet(word)):
+                    by_length[alphabet, len(word)].setdefault(word, (source, *match.span()))
         return by_length
 
     def match(self, term: str) -> str | None:
         normalized = normalize_term(term)
         if not normalized:
             return None
-        left = r"(?<!\w)" if _latin_word(normalized[0]) else ""
-        right = r"(?!\w)" if _latin_word(normalized[-1]) else ""
+        left = r"(?<!\w)" if _alphabet(normalized[0]) else ""
+        right = r"(?!\w)" if _alphabet(normalized[-1]) else ""
         pattern = re.compile(left + re.escape(normalized) + right)
         equivalent = None
         for source in self.sources:
@@ -87,9 +99,9 @@ class TermEvidence:
             return equivalent
 
         length = len(normalized)
-        if length >= 7 and _latin_word(normalized):
+        if length >= 7 and (alphabet := _alphabet(normalized)):
             for size in (length, length - 1, length + 1):
-                for word, (source, start, end) in self.words.get(size, {}).items():
+                for word, (source, start, end) in self.words.get((alphabet, size), {}).items():
                     if _one_edit(normalized, word):
                         return source.spelling(start, end)
         return None

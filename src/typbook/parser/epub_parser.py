@@ -11,6 +11,7 @@ from zipfile import BadZipFile, ZipFile
 
 from typbook.domain.errors import TypbookError
 from typbook.domain.headings import is_reference_heading
+from typbook.domain.languages import normalize_source_language, normalize_target_language
 from typbook.domain.models import (
     AssetRecord,
     BookRecord,
@@ -183,7 +184,7 @@ class EpubBookParser(BookParser):
     def parse(
         self, source: Path, *, pages: tuple[int, int] | None = None,
         title: str | None = None, author: str | None = None,
-        source_lang: str | None = None, target_lang: str = "zh-CN", allow_low_text: bool = False,
+        source_lang: str | None = None, target_lang: str = "zh-Hans", allow_low_text: bool = False,
     ) -> ParseResult:
         if pages is not None:
             raise TypbookError("EPUB input has no fixed page range; omit --pages.")
@@ -198,8 +199,8 @@ class EpubBookParser(BookParser):
                         id=digest, source_sha256=digest, source_path=str(source),
                         source_type=SourceType.EPUB, title=title or package.title or source.stem,
                         author=package.author if author is None else author,
-                        source_language=source_lang or package.language or "en",
-                        target_language=target_lang,
+                        source_language=normalize_source_language(source_lang or package.language or "en"),
+                        target_language=normalize_target_language(target_lang),
                     )
                     return _assemble(archive, package, book)
         except (BadZipFile, OSError) as exc:

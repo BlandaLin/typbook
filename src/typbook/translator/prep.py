@@ -4,6 +4,7 @@ import json
 from dataclasses import dataclass
 
 from typbook.domain.errors import StorageError, TypbookError
+from typbook.domain.languages import language_key
 from typbook.domain.models import (
     BookProfile,
     GlossaryTerm,
@@ -15,10 +16,10 @@ from typbook.domain.models import (
 from typbook.translator.batcher import unfence
 from typbook.translator.client import ChatMessage
 from typbook.translator.prompts import (
-    CHAPTER_SUMMARY_PROMPT,
     CHAPTER_TITLE_PROMPT,
-    PREP_BOOK_BRIEF_PROMPT,
-    PREP_GLOSSARY_PROMPT,
+    EN_TITLE,
+    HANT_STYLE,
+    prep_prompt,
     with_ocr_source_context,
 )
 from typbook.translator.tables import paragraph_evidence
@@ -67,17 +68,18 @@ class PrepTask:
     samples: list
     source_type: str = "native_pdf"
     include_translated_title: bool = True
+    target_language: str = "zh-Hans"
 
     @property
     def estimated_output_tokens(self):
         return 200 if self.stage == RunStage.SUMMARY else 350
 
     def messages(self):
-        prompt = CHAPTER_SUMMARY_PROMPT
-        if self.stage == RunStage.GLOSSARY:
-            prompt = PREP_BOOK_BRIEF_PROMPT if self.include_translated_title else PREP_GLOSSARY_PROMPT
+        target = language_key(self.target_language, target=True)
+        prompt = prep_prompt(target, glossary=self.stage == RunStage.GLOSSARY,
+                             include_title=self.include_translated_title)
         evidence = json.dumps({"title": self.title, "samples": self.samples}, ensure_ascii=False)
-        prompt = with_ocr_source_context(prompt, self.source_type)
+        prompt = with_ocr_source_context(prompt, self.source_type, target)
         return [ChatMessage("system", prompt), ChatMessage("user", evidence)]
 
     def save(self, repo, book_id, content, auto_approve=False):
@@ -135,6 +137,7 @@ class ChapterTitleTask:
     chapter_id: str
     title: str
     previous_title: str
+    target_language: str = "zh-Hans"
     stage = RunStage.SUMMARY
 
     @property
@@ -142,9 +145,13 @@ class ChapterTitleTask:
         return max(12, len(self.title))
 
     def messages(self, book_prefix):
+        target = language_key(self.target_language, target=True)
+        prompt = EN_TITLE if target == "en" else CHAPTER_TITLE_PROMPT
+        if target == "zh-Hant":
+            prompt += "\n" + HANT_STYLE
         return [
             ChatMessage("system", book_prefix.book_prefix.decode()),
-            ChatMessage("user", f"{CHAPTER_TITLE_PROMPT}\n\n{self.title}"),
+            ChatMessage("user", f"{prompt}\n\n{self.title}"),
         ]
 
     def save(self, repo, book_id, content, auto_approve=False):
@@ -163,22 +170,24 @@ def book_prep_task(repo, book_id, work, *, preset, translate_references=False, i
             book.profile != BookProfile() and (incoming_terms or repo.list_glossary_terms(book_id))
         ):
             samples = book_samples(repo, book_id, translate_references=translate_references)
-            return PrepTask(RunStage.GLOSSARY, book_id, book.title, samples, book.source_type)
+            return PrepTask(RunStage.GLOSSARY, book_id, book.title, samples, book.source_type,
+                            target_language=book.target_language)
     return None
 
 
 def chapter_prep_tasks(repo, work, *, preset, translate_references=False):
     prepare_context = preset != PresetName.ECO
-    source_type = None
+    book = None
     for target in work:
         chapter = target.chapter
+        if book is None or chapter.book_id != book.id:
+            book = repo.get_book(chapter.book_id)
         if chapter.needs_title_translation:
-            yield ChapterTitleTask(chapter.id, chapter.title_src, chapter.title_tgt)
+            yield ChapterTitleTask(chapter.id, chapter.title_src, chapter.title_tgt, book.target_language)
         if (
             prepare_context and not chapter.summary.strip()
             and any(paragraph_evidence(p) for p in target.paragraphs)
         ):
             samples = chapter_samples(repo, chapter.id, translate_references=translate_references)
-            if source_type is None:
-                source_type = repo.get_book(chapter.book_id).source_type
-            yield PrepTask(RunStage.SUMMARY, chapter.id, chapter.title, samples, source_type)
+            yield PrepTask(RunStage.SUMMARY, chapter.id, chapter.title, samples, book.source_type,
+                           target_language=book.target_language)

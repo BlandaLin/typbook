@@ -120,6 +120,19 @@
             </div>
 
             <div id="assetBadges" class="asset-badges" aria-label="保全资产"></div>
+            <div class="grid grid-cols-2 gap-2 text-xs">
+              <label>底本语种<select id="importSourceLang" class="field">
+                <option value="">自动（EPUB 元数据）</option>
+                <option value="en">英语</option><option value="fr">法语</option>
+                <option value="de">德语</option><option value="ru">俄语</option>
+                <option value="ja">日语</option><option value="zh">中文</option>
+                <option value="zh-Hans">简体中文</option><option value="zh-Hant">繁體中文</option>
+              </select></label>
+              <label>译本语种<select id="importTargetLang" class="field">
+                <option value="zh-Hans">简体中文</option><option value="zh-Hant">繁體中文</option>
+                <option value="en">英语</option>
+              </select></label>
+            </div>
             <div id="uploadZone" class="grid text-xs">
               <input id="uploadFile" type="file" accept=".pdf,.epub,.md,.markdown" hidden />
               <button id="uploadBtn" class="py-2 px-3 border border-[var(--border)] bg-[var(--background)] hover:border-[var(--foreground)] font-medium cursor-pointer transition-colors">
@@ -469,7 +482,7 @@
               <label id="renderModeOption" class="specimen-field" hidden>
                 <span>文字模式</span>
                 <select id="optRenderMode" class="field">
-                  <option value="monolingual">中文单语</option>
+                  <option value="monolingual">仅译文</option>
                   <option value="bilingual">原文与译文</option>
                 </select>
               </label>
@@ -478,7 +491,7 @@
                 <div class="flex flex-wrap items-center justify-between gap-2">
                   <label class="flex items-center gap-2 cursor-pointer">
                     <input id="optToc" type="checkbox" checked class="accent-[var(--primary)]" />
-                    <span>生成书前目录页</span>
+                    <span id="tocLabel">生成书前目录页</span>
                   </label>
                   <span id="typstStatus" class="font-mono text-[var(--muted-foreground)]"></span>
                 </div>
@@ -501,7 +514,8 @@
               </div>
               <div id="colophonOptions">
                 <label class="flex items-center gap-2 cursor-pointer">
-                  <input id="optColophon" type="checkbox" class="accent-[var(--primary)]" /> 附中文译例版权页
+                  <input id="optColophon" type="checkbox" class="accent-[var(--primary)]" />
+                  <span id="colophonLabel">附中文译例版权页</span>
                 </label>
               </div>
               <label class="flex items-center gap-2 cursor-pointer">

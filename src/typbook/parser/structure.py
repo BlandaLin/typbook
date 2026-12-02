@@ -21,7 +21,7 @@ from typbook.parser.native_headings import (
 )
 from typbook.parser.native_notes import endnote_start
 from typbook.parser.passage import NOTE_ROLES, STOP, TEXT_ROLES, page_follows
-from typbook.parser.text import NOTE, cjk, insert_note_markers
+from typbook.parser.text import NOTE, cjk, insert_note_markers, wrapped_word
 
 CONTINUATION_START = re.compile(r"[a-z,;.)\]，；。）；］】！？]")
 BYLINE = re.compile(r"\(([^()]+)\)\s*$")
@@ -77,9 +77,7 @@ def continues(previous, current, left, reference_left, transparent):
         return False
     # Test the outgoing physical page, even if it continues an earlier paragraph.
     tail_text = " ".join(line.text.visible for line in previous.lines if line.page == tail.page)
-    if STOP.search(tail_text) or (tail_text.endswith("-") and not (
-        re.search(r"[A-Za-z]-$", tail_text) and re.match(r"[a-z]", current.text)
-    )):
+    if STOP.search(tail_text) or (tail_text.endswith("-") and not wrapped_word(tail_text, current.text)):
         return False
     if DANGLING_WORD.search(tail_text) and current.text and not CONTINUATION_START.match(current.text):
         match = FIRST_WORD.match(current.text)

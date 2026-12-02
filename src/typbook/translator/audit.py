@@ -4,6 +4,7 @@ import json
 from collections.abc import Collection
 from dataclasses import asdict, dataclass
 
+from typbook.domain.languages import language_key
 from typbook.domain.models import ParagraphRole, ParagraphStatus
 from typbook.domain.tables import CAPTION_CELL, TableGrid, load_table_meta
 from typbook.storage.repository import BookRepository
@@ -53,13 +54,13 @@ def audit_book(
 ) -> AuditReport:
     """Scan the chosen chapters using the repository's resolved final translations."""
     book = repo.get_book(book_id)
-    cjk = book.target_language.lower().startswith(("zh", "ja", "ko"))
+    source_language = language_key(book.source_language)
+    target_language = language_key(book.target_language, target=True)
     approved = []
     glossary = []
     for term in repo.approved_terms(book_id):
         pattern = _term_pattern(term.term_src)
-        if term.term_src.isascii():
-            approved.append(pattern)
+        approved.append(pattern)
         if not term.local_context.strip() and len(term.term_src.split()) < 4:
             glossary.append((pattern, term.term_src, term.term_tgt))
 
@@ -68,7 +69,8 @@ def audit_book(
 
     def check(chapter_seq: int, paragraph_id: str | None, source: str, target: str) -> None:
         for severity, code, detail in _find_issues(
-            source, target, cjk=cjk, ocr=book.source_type == "ocr",
+            source, target, source_language=source_language, target_language=target_language,
+            ocr=book.source_type == "ocr",
             approved=approved, glossary=glossary,
         ):
             issues.append(AuditIssue(

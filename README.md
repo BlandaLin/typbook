@@ -1,6 +1,6 @@
 # Typbook
 
-**Book translation and Chinese typesetting with a local SQLite intermediate representation**
+**Multilingual scholarly translation and typesetting with a local SQLite intermediate representation**
 
 Typbook 将书籍拆成按章组织的段落，把原文、术语表、各版译文和用量记录保存在本地 SQLite。可以随时从检查点续跑，也可以只处理指定章节或段落。
 
@@ -8,7 +8,8 @@ Typbook 将书籍拆成按章组织的段落，把原文、术语表、各版译
 - **原生 EPUB 2 / EPUB 3 导入**。离线解析原版电子书，将章节、脚注、表格、诗节与配图一并保存到 SQLite。
 - **三层输入抗噪**。导入时清洗物理字形，翻译时按书籍来源添加上下文并匹配术语异写，质检时标记疑似粘连的年份。
 - **翻译和 OCR 受控并发**。用 `--concurrency N` 控制同时在途的请求数，默认 3。达到本次运行的费用阈值后，停止派发并保存已在途的结果。
-- **零 AI 译文质检**。`typbook audit` 离线检查英文残留、注号、数字和全局术语，可定位并重新排队待修段落。
+- **多语种学术出版（v0.9.1）**。英语、法语、德语、俄语和日语底本均可译为简体或繁体中文，中文底本可反向译为学术英文。Typst 和 EPUB 3 按目标语种生成目录、注释与版权页。
+- **零 AI 译文质检**。`typbook audit` 按翻译方向离线检查源文残留、注号、数字和全局术语，可定位并重新排队待修段落。
 - **丛书词库与翻译记忆（v0.9.0）**。同一丛书可共享核准术语，并在本机查找已译过的引文、正文和脚注。精确复用可省去该段的模型请求。
 - **三种阅读格式**。同一份译稿可导出 Typst PDF、带阅读器原生脚注的 EPUB 3，以及便于校对的 Markdown，均支持单语和双语。Typst 和 EPUB 3 共用三套排版主题。
 
@@ -80,6 +81,25 @@ uv run typbook estimate .\work\book.db
 ```powershell
 uv run typbook parse .\source.epub .\work\book.db
 ```
+
+### 选择语种与出版版式
+
+用 `--source-lang` 指定底本语种，用 `--target-lang` 选择出版语种。源语种可取 `en`、`fr`、`de`、`ru`、`ja`、`zh`、`zh-Hans` 或 `zh-Hant`。省略源语种时，EPUB 优先读取 `dc:language`，其他格式默认英语。Web 工作台可在系统配置中保存导入语种，也可在单次导入时覆盖。
+
+| 目标语种 | 兼容写法 | 出版效果 |
+| --- | --- | --- |
+| `zh-Hans`（默认） | `zh`、`zh-CN` | 简体字形、目录与注释，沿用原有中文字体链 |
+| `zh-Hant` | `zh-TW`、`zh-HK` | 繁体书体优先，嵌套引语使用「」与『』，前辅页使用繁体文案 |
+| `en` | `en-US` | 英文学术译稿，西文衬线字体、英文断词与 1.5 em 正文缩进 |
+
+```powershell
+uv run typbook parse .\history.epub --db .\work\history-tc.db --source-lang ru --target-lang zh-Hant
+uv run typbook parse .\monograph.md --db .\work\monograph-en.db --source-lang zh --target-lang en
+uv run typbook translate .\work\monograph-en.db --source-lang zh --target-lang en --preset literary --dry-run
+uv run typbook render .\work\monograph-en.db --format epub --colophon --output .\out\monograph.epub
+```
+
+翻译会沿用书库中的语种。可在首次翻译前用 `translate` 的语种参数更正它们；`--dry-run` 仅预演。已有译稿、章译名或已译术语的书籍，另建数据库即可制作另一种语言版本并保留原稿。解析、预算、质检与导出均可离线运行，翻译可连接本机模型服务。
 
 翻译前，用服务商当前的模型名和费率做一次预演。以下为 DeepSeek 的配置示例，采用 2026 年 11 月公布的高峰费率，单位为美元／百万 token。更新本地费率后可沿用同一组参数执行翻译，服务端实际命中量可在 `typbook status` 中查看。[DeepSeek 模型与价格](https://api-docs.deepseek.com/quick_start/pricing/)
 
@@ -273,7 +293,7 @@ uv run typbook glossary unify .\work\book.db "Cadets" "立宪民主党" --requeu
 
 ### 规则校样
 
-译完后运行 `typbook audit`，离线检查英文残留、注号缺失或改动、显著数字和年份缺失，以及已批准的全局术语偏离。默认以只读方式扫描已译段落和章标题，表格最多展示 50 条。用 `--severity high` 聚焦高优先级问题，`--json-out` 仍会导出所选章节的完整报告。数据库含多本书时用 `--book <ID>` 选书。
+译完后运行 `typbook audit`，离线检查源文残留、注号缺失或改动、显著数字和年份缺失，以及已批准的全局术语偏离。英法德文译中检查拉丁文字，俄文译中检查西里尔文字，日文译中检查假名，中文译英检查连续汉字。括号内保留的原词可用于学术查考。报告沿用规则码 `untranslated_or_english_leak`。默认以只读方式扫描已译段落和章标题，表格最多展示 50 条。用 `--severity high` 聚焦高优先级问题，`--json-out` 仍会导出所选章节的完整报告。数据库含多本书时用 `--book <ID>` 选书。
 
 ```powershell
 uv run typbook audit .\work\book.db --chapters 1,3-5 --json-out .\work\audit.json
@@ -309,7 +329,7 @@ uv run typbook render .\work\book.db --format markdown --mode bilingual --output
 
 导出 PDF 时需要本机 Typst CLI，可用 `--typst` 指定可执行文件。查找顺序为 `--typst`、`TYPBOOK_TYPST`、`PATH`、项目的 `.tools/typst/`。导出 Typst 源稿只需安装 Typbook。
 
-正文使用 **Source Han Serif SC / Noto Serif CJK SC**，标题使用 **Source Han Sans SC / Noto Sans CJK SC**，块引文优先使用 **LXGW WenKai GB**。字体由读者安装在系统中或存放于项目外的目录。模板已用 Typst 0.15.1 实编译。严格校样时应备齐所用样式声明的家族，包括备用家族。将下例路径改为自己的字体目录，用 `typst fonts` 核对家族名。
+简体版正文使用 **Source Han Serif SC / Noto Serif CJK SC**，标题使用相应的 Sans SC 字体，块引文优先使用 **LXGW WenKai GB**。繁体版正文和标题优先使用 **Source Han Serif TC / Noto Serif CJK TC** 与相应的 Sans TC 字体，楷体首选 **LXGW WenKai TC**。英文版采用 **Libertinus Serif / New Computer Modern**。字体可安装在系统中或存放于项目外的目录。模板已用 Typst 0.15.1 实编译。严格校样时应备齐所用样式声明的家族，包括备用家族。将下例路径改为自己的字体目录，用 `typst fonts` 核对家族名。
 
 ```powershell
 $env:TYPBOOK_FONT_PATH = 'D:\Fonts\SourceHan;D:\Fonts\Noto;D:\Fonts\LXGW'

@@ -3,6 +3,7 @@
 import json
 import re
 
+from typbook.domain.languages import language_key
 from typbook.domain.models import CleanAuditRecord
 
 HAN = r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U000323af]"
@@ -48,7 +49,7 @@ def _punctuation(value):
     return "".join(changes.get(i, ch) for i, ch in enumerate(value))
 
 
-def _quotes(text):
+def _quotes(text, outer, inner):
     stack = []
     result = []
     opening = "「『“‘"
@@ -64,16 +65,20 @@ def _quotes(text):
             result.append(ch)
             continue
         if opens:
-            result.append("‘" if len(stack) % 2 else "“")
+            result.append((inner if len(stack) % 2 else outer)[0])
             stack.append(ch)
         else:
             if stack:
                 stack.pop()
-            result.append("’" if len(stack) % 2 else "”")
+            result.append((inner if len(stack) % 2 else outer)[1])
     return "".join(result)
 
 
-def postclean(text, *, book_id="standalone", paragraph_id=None, page=None, stage=None):
+def postclean(text, *, target_language="zh-Hans", book_id="standalone", paragraph_id=None,
+              page=None, stage=None):
+    target = language_key(target_language, target=True)
+    if target == "en":
+        return text, []
     marker = "\ufdd0"
     while marker in text:
         marker += "\ufdd0"
@@ -125,6 +130,7 @@ def postclean(text, *, book_id="standalone", paragraph_id=None, page=None, stage
     if re.search(HAN, masked):
         apply("ellipsis", lambda v: in_context(v, r"(?<!\.)(?:\.{6}|\.{3})(?!\.)", lambda _: "……"))
         apply("punctuation", _punctuation)
-        apply("quotes", _quotes)
+        outer, inner = ("「」", "『』") if target == "zh-Hant" else ("“”", "‘’")
+        apply("quotes", lambda v: _quotes(v, outer, inner))
         apply("han_spaces", lambda v: re.sub(f"(?<={HAN}) +(?={HAN})", "", v))
     return restore(masked), events

@@ -129,7 +129,7 @@ class BookRecord(Record):
     source_type: SourceType = SourceType.NATIVE_PDF
     approved_title: str = ""
     source_language: Name = "en"
-    target_language: Name = "zh-CN"
+    target_language: Name = "zh-Hans"
     brief_prepared: bool = False
     profile: BookProfile = Field(default_factory=BookProfile)
 

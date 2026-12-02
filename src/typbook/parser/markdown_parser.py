@@ -7,6 +7,7 @@ from pathlib import Path
 
 from typbook.domain.errors import TypbookError
 from typbook.domain.headings import is_reference_heading
+from typbook.domain.languages import normalize_source_language, normalize_target_language
 from typbook.domain.models import (
     BookRecord,
     ChapterRecord,
@@ -26,7 +27,7 @@ from typbook.parser.markdown_blocks import (
     _kind,
 )
 from typbook.parser.markdown_elements import ASSET_URI, local_asset
-from typbook.parser.text import cjk, join_text, normalize_glyphs
+from typbook.parser.text import cjk, join_text, normalize_glyphs, wrapped_word
 
 ANCHOR = re.compile(r"^[ \t]*<!--[ \t]*typbook:page[ \t]+([1-9][0-9]*)[ \t]*-->[ \t]*$")
 TOKEN = re.compile(
@@ -193,7 +194,7 @@ def _continuation(left: str, right: str) -> str | None:
         return None
     if cjk(left.rstrip(CLOSERS + "—-")[-1:]) and cjk(right.lstrip("—-….")[:1]):
         return left + right
-    if CONTINUATION.match(right) or (
+    if wrapped_word(left, right) or CONTINUATION.match(right) or (
         right[:1].isupper() and (
             left.count("“") > left.count("”")
             or left.count("「") > left.count("」")
@@ -268,7 +269,7 @@ class MarkdownBookParser(BookParser):
     def parse(
         self, source: Path, *, pages: tuple[int, int] | None = None,
         title: str | None = None, author: str | None = None,
-        source_lang: str = "en", target_lang: str = "zh-CN", allow_low_text: bool = False,
+        source_lang: str = "en", target_lang: str = "zh-Hans", allow_low_text: bool = False,
         asset_root: Path | None = None,
     ) -> ParseResult:
         source = Path(source).resolve()
@@ -277,7 +278,8 @@ class MarkdownBookParser(BookParser):
         book = BookRecord(
             id=digest, source_sha256=digest, source_path=str(source), title=title or source.stem,
             source_type=SourceType.MARKDOWN,
-            author=author or "", source_language=source_lang, target_language=target_lang,
+            author=author or "", source_language=normalize_source_language(source_lang),
+            target_language=normalize_target_language(target_lang),
         )
         return self.parse_text(raw.decode("utf-8-sig"), book=book, pages=pages, asset_root=asset_root)
 

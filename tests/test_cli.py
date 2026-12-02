@@ -9,13 +9,53 @@ import pytest
 from typer.testing import CliRunner
 
 from typbook.cli.main import app
-from typbook.domain.models import ChapterRecord, ParagraphRecord, ParagraphRole, SourceType
+from typbook.domain.models import (
+    BookRecord,
+    ChapterRecord,
+    ParagraphRecord,
+    ParagraphRole,
+    SourceType,
+)
 from typbook.ocr.client import OCRPageResult
 from typbook.storage.db import connect
 from typbook.storage.repository import BookRepository
-from typbook.translator.client import OpenAICompatibleClient
+from typbook.translator.client import LLMResponse, OpenAICompatibleClient
 
 runner = CliRunner()
+
+
+def test_translate_language_override_preview_execution_and_resume(repo, db_path, monkeypatch):
+    book = repo.create_book(BookRecord(title="文献"))
+    chapter = ChapterRecord(book_id=book.id, position=1)
+    repo.add_chapters([chapter])
+    repo.add_paragraphs([ParagraphRecord(chapter_id=chapter.id, position=1, source_text="汇集史料。")])
+    messages_sent = []
+
+    class Translator:
+        def chat(self, messages, *, model):
+            messages_sent.append(messages)
+            return LLMResponse("The sources were collected.", model, 10, 0, 10, 5)
+
+    monkeypatch.setattr("typbook.cli.translation._client", lambda *a, **kw: nullcontext(Translator()))
+    command = ["translate", str(db_path), "--base-url", "http://localhost:11434", "--preset", "eco"]
+    languages = ["--source-lang", "zh-CN", "--target-lang", "EN-us"]
+    preview = runner.invoke(app, [*command, *languages, "--dry-run"])
+    assert preview.exit_code == 0, preview.output + repr(preview.exception)
+    assert not messages_sent and repo.get_book(book.id) == book
+
+    run = runner.invoke(app, [*command, *languages])
+    assert run.exit_code == 0, run.output + repr(run.exception)
+    (messages,) = messages_sent
+    assert "zh-Hans → en" in messages[0].content
+    saved = repo.get_book(book.id)
+    assert (saved.source_language, saved.target_language) == ("zh-Hans", "en")
+    (paragraph,) = repo.paragraphs(chapter.id)
+    assert paragraph.text_final == "The sources were collected."
+
+    wrong_edition = runner.invoke(app, [*command, "--target-lang", "zh-HK"])
+    assert wrong_edition.exit_code and "new database" in wrong_edition.output
+    assert repo.get_book(book.id) == saved and repo.paragraphs(chapter.id) == [paragraph]
+    assert len(messages_sent) == 1
 
 
 def test_chapters_show_global_paragraph_ids_including_dividers(repo, book, db_path, monkeypatch):

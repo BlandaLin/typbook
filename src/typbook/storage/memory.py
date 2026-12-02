@@ -5,9 +5,11 @@ import sqlite3
 import time
 from collections import defaultdict
 from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 
 from typbook.domain.errors import StorageError
+from typbook.domain.languages import language_key
 from typbook.domain.models import GlossaryTerm
 from typbook.storage.memory_tm import TM_ROLES, TM_SCHEMA, TranslationMemoryMixin
 from typbook.translator.memory_match import hamming_distance
@@ -43,6 +45,15 @@ def _series_name(name):
     return name.strip()
 
 
+def _series_languages(row):
+    return (language_key(row["source_language"]), language_key(row["target_language"], target=True))
+
+
+def _series_info(row):
+    source, target = _series_languages(row)
+    return {**row, "source_language": source, "target_language": target}
+
+
 def _enable_wal(db):
     # Simultaneous first opens can collide on SQLite's journal-mode lock upgrade,
     # which returns BUSY immediately even with a configured busy timeout.
@@ -71,6 +82,8 @@ class MemoryStore(TranslationMemoryMixin):
             self.db.execute("PRAGMA foreign_keys=ON")
             _enable_wal(self.db)
             self.db.create_function("hamming_distance", 2, hamming_distance, deterministic=True)
+            self.db.create_function("source_key", 1, language_key, deterministic=True)
+            self.db.create_function("target_key", 1, partial(language_key, target=True), deterministic=True)
             if not self.db.execute("SELECT 1 FROM sqlite_master WHERE name='tm_gram_index'").fetchone():
                 self.db.executescript("BEGIN IMMEDIATE;\n" + _GLOSSARY_SCHEMA + TM_SCHEMA + "COMMIT;")
         except (StorageError, sqlite3.Error) as exc:
@@ -98,7 +111,7 @@ class MemoryStore(TranslationMemoryMixin):
                 yield
 
     def list_series(self) -> list[dict]:
-        return [dict(row) for row in self.db.execute(_SERIES_SUMMARY + " ORDER BY name")]
+        return [_series_info(row) for row in self.db.execute(_SERIES_SUMMARY + " ORDER BY name")]
 
     def _get_series(self, name):
         row = self.db.execute(
@@ -111,6 +124,8 @@ class MemoryStore(TranslationMemoryMixin):
     def _ensure_series(self, name, description, source_language, target_language, *, for_tm=False):
         if not source_language.strip() or not target_language.strip():
             raise ValueError("Source and target languages are required")
+        source_language = language_key(source_language)
+        target_language = language_key(target_language, target=True)
         self.db.execute(
             """INSERT INTO series_glossaries(name,description,source_language,target_language)
             VALUES (?,?,?,?) ON CONFLICT(name) DO NOTHING""",
@@ -124,15 +139,15 @@ class MemoryStore(TranslationMemoryMixin):
 
     @staticmethod
     def _check_languages(row, source_language, target_language):
-        if (row["source_language"], row["target_language"]) != (source_language, target_language):
+        if _series_languages(row) != (source_language, target_language):
             raise ValueError(f"Language pair does not match series {row['name']!r}")
 
     def create_or_get_series(
-        self, name, description="", source_language="en", target_language="zh-CN",
+        self, name, description="", source_language="en", target_language="zh-Hans",
     ) -> dict:
         with self._transaction():
             series = self._ensure_series(name, description, source_language, target_language)
-            return dict(self.db.execute(_SERIES_SUMMARY + " WHERE s.id=?", (series["id"],)).fetchone())
+            return _series_info(self.db.execute(_SERIES_SUMMARY + " WHERE s.id=?", (series["id"],)).fetchone())
 
     def _touch(self, series_id):
         self.db.execute(
@@ -200,8 +215,8 @@ class MemoryStore(TranslationMemoryMixin):
         """Project the same merge for both read-only estimates and atomic book updates."""
         book = book_repo.get_book(book_id)
         series = self._get_series(series_name)
-        languages = (book.source_language, book.target_language)
-        if series["name"] == "default" and languages != (series["source_language"], series["target_language"]):
+        languages = (language_key(book.source_language), language_key(book.target_language, target=True))
+        if series["name"] == "default" and languages != _series_languages(series):
             return []
         self._check_languages(series, *languages)
         local = {

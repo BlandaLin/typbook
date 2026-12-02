@@ -9,6 +9,7 @@ from difflib import SequenceMatcher
 from unicodedata import normalize
 
 from typbook.domain.errors import RenderError
+from typbook.domain.languages import language_key
 from typbook.domain.models import (
     AssetRecord,
     BookRecord,
@@ -98,7 +99,7 @@ _NOTE_PREFIX = re.compile(
     r"|(\d+|[*†‡§])(?:[.)）、．:：]|\s))\s*"
 )
 _TRANSLATOR_NOTE = re.compile(
-    r"^(?:[【\[(（]?译(?:者)?注|translator[’']?s?\s+note\b)", re.IGNORECASE
+    r"^(?:[【\[(（]?[译譯](?:者)?[注註]|translator[’']?s?\s+note\b)", re.IGNORECASE
 )
 INLINE_NOTE = re.compile(r"\[\^([0-9]{1,3}|[*†‡§])\]")
 _CHAPTER_NUMBER = re.compile(
@@ -205,7 +206,7 @@ def _opening_duplicates(title: str, rows: list[ParagraphRecord]) -> set[str]:
 
 
 def _assemble_chapter(
-    title_src: str, title_tgt: str, index: int, rows: list[tuple[ParagraphRecord, TextPair]],
+    title_src: str, title_tgt: str, fallback_title: str, rows: list[tuple[ParagraphRecord, TextPair]],
     duplicates: set[str], assets: dict[str, AssetRecord | None], source_only: bool,
 ) -> Chapter:
     # Match a page note only to an unambiguous source anchor on its original page.
@@ -263,7 +264,7 @@ def _assemble_chapter(
         ))
 
     # Native PDF outlines commonly repeat the first printed heading as chapter metadata.
-    display_name = title_src or f"第 {index} 章"
+    display_name = title_src or fallback_title
     if opening_refs:
         # A bookmark need not carry the printed title's note anchors or its exact punctuation.
         labels = {ref.label for ref in opening_refs}
@@ -290,6 +291,7 @@ def read_manuscript(
     chapter_seq_indices: Collection[int] | None = None, source_only: bool = False,
 ) -> Manuscript:
     book = repository.get_book(book_id)
+    english = language_key(book.target_language, target=True) == "en"
     chapters = []
     assets: dict[str, AssetRecord | None] = {}
     translated = fallback = 0
@@ -325,8 +327,9 @@ def read_manuscript(
             rows.append((row, TextPair(row.source_text, target or row.source_text)))
         if selected_rows:
             title_tgt = "" if source_only else chapter.title_tgt.strip()
+            fallback_title = f"Chapter {index}" if english else f"第 {index} 章"
             chapters.append(_assemble_chapter(
-                chapter.title.strip(), title_tgt, index, rows, duplicates, assets, source_only,
+                chapter.title.strip(), title_tgt, fallback_title, rows, duplicates, assets, source_only,
             ))
     if fallback and not allow_partial:
         raise RenderError(

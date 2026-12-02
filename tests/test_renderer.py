@@ -336,7 +336,8 @@ def test_typst_colophon_recto_and_breakable_citations(repo, tmp_path):
     template = (tmp_path / "zh-book-v1.typ").read_text(encoding="utf-8")
     assert '#chapter([文献], recto: true)' in text and 'pagebreak(to: "odd", weak: true)' in template
     assert 'original-title: "Lenin’s Collected Documents"' in text and "参阅 Lenin’s Collected Documents。" in text
-    assert 'text(size: 9.5pt, lang: "en", region: "US",' in template
+    assert 'text(size: 9.5pt, ..original-locale,' in template
+    assert 'if lang == "en" { (lang: "en", region: "US") }' in template
     assert "colophon: (title: \"译本说明与版权信息\"" in text
     for item in (
         '("中文书名", "文献汇编")', '("原著书名", "Lenin’s Collected Documents")',

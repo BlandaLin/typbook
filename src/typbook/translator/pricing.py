@@ -7,6 +7,7 @@ from decimal import Decimal
 from math import ceil
 from pathlib import Path
 
+from typbook.domain.languages import language_key
 from typbook.domain.models import (
     DryRunEstimate,
     ModelPricing,
@@ -79,6 +80,7 @@ class _Budget:
     anthropic_cache: bool = False
     polish_anthropic_cache: bool = False
     independent_polish: bool = False
+    target_language: str = "zh-Hans"
     warm: dict[tuple[bool, str], set[bytes]] = field(default_factory=dict)
     hit: int = 0
     miss: int = 0
@@ -123,12 +125,13 @@ class _Budget:
 
     def batch(self, rate, prefix, group, terms, polish, tm_matches=None):
         if group[0].role == ParagraphRole.TABLE:
-            payload = _table_budget(group[0], terms, polish)
+            payload = _table_budget(group[0], terms, polish, self.target_language)
             if payload is None:
                 return
             prompt, output = payload
         else:
-            prompt = batch_prompt(group, polish=polish, terms=terms, tm_matches=tm_matches)
+            prompt = batch_prompt(group, polish=polish, terms=terms, tm_matches=tm_matches,
+                                  target_language=self.target_language)
             output = sum(draft_length(p) for p in group)
             if len(group) > 1:
                 output += sum(estimate_tokens(f'<p id="{p.id}"></p>') for p in group)
@@ -158,7 +161,7 @@ def draft_length(p):
     return _draft_size(p.source_text)
 
 
-def _table_budget(paragraph, terms, polish):
+def _table_budget(paragraph, terms, polish, target_language):
     grid = source_grid(paragraph)
     if grid is None or not (cells := translation_cells(grid)):
         return None
@@ -173,7 +176,8 @@ def _table_budget(paragraph, terms, polish):
         _draft_size(value) + estimate_tokens(f'<cell r="{r}" c="{c}"></cell>')
         for (r, c), value in cells.items()
     )
-    return table_prompt(cells, drafts=drafts, polish=polish, terms=terms), output
+    return table_prompt(cells, drafts=drafts, polish=polish, terms=terms,
+                        target_language=target_language), output
 
 
 def estimate_book(
@@ -207,7 +211,8 @@ def estimate_book(
     polish_cache = anthropic_cache if polish_anthropic_cache is None else polish_anthropic_cache
     estimates = []
     for mode in [PresetName(preset)] if preset else PresetName:
-        budget = _Budget(anthropic_cache, polish_cache, independent_polish or anthropic_cache != polish_cache)
+        budget = _Budget(anthropic_cache, polish_cache, independent_polish or anthropic_cache != polish_cache,
+                         target_language=language_key(book.target_language, target=True))
         work = plan_work(
             repository,
             book_id,

@@ -4,6 +4,7 @@ import heapq
 import json
 import math
 
+from typbook.domain.languages import language_key
 from typbook.translator.memory_match import (
     INDEX_THRESHOLD,
     MIN_FUZZY_LENGTH,
@@ -39,6 +40,7 @@ CREATE TABLE IF NOT EXISTS tm_gram_index (
 class TranslationMemoryMixin:
     def ingest_book_tm(self, book_repo, book_id, series_name=None, *, roles=TM_ROLES) -> int:
         book = book_repo.get_book(book_id)
+        languages = (language_key(book.source_language), language_key(book.target_language, target=True))
         roles = frozenset(roles)
         with self._transaction():
             series = self._ensure_series(
@@ -57,6 +59,12 @@ class TranslationMemoryMixin:
                     continue
                 digest = norm_hash(normalized)
                 features = Grams.from_normalized(normalized)
+                # Reuse a legacy entry's stored tags so its existing unique key and gram index survive.
+                existing = self.db.execute(
+                    """SELECT source_language,target_language FROM tm_entries WHERE norm_hash=?
+                    AND series_id IS ? AND source_key(source_language)=? AND target_key(target_language)=?
+                    ORDER BY id LIMIT 1""", (digest, series_id, *languages),
+                ).fetchone()
                 entry_id = self.db.execute(
                     """INSERT INTO tm_entries
                     (series_id,source_language,target_language,source_text,target_text,norm_hash,
@@ -64,7 +72,7 @@ class TranslationMemoryMixin:
                     ON CONFLICT DO UPDATE SET source_text=excluded.source_text,
                     target_text=excluded.target_text, role=excluded.role, source_book=excluded.source_book,
                     updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') RETURNING id""",
-                    (series_id, book.source_language, book.target_language, source, target, digest,
+                    (series_id, *(existing or languages), source, target, digest,
                      row["role"], features.simhash(), features.token_count, len(normalized), book.title),
                 ).fetchone()[0]
                 if len(normalized) >= MIN_FUZZY_LENGTH:
@@ -91,10 +99,12 @@ class TranslationMemoryMixin:
             series = self._get_series(series_name)
             scope.append("series_id IS ?")
             params.append(None if series["name"] == "default" else series["id"])
-        for field, value in (("source_language", source_language), ("target_language", target_language)):
-            if value is not None:
-                scope.append(f"{field}=?")
-                params.append(value)
+        if source_language is not None:
+            scope.append("source_key(source_language)=?")
+            params.append(language_key(source_language))
+        if target_language is not None:
+            scope.append("target_key(target_language)=?")
+            params.append(language_key(target_language, target=True))
         select = "SELECT source_text,target_text,source_book FROM tm_entries WHERE "
         if scope:
             select += " AND ".join(scope) + " AND "

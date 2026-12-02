@@ -12,7 +12,7 @@ from threading import RLock
 from typing import Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import ConfigDict, Field, field_validator
 
 from typbook.domain.errors import TypbookError
 from typbook.http_api import is_loopback
@@ -28,6 +28,7 @@ from typbook.renderer.base import RenderTheme
 from typbook.translator.client import TranslationProvider, polish_vendor_key_env
 from typbook.translator.polish import PolishReasoning
 from typbook.web.book_catalog import BookCatalog
+from typbook.web.import_languages import ImportLanguages
 from typbook.web.translation_settings import translation_routes
 
 Provider = Literal["deepseek", "openai", "anthropic", "gemini", "ollama"]
@@ -68,7 +69,7 @@ KEY_NAMES = tuple(dict.fromkeys((
 _SECRET_FIELDS = {"api_key": "translation", "ocr_api_key": "ocr", "polish_api_key": "polish"}
 
 
-class Preferences(BaseModel):
+class Preferences(ImportLanguages):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     provider: Provider = "deepseek"

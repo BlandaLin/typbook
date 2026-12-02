@@ -439,7 +439,7 @@ def test_markdown_cli_parse_replace_estimate_and_typst_render(tmp_path):
         book, = repo.list_books()
         assert book.source_type == SourceType.MARKDOWN
         assert (book.title, book.author, book.source_language, book.target_language) == (
-            "Custom title", "Author", "fr", "zh-TW",
+            "Custom title", "Author", "fr", "zh-Hant",
         )
         assert book.source_sha256 == sha256(source.read_bytes()).hexdigest()
         chapter, = repo.chapters(book.id)

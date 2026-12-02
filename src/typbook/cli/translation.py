@@ -66,6 +66,18 @@ def _client(provider, *, max_tokens, **options):
     return OpenAICompatibleClient(**options)
 
 
+def _estimate_with_languages(repo, book_id, source, target, dry_run, **options):
+    if source is None and target is None:
+        return estimate_book(repo, book_id, **options)
+    # Preparation, memory lookup and prefix estimation must all see the same edition.
+    with repo.atomic():
+        repo.set_translation_languages(book_id, source=source, target=target)
+        estimates = estimate_book(repo, book_id, **options)
+        if dry_run:
+            repo.db.rollback()
+        return estimates
+
+
 def translate(
     db_path: Path,
     preset: PresetName = PresetName.BALANCED,
@@ -103,6 +115,8 @@ def translate(
     memory_db: MemoryDBOption = None,
     tm_reuse_exact: ReuseOption = False,
     book: BookOption = None,
+    source_lang: Annotated[str | None, typer.Option(help="Override the stored source language.")] = None,
+    target_lang: Annotated[str | None, typer.Option(help="Publication language: zh-Hans, zh-Hant, or en.")] = None,
     pricing: Annotated[
         Path | None, typer.Option(help="Local JSON rates for custom model names.")
     ] = None,
@@ -142,7 +156,9 @@ def translate(
             "series": series, "memory_db": memory_db, "tm_reuse_exact": tm_reuse_exact,
         }
         cache = routes.cache_options()
-        (estimate,) = estimate_book(repo, record.id, **options, **cache)
+        (estimate,) = _estimate_with_languages(
+            repo, record.id, source_lang, target_lang, dry_run, **options, **cache,
+        )
         print_unpriced_models(estimate.unpriced_models)
         empty_paragraph_scope = paragraphs is not None and not (
             estimate.requests or estimate.tm_reused_paragraphs

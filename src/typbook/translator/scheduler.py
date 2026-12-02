@@ -191,7 +191,7 @@ def prepare_book(
         session.prepare(
             PrepTask(
                 RunStage.GLOSSARY, book_id, book.title, samples, book.source_type,
-                include_translated_title=False,
+                include_translated_title=False, target_language=book.target_language,
             ),
             auto_approve_glossary,
         )

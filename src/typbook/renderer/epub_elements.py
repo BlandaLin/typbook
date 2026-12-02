@@ -29,6 +29,12 @@ THEME_STYLES = """\
   text-align: left; padding-bottom: .5em; border-bottom: 1px solid #aaa;
   font-family: "Noto Sans CJK SC", "Source Han Sans SC", sans-serif;
 }
+html[lang="zh-Hant"] .theme-editorial-b5 h1, html[lang="zh-Hant"] .theme-bilingual-spread h1 {
+  font-family: "Source Han Sans TC", "Noto Sans CJK TC", sans-serif;
+}
+html[lang="en"] .theme-editorial-b5 h1, html[lang="en"] .theme-bilingual-spread h1 {
+  font-family: "Source Sans 3", Arial, sans-serif;
+}
 .theme-editorial-b5 .book-figure, .theme-bilingual-spread .book-figure { margin: 1.8em 0; }
 .theme-editorial-b5 .table-wrap, .theme-bilingual-spread .table-wrap { margin: 1.6em 0; }
 .theme-editorial-b5 .book-table th, .theme-editorial-b5 .book-table td,

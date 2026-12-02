@@ -7,9 +7,13 @@ from dataclasses import dataclass
 from hashlib import sha256
 
 from typbook.domain.errors import PrefixInvariantError
+from typbook.domain.languages import language_key
 from typbook.domain.models import BookRecord, GlossaryTerm, ParagraphRecord
 from typbook.translator.prompts import (
     BATCH_POLISH_INSTRUCTIONS,
+    EN_POLISH,
+    EN_TRANSLATION,
+    HANT_STYLE,
     LATIN_APPENDIX_RULE,
     NOTE_REFERENCE_RULE,
     SYSTEM_TRANSLATION_RULES,
@@ -19,9 +23,15 @@ from typbook.translator.prompts import (
 _APPENDIX_LETTER = re.compile(r"^\s*(?i:appendix)\s+([A-Z])\b(?!['’])")
 
 
-def _appendix_rule(chapter_titles):
+def _appendix_rule(chapter_titles, target):
     letters = {ord(match[1]) for title in chapter_titles if (match := _APPENDIX_LETTER.match(title))}
-    return [LATIN_APPENDIX_RULE] if any(letter + 1 in letters for letter in letters) else []
+    if not any(letter + 1 in letters for letter in letters):
+        return []
+    if target == "en":
+        return ["Preserve the uppercase Latin letters used to number appendices."]
+    if target == "zh-Hant":
+        return ["附錄標題及文內指稱均須保留大寫拉丁字母，例如「附錄 I」。"]
+    return [LATIN_APPENDIX_RULE]
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,9 +72,12 @@ def _escape(value: str) -> str:
 def build_book_prefix(
     book: BookRecord, approved_terms: Iterable[GlossaryTerm], chapter_titles=(), *, polish=False,
 ) -> BookPrefix:
+    target = language_key(book.target_language, target=True)
+    source = language_key(book.source_language)
+    # Keep the v0.9.0 wire spelling for the simplified edition's cache digests.
     fields = (
-        ("source_language", book.source_language),
-        ("target_language", book.target_language),
+        ("source_language", source),
+        ("target_language", "zh-CN" if target == "zh-Hans" else target),
         ("approved_title", book.approved_title),
         ("genre", book.profile.genre),
         ("era", book.profile.era),
@@ -72,16 +85,24 @@ def build_book_prefix(
         ("extra_notes", book.profile.extra_notes),
     )
     lines = [
-        with_ocr_source_context(SYSTEM_TRANSLATION_RULES, book.source_type),
+        with_ocr_source_context(EN_TRANSLATION if target == "en" else SYSTEM_TRANSLATION_RULES,
+                                book.source_type, target),
+        *([HANT_STYLE] if target == "zh-Hant" else []),
         *(f"{k}\t{_escape(v)}" for k, v in fields if v),
-        *_appendix_rule(chapter_titles),
+        *_appendix_rule(chapter_titles, target),
     ]
     if polish:
-        lines.extend(("[仅在请求润色时执行]", BATCH_POLISH_INSTRUCTIONS))
-    return _with_glossary(lines, book.id, approved_terms, include_local=polish)
+        if target == "en":
+            lines.append(EN_POLISH)
+        else:
+            rules = BATCH_POLISH_INSTRUCTIONS
+            if source != "en":
+                rules = rules.replace("英文原文", "原文").replace("沿袭英文", "沿袭原文")
+            lines.extend(("[仅在请求润色时执行]", rules))
+    return _with_glossary(lines, book.id, approved_terms, include_local=polish, target=target)
 
 
-def _with_glossary(lines, book_id, approved_terms, *, include_local=False):
+def _with_glossary(lines, book_id, approved_terms, *, include_local=False, target="zh-Hans"):
     lines.append("[glossary]")
     terms = sorted(
         (t for t in approved_terms if t.approved and (include_local or not t.local_context.strip())),
@@ -103,7 +124,8 @@ def _with_glossary(lines, book_id, approved_terms, *, include_local=False):
         else:
             lines.append("\t".join(fields))
     if local:
-        lines.append("[语境限定词表，仅在语境匹配时锁定]")
+        lines.append("[glossary: lock only in matching context]" if target == "en"
+                     else "[语境限定词表，仅在语境匹配时锁定]")
         lines.extend(local)
     return BookPrefix(("\n".join(lines) + "\n").encode("utf-8"))
 
@@ -130,10 +152,17 @@ def build_dynamic_suffix(
 
 def translation_prefix(book, terms, preset, chapter_titles=()):
     if preset == "eco":
-        lines = [
-            f"忠实翻译，保留数字、语气并遵循核定术语。{book.source_language} → {book.target_language}",
-            with_ocr_source_context(NOTE_REFERENCE_RULE, book.source_type),
-            *_appendix_rule(chapter_titles),
-        ]
+        target = language_key(book.target_language, target=True)
+        source = language_key(book.source_language)
+        if target == "en":
+            lines = [with_ocr_source_context(EN_TRANSLATION, book.source_type, target),
+                     f"{source} → en"]
+        else:
+            wire_target = "zh-CN" if target == "zh-Hans" else target
+            lines = [f"忠实翻译，保留数字、语气并遵循核定术语。{source} → {wire_target}",
+                     with_ocr_source_context(NOTE_REFERENCE_RULE, book.source_type)]
+            if target == "zh-Hant":
+                lines.append(HANT_STYLE)
+        lines.extend(_appendix_rule(chapter_titles, target))
         return _with_glossary(lines, book.id, terms)
     return build_book_prefix(book, terms, chapter_titles, polish=preset == "literary")

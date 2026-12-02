@@ -137,7 +137,7 @@ def parse(
     source_lang: Annotated[
         str | None, typer.Option(help="Override the source language (EPUB metadata or en by default).")
     ] = None,
-    target_lang: str = "zh-CN",
+    target_lang: Annotated[str, typer.Option(help="Publication language: zh-Hans, zh-Hant, or en.")] = "zh-Hans",
     replace: Annotated[bool, typer.Option("--replace", help="Replace the book with the same source SHA256.")] = False,
     allow_low_text: Annotated[bool, typer.Option("--allow-low-text", help="Accept sparse readable text.")] = False,
 ) -> None:
@@ -241,7 +241,7 @@ def render(
         bool, typer.Option("--recto", help="Start Typst chapters on odd-numbered pages.")
     ] = False,
     colophon: Annotated[
-        bool, typer.Option("--colophon", help="Add the Chinese edition information page.")
+        bool, typer.Option("--colophon", help="Add the edition information page in the publication language.")
     ] = False,
     book: BookOption = None,
     theme: Annotated[RenderTheme, typer.Option(help="Layout theme for Typst and EPUB 3.")] = (
