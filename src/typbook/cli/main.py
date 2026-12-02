@@ -29,6 +29,7 @@ from typbook.cli.common import (
 )
 from typbook.cli.estimate import estimate
 from typbook.cli.glossary import app as glossary_app
+from typbook.cli.memory import app as memory_app
 from typbook.cli.ocr import ocr
 from typbook.cli.translation import translate
 from typbook.domain.errors import ScanOnlyPdfError, TypbookError
@@ -204,6 +205,7 @@ def parse(
 app.command()(chapters)
 app.command()(skip_chapter)
 app.add_typer(glossary_app, name="glossary")
+app.add_typer(memory_app, name="memory")
 app.command()(audit)
 app.command()(estimate)
 app.command()(translate)

@@ -26,7 +26,8 @@ _SENTENCE_END = re.compile(rf"[。！？…]+{_SENTENCE_SUFFIX}|[.!?]+{_SENTENCE
 
 
 def batches(
-    paragraphs: Iterable[ParagraphRecord], max_batch_chars=2400, max_batch_items=8, *, polish=False
+    paragraphs: Iterable[ParagraphRecord], max_batch_chars=2400, max_batch_items=8, *,
+    polish=False, tm_matches=None,
 ):
     if min(max_batch_chars, max_batch_items) < 1:
         raise ValueError("Batch limits must be positive")
@@ -34,6 +35,8 @@ def batches(
     size = 0
     for p in paragraphs:
         length = len(p.source_text) + (len(p.text_draft) if polish else 0)
+        if tm_matches and (match := tm_matches.get(p.id)):
+            length += len(match.target_text)
         if batch and (
             len(batch) >= max_batch_items
             or size + length > max_batch_chars
@@ -59,7 +62,7 @@ def last_sentence(text):
     return text[start:].strip()
 
 
-def encode_batch(batch, *, polish=False):
+def encode_batch(batch, *, polish=False, tm_matches=None):
     """Serialize source and draft text through XML escaping, including IDs and roles."""
     nodes = []
     for p in batch:
@@ -69,6 +72,8 @@ def encode_batch(batch, *, polish=False):
             ET.SubElement(node, "draft").text = p.text_draft
         else:
             node.text = p.source_text
+        if tm_matches and (match := tm_matches.get(p.id)):
+            ET.SubElement(node, "tm", score=match.display_score).text = match.target_text
         nodes.append(ET.tostring(node, encoding="unicode"))
     return "\n".join(nodes)
 
@@ -96,7 +101,7 @@ def _prompt_context(sources, terms, anchor):
     return parts
 
 
-def batch_prompt(batch, *, polish=False, terms=(), anchor=None):
+def batch_prompt(batch, *, polish=False, terms=(), anchor=None, tm_matches=None):
     single = len(batch) == 1
     if single:
         parts = [SINGLE_POLISH_INSTRUCTIONS if polish else SINGLE_DRAFT_INSTRUCTIONS]
@@ -105,10 +110,13 @@ def batch_prompt(batch, *, polish=False, terms=(), anchor=None):
     parts.extend(_prompt_context((p.source_text for p in batch), terms, anchor))
     if single and batch[0].role == ParagraphRole.VERSE:
         parts.append("逐行处理，每行与原文一一对应。严格保留换行和空行，禁止合并或增删行。")
-    if single and not polish:
+    has_memory = tm_matches and any(p.id in tm_matches for p in batch)
+    if has_memory:
+        parts.append("tm 元素为历史参考译文。请依当前原文、注号和核定术语翻译，只输出当前译文。")
+    if single and not polish and not has_memory:
         parts.append("原文\n" + batch[0].source_text)
     else:
-        parts.append(encode_batch(batch, polish=polish))
+        parts.append(encode_batch(batch, polish=polish, tm_matches=tm_matches))
     return "\n".join(parts)
 
 

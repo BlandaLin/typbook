@@ -152,6 +152,12 @@ function setBookBusy(busy) {
 
 async function selectBook(id) {
   const epoch = ++state.epoch;
+  if (id !== state.bookId) {
+    $("seriesSelect").replaceChildren(new Option("未启用", ""));
+    $("tmReuseExact").checked = false;
+    $("newSeriesForm").classList.add("hidden");
+    $("newSeriesName").value = "";
+  }
   state.bookId = id;
   state.book = state.books.find(book => book.id === id);
   setBookBusy(Boolean(id));
@@ -318,6 +324,12 @@ function updateButtons() {
     node.disabled = !available || running || state.glossaryToolsBusy;
   });
   $("exportGlossaryBtn").disabled = !available;
+  const seriesBusy = !available || running || state.glossaryToolsBusy;
+  $("seriesSelect").disabled = seriesBusy;
+  all("#newSeriesForm button, #newSeriesName").forEach(node => { node.disabled = seriesBusy; });
+  for (const id of ["pullSeriesBtn", "pushSeriesBtn", "tmReuseExact"]) {
+    $(id).disabled = seriesBusy || !$("seriesSelect").value;
+  }
   const review = $("pauseForGlossary").checked;
   const ready = state.terms.length > 0 &&
     (!review || (state.book?.brief_prepared && state.terms.every(term => term.approved)));
@@ -390,7 +402,7 @@ async function updateEstimate() {
       method: "POST", body: {
         preset: state.preset, chapters: checkedChapters(), retranslate: false, retry_failed: true,
         translate_references: $("translateReferences").checked,
-        polish_endnotes: $("polishEndnotes").checked,
+        polish_endnotes: $("polishEndnotes").checked, ...memoryOptions(),
       },
     });
   } catch (error) {
@@ -404,7 +416,8 @@ async function updateEstimate() {
   const [estimate] = result.estimates;
   state.estimate = {...estimate, independent_polish: result.polish_route?.independent};
   renderPolishEstimate(result);
-  $("estParas").textContent = `${estimate.paragraphs} 段`;
+  $("estParas").textContent = `${estimate.paragraphs} 段` +
+    (estimate.tm_reused_paragraphs ? ` · 记忆复用 ${estimate.tm_reused_paragraphs} 段` : "");
   const formatTokens = count => count == null ? "—" : `${(count / 1000).toFixed(1)}k`;
   $("estTokens").textContent = `${formatTokens(estimate.input_cache_hit_tokens)} / ${formatTokens(estimate.input_cache_miss_tokens)}`;
   const unknown = estimate.unpriced_models || result.unpriced_models || [];
@@ -449,7 +462,7 @@ async function ingest(body) {
 
 async function refreshStep(status) {
   if (!state.bookId || state.bookLoading) return;
-  if (state.step === 2) await Promise.all([loadGlossary(), loadStyleCard(status)]);
+  if (state.step === 2) await Promise.all([loadGlossary(), loadStyleCard(status), loadSeries()]);
   if (state.step === 3) {
     const {mode, pages, pending} = state.specimen;
     if (mode === "pdf" && !pages.length && !pending) refreshBookPreview();
@@ -474,6 +487,60 @@ async function loadGlossary() {
   if (epoch !== state.epoch) return;
   state.terms = terms;
   renderGlossary();
+}
+
+function memoryOptions() {
+  const series = $("seriesSelect").value;
+  return series ? {series, tm_reuse_exact: $("tmReuseExact").checked} : {};
+}
+
+async function loadSeries(preferred) {
+  const epoch = state.epoch;
+  const {series} = await api("/memory/series");
+  if (epoch !== state.epoch) return;
+  const select = $("seriesSelect");
+  const selected = preferred ?? select.value;
+  const compatible = series.filter(item => item.source_language === state.book.source_language &&
+    item.target_language === state.book.target_language);
+  const create = new Option("新建词库…", "");
+  create.dataset.create = "true";
+  select.replaceChildren(new Option("未启用", ""), ...compatible.map(item =>
+    new Option(`${item.name}（${item.term_count} 词 / ${item.tm_count} 段）`, item.name)), create);
+  select.value = compatible.some(item => item.name === selected) ? selected : "";
+  $("newSeriesForm").classList.add("hidden");
+  updateButtons();
+}
+
+async function createSeries(event) {
+  event.preventDefault();
+  const name = $("newSeriesName").value.trim();
+  if (!name) return;
+  await runGlossaryTool(async epoch => {
+    const created = await api("/memory/series", {method: "POST", body: {
+      name, source_language: state.book.source_language, target_language: state.book.target_language,
+    }});
+    if (epoch !== state.epoch) return;
+    $("newSeriesName").value = "";
+    await loadSeries(created.name);
+    if (epoch !== state.epoch) return;
+    notice(`已选择「${created.name}」。`, "glossaryToolStatus");
+    await updateEstimate();
+  });
+}
+
+async function transferSeries(action) {
+  const series = $("seriesSelect").value;
+  if (!series) return;
+  await runGlossaryTool(async epoch => {
+    const push = action === "push";
+    const result = await api(bookPath(`/memory/${action}`), {
+      method: "POST", body: push ? {series, include_tm: true} : {series},
+    });
+    if (epoch !== state.epoch) return;
+    notice(push ? `已回写 ${result.term_count} 条术语、${result.tm_count} 段译文。` :
+      `已挂载「${series}」，导入 ${result.term_count} 条术语。`, "glossaryToolStatus");
+    await Promise.all([push ? loadSeries(series) : loadGlossary(), updateEstimate()]);
+  });
 }
 
 function stamp(row, index = 0) {
@@ -605,7 +672,8 @@ function renderTelemetry() {
   const job = state.job;
   const completed = job?.progress?.completed ?? 0;
   const total = job?.progress?.total ?? 0;
-  const pct = total ? Math.min(100, Math.round(completed * 100 / total)) : 0;
+  const pct = total ? Math.min(100, Math.round(completed * 100 / total)) :
+    (job?.tm_reused_paragraphs && job.state === "succeeded" ? 100 : 0);
   const labels = {queued: "排队", running: "运行", succeeded: "完成", failed: "熔断", cancelling: "正在停止", cancelled: "已停止"};
   const unit = job?.kind === "ocr" ? "页" : "次请求";
   const cost = Number(job?.cost_usd || 0);
@@ -620,6 +688,7 @@ function renderTelemetry() {
   $("progressBar").parentElement.setAttribute("aria-valuenow", pct);
   $("progressPct").textContent = `${pct}%`;
   $("progressLabel").textContent = job ? `${completed} / ${total} ${unit}` : "—";
+  if (job?.tm_reused_paragraphs) $("progressLabel").textContent += ` · 记忆复用 ${job.tm_reused_paragraphs} 段`;
   $("liveCacheHit").textContent = job?.cache_hit_rate == null ? "—" : `${(Number(job.cache_hit_rate) * 100).toFixed(1)}%`;
   $("liveCostUsd").textContent = job ? `$${cost.toFixed(5)}` : "—";
   $("headerBudget").textContent = `$${cost.toFixed(5)} / ${cap ? "$" + cap : "—"}`;
@@ -715,7 +784,8 @@ async function startJob(kind) {
     Object.assign(body, {pages, dpi});
   }
   if (kind === "translate") Object.assign(body, {preset: state.preset, retry_failed: true,
-    require_approved_glossary: $("pauseForGlossary").checked, polish_endnotes: $("polishEndnotes").checked});
+    require_approved_glossary: $("pauseForGlossary").checked, polish_endnotes: $("polishEndnotes").checked,
+    ...memoryOptions()});
   if (kind === "ocr") body.retry_failed = true;
   const job = await api(bookPath(`/${kind}`), {method: "POST", body});
   if (epoch !== state.epoch) return;
@@ -1640,6 +1710,18 @@ function bindActions() {
   });
   handle("maxCostInput", "input", renderTelemetry);
   handle("glossarySearch", "input", renderGlossary);
+  handle("seriesSelect", "change", async event => {
+    const create = Boolean(event.target.selectedOptions[0]?.dataset.create);
+    $("newSeriesForm").classList.toggle("hidden", !create);
+    $("tmReuseExact").checked = false;
+    updateButtons();
+    if (create) $("newSeriesName").focus();
+    await updateEstimate();
+  });
+  handle("newSeriesForm", "submit", createSeries);
+  handle("pullSeriesBtn", "click", () => transferSeries("pull"));
+  handle("pushSeriesBtn", "click", () => transferSeries("push"));
+  handle("tmReuseExact", "change", updateEstimate);
   handle("scanGlossaryBtn", "click", () => scanGlossary());
   handle("addCandidatesBtn", "click", () => scanGlossary(true));
   handle("importGlossaryBtn", "click", () => $("glossaryFile").click());

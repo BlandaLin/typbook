@@ -131,6 +131,14 @@ class TranslationRepositoryMixin:
             (text_polished, text_final, text_final, preset, meta_json, paragraph_id),
         )
 
+    def save_memory_result(self, paragraph_id, translation, *, preset):
+        """A reused final translation is complete even when a literary run is resumed."""
+        self._update_one(
+            """UPDATE paragraphs SET text_draft=?,text_polished=?,text_final=?,translation=?,
+            status='polished',error_message='',preset=? WHERE id=? AND status='pending'""",
+            (translation, translation, translation, translation, preset, paragraph_id),
+        )
+
     def mark_paragraph_failed(self, paragraph_id, error_message, *, expected_status=None):
         self._update_one(
             """UPDATE paragraphs SET status='failed',error_message=?

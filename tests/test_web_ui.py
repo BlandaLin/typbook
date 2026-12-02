@@ -38,6 +38,7 @@ def workbench(tmp_path):
     environ = {"DEEPSEEK_API_KEY": ENV_KEY}
     app = create_app(
         workspace=workspace, config_path=config_path, session_token=TOKEN, environ=environ,
+        memory_db=tmp_path / "memory.db",
     )
     with TestClient(app) as client:
         yield client, workspace, config_path
@@ -101,6 +102,7 @@ def test_web_static_resources_and_cookie_bootstrap(workbench):
     html = activated.text
     for label in (
         "建书与预算", "翻译与术语", "校样与出书", "SYSTEM CONFIG", "奇数页起章", "附中文译例版权页",
+        "丛书词库", "挂载词库", "回写词库与记忆", "复用精确匹配译文",
     ):
         assert label in html
     for resource in ("styles.css", "app.js"):
@@ -143,6 +145,93 @@ def test_web_static_resources_and_cookie_bootstrap(workbench):
     assert not re.search(r"[(（]\s*--toc\s*[)）]", static)
     assert not re.search(r"(?<![A-Za-z])[A-Za-z]:[\\/]|s[k]-[A-Za-z0-9]", static)
     assert not re.search(r"\b(?:mockBooks|mockAudits|demoBooks|demoData|Test Book|Sample Cartographer)\b", static)
+
+
+def test_web_series_memory_authentication_and_cross_book_reuse(workbench, monkeypatch):
+    client, workspace, _ = workbench
+    source = "The archive preserves the original catalogue of the coastal survey."
+    target = "档案馆保存着海岸调查的原始目录。"
+    series = {"series": "coastal-surveys"}
+
+    def post(path, body):
+        response = client.post(path, headers=AUTH, json=body)
+        assert response.is_success, response.text
+        return response.json()
+
+    def import_quote(name, suffix):
+        file = workspace / name
+        file.write_text(f"> {source}\n{suffix}", encoding="utf-8")
+        result = post("/api/books/ingest", {"path": name})
+        return "/api/books/" + result["book_id"]
+
+    first, second = import_quote("first.md", ""), import_quote("second.md", "\n")
+    assert first != second
+    catalog = "/api/memory/series"
+    assert client.get(catalog).status_code == 403
+    for path, body in (
+        (catalog, {"name": series["series"]}),
+        (first + "/memory/push", series),
+        (second + "/memory/pull", series),
+        (second + "/memory/search", {**series, "query": source}),
+    ):
+        assert client.post(path, json=body).status_code == 403
+    assert client.get(catalog, headers=AUTH).json()["series"] == []
+    created = post(catalog, {"name": series["series"], "description": "海岸调查系列"})
+    assert created["name"] == series["series"]
+
+    post(first + "/glossary", {"term_src": "catalogue", "term_tgt": "目录", "approved": True})
+    post(first + "/glossary", {"term_src": "archive", "term_tgt": "文库", "approved": True})
+    post(first + "/glossary", {"term_src": "survey", "term_tgt": "调查", "approved": False})
+    post(second + "/glossary", {"term_src": "archive", "term_tgt": "档案馆", "approved": True})
+    paragraph, = client.get(first + "/paragraphs", headers=AUTH).json()["paragraphs"]
+    edited = client.patch(
+        first + "/paragraphs/" + paragraph["id"], headers=AUTH, json={"translation": target},
+    )
+    assert edited.is_success, edited.text
+    pushed = post(first + "/memory/push", {**series, "include_tm": True})
+    assert pushed == {"term_count": 2, "tm_count": 1}
+    entry, = client.get(catalog, headers=AUTH).json()["series"]
+    assert (entry["term_count"], entry["tm_count"]) == (2, 1)
+    assert client.post(second + "/estimate", headers=AUTH, json={
+        "series": "unknown-collection",
+    }).status_code == 422
+    assert post(second + "/memory/pull", series)["term_count"] == 1
+    terms = client.get(second + "/glossary", headers=AUTH).json()["terms"]
+    assert {t["term_src"]: t["term_tgt"] for t in terms if t["approved"]} == {
+        "catalogue": "目录", "archive": "档案馆",
+    }
+    match, = post(second + "/memory/search", {**series, "query": source, "limit": 1})["matches"]
+    assert match["exact"] and match["score"] == 1 and match["target_text"] == target
+    assert client.post(second + "/memory/push", headers=AUTH, json={
+        **series, "memory_db": "untrusted.db",
+    }).status_code == 422
+
+    book_id = second.rsplit("/", 1)[-1]
+    with connect(workspace / ".typbook/books" / f"{book_id}.db") as db:
+        repo = BookRepository(db)
+        chapter, = repo.chapters(book_id)
+        repo.save_chapter_title(chapter.id, "正文", previous_title=chapter.title_tgt)
+
+    configured = client.patch("/api/config", headers=AUTH, json={"provider": "ollama"})
+    assert configured.is_success and not configured.json()["fast_model"]
+    options = {**series, "preset": "eco", "tm_reuse_exact": True}
+    estimate, = post(second + "/estimate", options)["estimates"]
+    assert estimate["requests"] == 0 and estimate["tm_reused_paragraphs"] == 1
+
+    def unexpected_client(*args):
+        raise AssertionError("Exact reuse should finish before creating a model client")
+
+    monkeypatch.setattr(job_workers, "make_translation_client", unexpected_client)
+    gated = post(second + "/translate", {**options, "require_approved_glossary": True})
+    review = data_frames(client.get(f"/api/jobs/{gated['job_id']}/events", headers=AUTH))[-1]
+    assert review["error"]["code"] == "glossary_unprepared"
+    job = post(second + "/translate", {**options, "require_approved_glossary": False})
+    events = client.get(f"/api/jobs/{job['job_id']}/events", headers=AUTH)
+    report = data_frames(events)[-1]
+    assert report["state"] == "succeeded", report
+    assert report["tm_reused_paragraphs"] == 1 and report["progress"]["completed"] == 0
+    saved, = client.get(second + "/paragraphs", headers=AUTH).json()["paragraphs"]
+    assert saved["target_excerpt"] == target
 
 
 def _catalog_db(path, book_id, title):

@@ -154,13 +154,13 @@ class ChapterTitleTask:
         repo.save_chapter_title(self.chapter_id, title, previous_title=self.previous_title)
 
 
-def book_prep_task(repo, book_id, work, *, preset, translate_references=False):
+def book_prep_task(repo, book_id, work, *, preset, translate_references=False, incoming_terms=()):
     if preset != PresetName.ECO and any(
         paragraph_evidence(p) for target in work for p in target.paragraphs
     ):
         book = repo.get_book(book_id)
         if not book.brief_prepared and not (
-            book.profile != BookProfile() and repo.list_glossary_terms(book_id)
+            book.profile != BookProfile() and (incoming_terms or repo.list_glossary_terms(book_id))
         ):
             samples = book_samples(repo, book_id, translate_references=translate_references)
             return PrepTask(RunStage.GLOSSARY, book_id, book.title, samples, book.source_type)

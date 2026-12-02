@@ -9,6 +9,7 @@ Typbook 将书籍拆成按章组织的段落，把原文、术语表、各版译
 - **三层输入抗噪**。导入时清洗物理字形，翻译时按书籍来源添加上下文并匹配术语异写，质检时标记疑似粘连的年份。
 - **翻译和 OCR 受控并发**。用 `--concurrency N` 控制同时在途的请求数，默认 3。达到本次运行的费用阈值后，停止派发并保存已在途的结果。
 - **零 AI 译文质检**。`typbook audit` 离线检查英文残留、注号、数字和全局术语，可定位并重新排队待修段落。
+- **丛书词库与翻译记忆（v0.9.0）**。同一丛书可共享核准术语，并在本机查找已译过的引文、正文和脚注。精确复用可省去该段的模型请求。
 - **三种阅读格式**。同一份译稿可导出 Typst PDF、带阅读器原生脚注的 EPUB 3，以及便于校对的 Markdown，均支持单语和双语。Typst 和 EPUB 3 共用三套排版主题。
 
 ```mermaid
@@ -234,6 +235,25 @@ uv run typbook glossary export .\work\book.db .\work\glossary.json
 ```
 
 编辑候选表的 `term_zh` 列后可导入锁定。CSV 支持 `term_src,term_zh,category,note`，也可用 `term_tgt` 作为译名列。JSON 使用同名字段的对象数组。省略 `--approve` 可先导入待审词条。工作台第 2 步也支持扫描、导入和导出。
+
+## 丛书级共享术语库与翻译记忆
+
+第一卷定稿后，用 `memory push` 将核准术语回写到命名词库。加上 `--include-tm` 可同时收录已初译或已润色的正文、引文、脚注、尾注等段落，保留最终译文和来源书名。原文与译文的注号须一致。首次回写会创建词库。
+
+```powershell
+uv run typbook memory push ./work/volume-1.db --series russian-history --include-tm
+uv run typbook memory list
+uv run typbook memory search "The municipal council preserved the records" --series russian-history --limit 5
+uv run typbook memory pull ./work/volume-2.db --series russian-history
+uv run typbook estimate ./work/volume-2.db --series russian-history --tm-reuse-exact
+uv run typbook translate ./work/volume-2.db --series russian-history --tm-reuse-exact
+```
+
+选用 `--series` 后，翻译会自动拉取相同源语言和目标语言的词库，保留本书已有的核准译法。单独运行 `pull` 可以提前审阅，用 `--no-approve` 导入待审词条，用 `--overwrite` 显式替换已有定译。多个书目共用一份书库时，`push` 和 `pull` 可用 `--book` 指定书目。
+
+检索和估算均在本机完成。规范化后至少 24 个字符的段落参与模糊检索，默认相似度门槛为 0.78。每段只将最佳命中的历史译文写入动态请求的 `<tm>` 标签，书级缓存前缀沿用同一套核准术语。启用 `--tm-reuse-exact` 时，规范化原文精确匹配，且本段、历史原文与译文的注号集合一致，才会直接写入定稿。`translate --dry-run` 可预览请求数和可复用段数。
+
+共享数据库默认位于 `~/.typbook/memory.db`。设置 `TYPBOOK_MEMORY_DB` 可更换 CLI 和工作台使用的库，单次命令可用 `--memory-db` 指定文件。工作台第 2 步的「丛书词库」可创建或选择词库，用「挂载词库」预装术语，用「回写词库与记忆」保存当前书目的术语和译文。
 
 ## 本地译文质检
 

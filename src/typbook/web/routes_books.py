@@ -36,6 +36,8 @@ class ChapterSkip(BaseModel):
 
 
 class EstimateOptions(BaseModel):
+    series: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)] | None = None
+    tm_reuse_exact: bool = False
     preset: PresetName | None = None
     chapters: list[PositiveInt] | None = None
     translate_references: bool = False
@@ -149,29 +151,38 @@ def estimate(request: Request, book_id: str, options: EstimateOptions | None = N
     defaults = prefs if provider == prefs["provider"] else PROVIDERS[provider]
     fast_model = options.fast_model or defaults["fast_model"]
     smart_model = options.smart_model or defaults["smart_model"] or fast_model
-    if not fast_model:
+    if not fast_model and not (options.series and options.tm_reuse_exact):
         raise HTTPException(422, "Configure a fast model for the selected provider")
     slots = ModelSlotConfig(
         fast_model=fast_model, smart_model=smart_model, polish_model=prefs["polish_model"] or None,
-    )
+    ) if fast_model else ModelSlotConfig()
     routes = translation_routes(
         prefs, provider=provider, base_url=options.base_url or defaults["base_url"],
         polish_model=slots.effective_polish_model,
     )
-    independent = routes.independent_endpoint or state.config.polish_credential(routes) is not None
+    independent = routes.independent_endpoint or bool(
+        fast_model and options.preset in (None, PresetName.LITERARY) and state.config.polish_credential(routes)
+    )
     rates = {rate.model: rate for rate in options.pricing}
     if len(rates) != len(options.pricing):
         raise HTTPException(422, "Each model needs a single pricing entry")
-    with connect(path, read_only=True) as connection:
-        estimates = estimate_book(
-            BookRepository(connection), book.id, pricing=rates,
-            slots=slots,
-            chapter_seq_indices=options.chapters, preset=options.preset,
-            translate_references=options.translate_references, retranslate=options.retranslate,
-            retry_failed=options.retry_failed, polish_endnotes=options.polish_endnotes,
-            **routes.estimate_options(independent_polish=independent),
-        )
-    literary = any(item.preset == PresetName.LITERARY for item in estimates)
+    try:
+        with connect(path, read_only=True) as connection:
+            estimates = estimate_book(
+                BookRepository(connection), book.id, pricing=rates,
+                slots=slots,
+                chapter_seq_indices=options.chapters, preset=options.preset,
+                translate_references=options.translate_references, retranslate=options.retranslate,
+                retry_failed=options.retry_failed, polish_endnotes=options.polish_endnotes,
+                memory_db=request.app.state.memory_db, series=options.series,
+                tm_reuse_exact=options.tm_reuse_exact,
+                **routes.estimate_options(independent_polish=independent),
+            )
+    except ValueError:
+        raise HTTPException(422, "Check the series and translation estimate options") from None
+    if not fast_model and any(item.requests or not item.tm_reused_paragraphs for item in estimates):
+        raise HTTPException(422, "Configure a fast model for the selected provider")
+    literary = bool(fast_model) and any(item.preset == PresetName.LITERARY for item in estimates)
     return {
         "estimates": [
             {**item.model_dump(), "requests": item.requests, "total_tokens": item.total_tokens}

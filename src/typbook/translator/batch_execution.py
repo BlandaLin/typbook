@@ -27,6 +27,7 @@ class BatchResponse:
 
 def batch_responses(
     chat, model, system, group, polish, terms, anchor, stop_retries, aborted, stopping,
+    tm_matches=None,
 ):
     def request(prompt):
         if stopping():
@@ -38,7 +39,8 @@ def batch_responses(
             raise
 
     def prose_prompt(paragraphs):
-        return batch_prompt(paragraphs, polish=polish, terms=terms, anchor=anchor)
+        return batch_prompt(paragraphs, polish=polish, terms=terms, anchor=anchor,
+                            tm_matches=tm_matches)
 
     if group[0].role == ParagraphRole.TABLE:
         yield from _table_responses(group[0], request, polish, terms, anchor, stop_retries)
@@ -68,7 +70,8 @@ def batch_responses(
             if response is None:
                 return
             try:
-                value = parse_single(response.content, paragraph.id if polish else None)
+                tagged = polish or (tm_matches and paragraph.id in tm_matches)
+                value = parse_single(response.content, paragraph.id if tagged else None)
             except BatchAlignmentError as exc:
                 failure = (paragraph, str(exc)) if attempt else None
                 yield BatchResponse(response, failure=failure)

@@ -50,6 +50,8 @@ class PrepOptions(_Options):
 
 
 class TranslateOptions(PrepOptions):
+    series: _TermText | None = None
+    tm_reuse_exact: bool = False
     preset: PresetName = PresetName.BALANCED
     retry_failed: bool = False
     retranslate: bool = False
@@ -117,6 +119,7 @@ def _start(request, book_id, kind, options):
         work = partial(
             run_translation, db_path=db_path, record_id=record.id,
             config=state.config, preferences=preferences, options=options,
+            memory_db=request.app.state.memory_db,
         )
 
     def run(job):

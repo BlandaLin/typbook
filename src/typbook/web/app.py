@@ -12,7 +12,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from typbook.domain.errors import TypbookError
-from typbook.web import routes_books, routes_config, routes_jobs, routes_proof
+from typbook.web import routes_books, routes_config, routes_jobs, routes_memory, routes_proof
 from typbook.web.jobs import JobManager
 from typbook.web.security import open_session, protect_session
 from typbook.web.state import ConfigStore, Workbench
@@ -25,6 +25,7 @@ def create_app(
     db: Path | str | None = None,
     *,
     config_path: Path | str | None = None,
+    memory_db: Path | None = None,
     session_token: str | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> FastAPI:
@@ -54,9 +55,10 @@ def create_app(
         openapi_url=None, docs_url=None, redoc_url=None,
     )
     app.state.workbench = workbench
+    app.state.memory_db = memory_db or workbench.config.environ.get("TYPBOOK_MEMORY_DB")
     app.state.session_token = session_token or secrets.token_urlsafe(24)
     app.middleware("http")(protect_session)
-    for routes in (routes_books, routes_jobs, routes_proof, routes_config):
+    for routes in (routes_books, routes_jobs, routes_proof, routes_config, routes_memory):
         app.include_router(routes.router)
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
 

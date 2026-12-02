@@ -5,7 +5,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from decimal import Decimal
 from math import ceil
-from types import MappingProxyType
+from pathlib import Path
 
 from typbook.domain.models import (
     DryRunEstimate,
@@ -16,74 +16,11 @@ from typbook.domain.models import (
 )
 from typbook.storage.repository import BookRepository
 from typbook.translator.batcher import batch_prompt, batches, table_prompt
+from typbook.translator.default_rates import DEFAULT_PRICING
 from typbook.translator.planning import can_polish, plan_work
 from typbook.translator.prefix import build_chapter_prefix, translation_prefix
 from typbook.translator.prep import ChapterTitleTask, book_prep_task, chapter_prep_tasks
 from typbook.translator.tables import draft_grid, source_grid, translation_cells
-
-
-def _claude_rate(model: str, input_per_m: int, output_per_m: int) -> ModelPricing:
-    return ModelPricing(
-        model=model,
-        input_cache_hit_per_1m=input_per_m * Decimal("0.1"),
-        input_cache_miss_per_1m=input_per_m,
-        cache_write_per_m=input_per_m * Decimal("1.25"),
-        output_per_1m=output_per_m,
-    )
-
-
-# Reference USD per million. Use --pricing for provider, tier or gateway-specific rates.
-# https://api-docs.deepseek.com/news/news1226/ and https://api-docs.deepseek.com/news/news250120/
-DEFAULT_PRICING = MappingProxyType(
-    {
-        "deepseek-chat": ModelPricing(
-            model="deepseek-chat",
-            input_cache_hit_per_1m="0.07",
-            input_cache_miss_per_1m="0.27",
-            output_per_1m="1.10",
-        ),
-        "deepseek-reasoner": ModelPricing(
-            model="deepseek-reasoner",
-            input_cache_hit_per_1m="0.14",
-            input_cache_miss_per_1m="0.55",
-            output_per_1m="2.19",
-            reasoning_output_multiplier="5.0",
-        ),
-        "deepseek-flash": ModelPricing(
-            model="deepseek-flash",
-            input_cache_hit_per_1m="0.006",
-            input_cache_miss_per_1m="0.30",
-            output_per_1m="1.20",
-        ),
-        "deepseek-v4-pro": ModelPricing(
-            model="deepseek-v4-pro",
-            input_cache_hit_per_1m="0.044",
-            input_cache_miss_per_1m="1.32",
-            output_per_1m="3.96",
-        ),
-        "gpt-4o": ModelPricing(
-            model="gpt-4o",
-            input_cache_hit_per_1m="1.25",
-            input_cache_miss_per_1m="2.50",
-            output_per_1m="10.00",
-        ),
-        "gpt-4o-mini": ModelPricing(
-            model="gpt-4o-mini",
-            input_cache_hit_per_1m="0.075",
-            input_cache_miss_per_1m="0.15",
-            output_per_1m="0.60",
-        ),
-        "gemini-2.5-flash": ModelPricing(
-            model="gemini-2.5-flash",
-            input_cache_hit_per_1m="0.03",
-            input_cache_miss_per_1m="0.30",
-            output_per_1m="2.50",
-        ),
-        "claude-sonnet-4-5": _claude_rate("claude-sonnet-4-5", 3, 15),
-        "claude-opus-4-5": _claude_rate("claude-opus-4-5", 5, 25),
-        "claude-haiku-4-5": _claude_rate("claude-haiku-4-5", 1, 5),
-    }
-)
 
 _TOKEN_PART = re.compile(r"[A-Za-z0-9]+|\s+|.", re.DOTALL)
 DEFAULT_SLOTS = ModelSlotConfig()
@@ -184,14 +121,14 @@ class _Budget:
         self.prep_requests += 1
         self.add(rate, hit, inputs - hit - write, task.estimated_output_tokens, write)
 
-    def batch(self, rate, prefix, group, terms, polish):
+    def batch(self, rate, prefix, group, terms, polish, tm_matches=None):
         if group[0].role == ParagraphRole.TABLE:
             payload = _table_budget(group[0], terms, polish)
             if payload is None:
                 return
             prompt, output = payload
         else:
-            prompt = batch_prompt(group, polish=polish, terms=terms)
+            prompt = batch_prompt(group, polish=polish, terms=terms, tm_matches=tm_matches)
             output = sum(draft_length(p) for p in group)
             if len(group) > 1:
                 output += sum(estimate_tokens(f'<p id="{p.id}"></p>') for p in group)
@@ -257,10 +194,15 @@ def estimate_book(
     polish_anthropic_cache=None,
     independent_polish=False,
     polish_endnotes=False,
+    memory_db: Path | None = None,
+    series: str | None = None,
+    tm_threshold: float = 0.78,
+    tm_reuse_exact: bool = False,
 ) -> list[DryRunEstimate]:
     rates = model_rates(pricing)
     book = repository.get_book(book_id)
-    terms = repository.approved_terms(book_id)
+    approved = repository.approved_terms(book_id)
+    query_cache = {} if series is not None else None
     chapter_titles = [c.title_src for c in repository.chapters(book_id)]
     polish_cache = anthropic_cache if polish_anthropic_cache is None else polish_anthropic_cache
     estimates = []
@@ -277,9 +219,22 @@ def estimate_book(
             translate_references=translate_references,
             polish_endnotes=polish_endnotes,
         )
+        memory = None
+        terms = approved
+        if series is not None:
+            from typbook.translator.series_memory import plan_series_memory
+
+            memory = plan_series_memory(
+                repository, book_id, work, series, memory_db, tm_threshold, tm_reuse_exact,
+                cache=query_cache,
+            )
+            work = memory.remaining
+            terms = [*approved, *memory.imported_terms]
+        matches = memory.references if memory else None
+        reused = len(memory.reused) if memory else 0
         prefix = translation_prefix(book, terms, mode, chapter_titles)
         prep_options = {"preset": mode, "translate_references": translate_references}
-        book_task = book_prep_task(repository, book_id, work, **prep_options)
+        book_task = book_prep_task(repository, book_id, work, incoming_terms=terms, **prep_options)
         if book_task:
             budget.preparation(price_for(rates, slots.fast_model), book_task)
         for task in chapter_prep_tasks(repository, work, **prep_options):
@@ -291,8 +246,11 @@ def estimate_book(
                 # Distinct stand-ins reserve a chapter summary before its text exists.
                 summary = target.chapter.id + "摘" * 120
             frozen = build_chapter_prefix(prefix, summary)
-            for group in batches(target.for_stage(), max_batch_chars, max_batch_items):
-                budget.batch(price_for(rates, slots.fast_model), frozen, group, terms, False)
+            draft_groups = batches(
+                target.for_stage(), max_batch_chars, max_batch_items, tm_matches=matches,
+            )
+            for group in draft_groups:
+                budget.batch(price_for(rates, slots.fast_model), frozen, group, terms, False, matches)
             if mode == PresetName.LITERARY:
                 drafts = [
                     p
@@ -301,13 +259,19 @@ def estimate_book(
                     for p in target.paragraphs
                     if can_polish(p, polish_endnotes=polish_endnotes)
                 ]
-                for group in batches(drafts, max_batch_chars, max_batch_items, polish=True):
-                    budget.batch(price_for(rates, slots.effective_polish_model), frozen, group, terms, True)
+                polish_groups = batches(
+                    drafts, max_batch_chars, max_batch_items, polish=True, tm_matches=matches,
+                )
+                for group in polish_groups:
+                    budget.batch(
+                        price_for(rates, slots.effective_polish_model), frozen, group, terms, True, matches,
+                    )
         estimates.append(
             DryRunEstimate(
                 preset=mode,
                 cost_usd=budget.cost,
-                paragraphs=sum(len(target.paragraphs) for target in work),
+                paragraphs=sum(len(target.paragraphs) for target in work) + reused,
+                tm_reused_paragraphs=reused,
                 input_cache_hit_tokens=budget.hit,
                 input_cache_miss_tokens=budget.miss,
                 input_cache_write_tokens=budget.write,

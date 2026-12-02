@@ -10,6 +10,7 @@ from rich.table import Table
 from rich.text import Text
 
 from typbook.cli.common import cli_errors, print_unpriced_models
+from typbook.cli.memory import MemoryDBOption, ReuseOption, SeriesOption
 from typbook.cli.model_options import (
     ChatBaseUrlOption,
     FastModelOption,
@@ -53,6 +54,9 @@ def estimate(
     polish_model: PolishModelOption = None,
     polish_reasoning: PolishReasoningOption = PolishReasoning.LOW,
     polish_endnotes: PolishEndnotesOption = False,
+    series: SeriesOption = None,
+    memory_db: MemoryDBOption = None,
+    tm_reuse_exact: ReuseOption = False,
 ) -> None:
     """Compare three offline whole-book budgets using the configured model slots."""
     with cli_errors(), connect(db_path) as db:
@@ -90,6 +94,7 @@ def estimate(
                 "Out",
                 "Total",
                 "Polish batches",
+                *(("TM reused",) if series and tm_reuse_exact else ()),
                 "USD",
                 title=Text(f"{book.title} · Offline dry-run"),
                 title_justify="left",
@@ -103,6 +108,7 @@ def estimate(
                 retranslate=True,
                 translate_references=translate_references,
                 polish_endnotes=polish_endnotes,
+                series=series, memory_db=memory_db, tm_reuse_exact=tm_reuse_exact,
                 **cache,
             ):
                 unpriced_models.update(item.unpriced_models)
@@ -114,6 +120,7 @@ def estimate(
                     str(item.output_tokens),
                     str(item.total_tokens),
                     str(item.polish_batches),
+                    *((str(item.tm_reused_paragraphs),) if series and tm_reuse_exact else ()),
                     f"{item.cost_usd:.8f}",
                 )
             console.print(table)

@@ -1,5 +1,6 @@
 """Crash-resumable translation with bounded network I/O and one writer."""
 
+from pathlib import Path
 from threading import Event
 
 from typbook.domain.models import ParagraphRole, ParagraphStatus, PresetName, RunStage
@@ -28,7 +29,7 @@ from typbook.translator.run_session import (
 def translate_book(
     repo,
     book_id,
-    client: LLMClient,
+    client: LLMClient | None,
     *,
     polish_client: LLMClient | None = None,
     polish_reasoning: PolishReasoning = PolishReasoning.LOW,
@@ -48,6 +49,10 @@ def translate_book(
     pricing=None,
     progress=None,
     cancel: Event | None = None,
+    memory_db: Path | None = None,
+    series: str | None = None,
+    tm_threshold: float = 0.78,
+    tm_reuse_exact: bool = False,
 ) -> RunSummary:
     preset = PresetName(preset)
     limit = _budget_limit(max_cost_usd)
@@ -72,6 +77,21 @@ def translate_book(
     )
     remaining_prep = 0
     try:
+        if series is not None:
+            from typbook.translator.series_memory import plan_series_memory
+
+            session.check_cancel()
+            memory = plan_series_memory(
+                repo, book_id, work, series, memory_db, tm_threshold, tm_reuse_exact, pull=True,
+                check_cancel=session.check_cancel,
+            )
+            session.check_cancel()
+            memory.save_reused(repo, book_id, preset, retranslate=retranslate, retry_failed=retry_failed)
+            session.tm_matches = memory.references
+            session.result.tm_reused_paragraphs = len(memory.reused)
+            work = memory.remaining
+            if memory.reused and not any(t.paragraphs or t.chapter.needs_title_translation for t in work):
+                return session.result
         session.check_budget()
         prep_options = {"preset": preset, "translate_references": translate_references}
         book_task = book_prep_task(repo, book_id, work, **prep_options)
@@ -111,7 +131,7 @@ def translate_book(
             )
             session.translate_stage(
                 prefix,
-                batches(target.for_stage(), max_batch_chars, max_batch_items),
+                batches(target.for_stage(), max_batch_chars, max_batch_items, tm_matches=session.tm_matches),
                 polish=False,
                 concurrency=concurrency,
             )
@@ -125,7 +145,7 @@ def translate_book(
                 )
                 session.translate_stage(
                     prefix,
-                    batches(drafts, max_batch_chars, max_batch_items, polish=True),
+                    batches(drafts, max_batch_chars, max_batch_items, polish=True, tm_matches=session.tm_matches),
                     polish=True,
                     concurrency=concurrency,
                 )

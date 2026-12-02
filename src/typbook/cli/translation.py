@@ -20,6 +20,7 @@ from typbook.cli.book_scope import (
     selected_chapter_indices,
 )
 from typbook.cli.common import TimeoutOption, errors, print_unpriced_models
+from typbook.cli.memory import MemoryDBOption, ReuseOption, SeriesOption
 from typbook.cli.model_options import (
     ChatBaseUrlOption,
     FastModelOption,
@@ -98,6 +99,9 @@ def translate(
     retranslate: bool = False,
     translate_references: TranslateReferencesOption = False,
     dry_run: bool = False,
+    series: SeriesOption = None,
+    memory_db: MemoryDBOption = None,
+    tm_reuse_exact: ReuseOption = False,
     book: BookOption = None,
     pricing: Annotated[
         Path | None, typer.Option(help="Local JSON rates for custom model names.")
@@ -135,11 +139,14 @@ def translate(
             "polish_endnotes": polish_endnotes,
             "slots": routes.slots,
             "pricing": rates,
+            "series": series, "memory_db": memory_db, "tm_reuse_exact": tm_reuse_exact,
         }
         cache = routes.cache_options()
         (estimate,) = estimate_book(repo, record.id, **options, **cache)
         print_unpriced_models(estimate.unpriced_models)
-        empty_paragraph_scope = paragraphs is not None and not estimate.requests
+        empty_paragraph_scope = paragraphs is not None and not (
+            estimate.requests or estimate.tm_reused_paragraphs
+        )
         if empty_paragraph_scope:
             console.print(Text("No pending work matches the selected paragraph IDs.", style="yellow"))
             _paragraph_selection_help(db_path, book)
@@ -161,11 +168,13 @@ def translate(
                 )
             if max_cost_usd is not None:
                 typer.echo(f"Run budget USD {Decimal(str(max_cost_usd))}")
+            if series and tm_reuse_exact:
+                typer.echo(f"TM reused paragraphs: {estimate.tm_reused_paragraphs}")
             return
-        if max_cost_usd == 0:
+        if max_cost_usd == 0 and not estimate.tm_reused_paragraphs:
             typer.echo("Budget reached. No requests sent.")
             return
-        if not estimate.requests:
+        if not estimate.requests and series is None:
             if retry_failed:
                 repo.queue_for_polish(
                     record.id,
@@ -182,12 +191,13 @@ def translate(
         }
         with ExitStack() as stack:
             polish_client = None
-            if routes.independent_polish and estimate.polish_batches:
+            can_dispatch = estimate.requests > 0 and max_cost_usd != 0
+            if can_dispatch and routes.independent_polish and estimate.polish_batches:
                 polish_client = stack.enter_context(_client(
                     routes.polish_provider, base_url=str(routes.polish_endpoint),
                     api_key=polish_api_key, use_main_key_env=False, **client_options,
                 ))
-            if polish_client is None or estimate.prep_requests or estimate.draft_batches:
+            if can_dispatch and (polish_client is None or estimate.prep_requests or estimate.draft_batches):
                 client = stack.enter_context(_client(
                     routes.provider, base_url=str(routes.endpoint), api_key=api_key, **client_options,
                 ))
@@ -220,6 +230,8 @@ def translate(
             f"Drafted {result.drafted}, polished {result.polished}, failed {result.failed}, "
             f"cache hit {result.cache_hit_rate:.1%}, USD {result.cost_usd:.9f}"
         )
+        if series and tm_reuse_exact:
+            typer.echo(f"TM reused paragraphs: {result.tm_reused_paragraphs}")
         if result.budget_reached:
             typer.echo("Budget reached. Completed work is saved.")
         if fatal := result.fatal_error:

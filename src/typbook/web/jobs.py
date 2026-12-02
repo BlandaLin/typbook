@@ -40,6 +40,7 @@ class Job:
         self.state = "queued"
         self.stage = None
         self.completed = self.total = self.failed = 0
+        self.tm_reused_paragraphs = 0
         self.cost_usd = self.cache_hit_rate = 0.0
         self.logs: deque[str] = deque(["Queued"], maxlen=100)
         self.error: JobError | None = None
@@ -56,6 +57,7 @@ class Job:
             "cancel_requested": self.cancel.is_set(),
             "progress": {"completed": self.completed, "total": self.total, "failed": self.failed},
             "cost_usd": self.cost_usd, "cache_hit_rate": self.cache_hit_rate,
+            "tm_reused_paragraphs": self.tm_reused_paragraphs,
             "logs": list(self.logs),
             "lanes": [{"id": f"W{i + 1}", "active": i in self.active}
                       for i in range(self.concurrency)],
@@ -82,7 +84,7 @@ class Job:
 
     def update(
         self, *, stage=None, total=None, completed=None, failed=None, cost_usd=None,
-        cache_hit_rate=None, log=None,
+        cache_hit_rate=None, tm_reused_paragraphs=None, log=None,
     ):
         with self.changed:
             if stage is not None:
@@ -96,6 +98,8 @@ class Job:
                 self.cost_usd = float(cost_usd)
             if cache_hit_rate is not None:
                 self.cache_hit_rate = cache_hit_rate
+            if tm_reused_paragraphs is not None:
+                self.tm_reused_paragraphs = tm_reused_paragraphs
             if log:
                 self.logs.append(log)
             self._notify()

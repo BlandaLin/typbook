@@ -276,6 +276,21 @@
 
             <div class="glossary-form text-xs">
               <div class="flex flex-wrap items-center gap-2">
+                <label for="seriesSelect">丛书词库</label>
+                <select id="seriesSelect" class="field"><option value="">未启用</option></select>
+                <button id="pullSeriesBtn" class="utility-button" type="button">挂载词库</button>
+                <button id="pushSeriesBtn" class="utility-button" type="button">回写词库与记忆</button>
+                <label><input id="tmReuseExact" type="checkbox" /> 复用精确匹配译文</label>
+              </div>
+              <form id="newSeriesForm" class="hidden mt-2">
+                <div class="flex flex-wrap items-center gap-2">
+                  <input id="newSeriesName" class="field" aria-label="丛书词库名称" placeholder="丛书词库名称" maxlength="200" required />
+                  <button class="utility-button" type="submit">创建词库</button>
+                </div>
+              </form>
+            </div>
+            <div class="glossary-form text-xs">
+              <div class="flex flex-wrap items-center gap-2">
                 <button id="scanGlossaryBtn" class="utility-button" type="button">扫描全书高频词</button>
                 <button id="importGlossaryBtn" class="utility-button" type="button">导入词表 (CSV/JSON)</button>
                 <label><input id="approveImportedTerms" type="checkbox" /> 导入时核准</label>

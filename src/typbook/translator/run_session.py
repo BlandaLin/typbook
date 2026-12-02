@@ -32,6 +32,7 @@ class RunSummary:
     fatal_stage: RunStage | None = None
     aborted_remaining_paragraphs: int = 0
     aborted_remaining_prep_requests: int = 0
+    tm_reused_paragraphs: int = 0
 
     @property
     def cache_hit_rate(self):
@@ -47,6 +48,11 @@ class _Cancelled(Exception):
     pass
 
 
+class _OfflineClient:
+    def chat(self, messages, *, model):
+        raise ValueError("The remaining translation work requires a configured model client")
+
+
 def _budget_limit(max_cost_usd):
     limit = Decimal(str(max_cost_usd)) if max_cost_usd is not None else None
     if limit is not None and (not limit.is_finite() or limit < 0):
@@ -59,21 +65,26 @@ class _Session:
         self, repo, book_id, client, preset, slots, rates, limit, progress, cancel,
         *, polish_client=None, polish_reasoning="low",
     ):
-        self.repo, self.book_id, self.client = repo, book_id, client
-        self.polish_client = client if polish_client is None else polish_client
+        self.repo, self.book_id = repo, book_id
+        self.client = _OfflineClient() if client is None else client
+        self.polish_client = self.client if polish_client is None else polish_client
         self.polish_reasoning = polish_reasoning
         self.preset, self.slots, self.rates = preset, slots, rates
         self.limit, self.progress = limit, progress
         self.result = RunSummary()
         self.terms = []
+        self.tm_matches = None
         self.stop_retries = Event()
         self.aborted = Event()
         self.cancel = cancel
         self.stage: RunStage | None = None
 
-    def check_budget(self):
+    def check_cancel(self):
         if self.cancel is not None and self.cancel.is_set():
             raise _Cancelled
+
+    def check_budget(self):
+        self.check_cancel()
         if self.limit is not None and self.result.cost_usd >= self.limit:
             self.result.budget_reached = True
             raise _BudgetReached
@@ -199,7 +210,7 @@ class _Session:
         def responses(group, anchor=None):
             return batch_responses(
                 chat, model, system, group, polish, self.terms, anchor,
-                self.stop_retries, self.aborted, self.stopping,
+                self.stop_retries, self.aborted, self.stopping, self.tm_matches,
             )
 
         def sequential(group, anchor=None):

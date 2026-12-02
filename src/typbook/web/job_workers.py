@@ -8,7 +8,7 @@ from threading import Lock
 import httpx
 
 from typbook.domain.errors import StorageError, TypbookError
-from typbook.domain.models import ModelSlotConfig, OCRPageStatus, SourceType
+from typbook.domain.models import ModelSlotConfig, OCRPageStatus, PresetName, SourceType
 from typbook.http_api import is_loopback
 from typbook.ocr.client import (
     DEFAULT_PURPOSE,
@@ -133,39 +133,41 @@ def _review_required(repo, book_id):
         raise JobFailure(JobError("glossary_unapproved", "Review and approve the glossary first."))
 
 
-def run_translation(job, db_path, record_id, config, preferences, options):
+def run_translation(job, db_path, record_id, config, preferences, options, memory_db=None):
     fast_model, smart_model = preferences["fast_model"], preferences["smart_model"]
-    if not fast_model and not smart_model:
+    translating = job.kind == "translate"
+    model = fast_model or smart_model
+    if not model and not (translating and options.series and options.tm_reuse_exact):
         raise JobFailure(JobError("model_unset", "Set a model name in system configuration."))
     slots = ModelSlotConfig(
         fast_model=fast_model or smart_model, smart_model=smart_model or fast_model,
         polish_model=preferences["polish_model"] or None,
-    )
+    ) if model else ModelSlotConfig()
     scope = {
         "slots": slots,
         "chapter_seq_indices": options.chapters,
         "paragraph_ids": options.paragraph_ids,
         "translate_references": options.translate_references,
     }
-    translating = job.kind == "translate"
     polish = {}
     with connect(db_path) as db, ExitStack() as lifetime:
         repo = BookRepository(db)
         client = _JobChat(
             job, lifetime, lambda: make_translation_client(config, preferences, job.concurrency),
-        )
+        ) if model else None
         if translating:
             if options.require_approved_glossary:
                 _review_required(repo, record_id)
             scope.update(
                 preset=options.preset, retry_failed=options.retry_failed, retranslate=options.retranslate,
                 polish_endnotes=options.polish_endnotes,
+                series=options.series, tm_reuse_exact=options.tm_reuse_exact, memory_db=memory_db,
             )
             routes = translation_routes(preferences, polish_model=slots.effective_polish_model)
-            polish_key = config.polish_credential(routes)
+            polish_key = config.polish_credential(routes) if model and options.preset == PresetName.LITERARY else None
             independent = routes.independent_endpoint or polish_key is not None
             polish_client = None
-            if independent:
+            if model and independent:
                 polish_client = _JobChat(job, lifetime, lambda: make_polish_client(
                     routes, polish_key, preferences, job.concurrency,
                 ))
@@ -178,6 +180,8 @@ def run_translation(job, db_path, record_id, config, preferences, options):
                 raise JobFailure(JobError(
                     "invalid_scope", "Review the selected chapter and paragraph IDs.", stage="planning",
                 )) from None
+            if not model and (estimate.requests or not estimate.tm_reused_paragraphs):
+                raise JobFailure(JobError("model_unset", "Set a model name in system configuration."))
             job.update(stage="planning", total=estimate.requests, log="Translation scope prepared")
             if estimate.unpriced_models:
                 job.update(log="Budget checks cover priced models only")
@@ -199,7 +203,7 @@ def run_translation(job, db_path, record_id, config, preferences, options):
         interrupted = result.fatal_error or result.budget_reached or job.cancel.is_set()
         job.update(completed=result.requests, failed=result.failed,
                    total=None if interrupted else result.requests, cost_usd=result.cost_usd,
-                   cache_hit_rate=result.cache_hit_rate)
+                   cache_hit_rate=result.cache_hit_rate, tm_reused_paragraphs=result.tm_reused_paragraphs)
         if result.fatal_error:
             raise _provider_failure(result.fatal_error, result.fatal_stage)
         if result.budget_reached:
