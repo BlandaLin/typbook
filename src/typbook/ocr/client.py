@@ -10,7 +10,16 @@ from typing import Protocol
 import httpx
 
 from typbook.domain.errors import TypbookError
-from typbook.http_api import Redactor, is_loopback, token_count
+from typbook.http_api import is_loopback, token_count
+from typbook.ocr import routing
+from typbook.ocr.routing import FatalOCRError, OCRApiStyle
+
+__all__ = [
+    "DEEPSEEK_BASE_URL", "DEFAULT_BASE_URL", "DEFAULT_MODEL", "DEFAULT_PURPOSE",
+    "MISTRAL_BASE_URL", "MISTRAL_MODEL", "PROMPTS", "DeepSeekToolsOCRClient",
+    "FatalOCRError", "MistralOCRClient", "OCRApiStyle", "OCRClient", "OCRConfig",
+    "OCRPageResult", "OpenAIVisionOCRClient", "PromptStyle", "resolve_ocr_config",
+]
 
 DEFAULT_MODEL = "deepseek-ai/DeepSeek-OCR"
 DEFAULT_BASE_URL = "https://api.siliconflow.cn/v1"
@@ -18,26 +27,6 @@ DEEPSEEK_BASE_URL = "https://api.deepseek.com/v1"
 MISTRAL_BASE_URL = "https://api.mistral.ai/v1"
 MISTRAL_MODEL = "mistral-ocr-latest"
 DEFAULT_PURPOSE = "rich_layout_recognition"
-_TOOLS_PATH = "/tools/ocr"
-_FATAL_STATUSES = {401, 403, 404}
-
-
-class OCRApiStyle(StrEnum):
-    AUTO = "auto"
-    DEEPSEEK_TOOLS = "deepseek-tools"
-    OPENAI_VISION = "openai-vision"
-    MISTRAL_OCR = "mistral-ocr"
-
-
-class FatalOCRError(RuntimeError):
-    """The credentials or endpoint need attention before another page is sent."""
-
-    def __init__(self, status_code: int | None, endpoint: str, detail: str):
-        self.status_code = status_code
-        self.endpoint = endpoint
-        self.detail = detail
-        status = f"HTTP {status_code}" if status_code is not None else "fatal error"
-        super().__init__(f"OCR request failed ({status}): {detail}")
 
 
 class PromptStyle(StrEnum):
@@ -83,7 +72,7 @@ class OCRConfig:
 
     @property
     def endpoint(self) -> str:
-        return str(_ocr_endpoint(self.base_url, self.api_style))
+        return str(routing.ocr_endpoint(self.base_url, self.api_style))
 
     def connect(
         self, *, api_key: str | None = None, prompt_style: PromptStyle = PromptStyle.DEEPSEEK_OCR,
@@ -114,22 +103,7 @@ def resolve_ocr_config(
     url = base_url or env_url
     selected_model = model or getenv("TYPBOOK_OCR_MODEL")
     if style == OCRApiStyle.AUTO:
-        style = OCRApiStyle.OPENAI_VISION
-        host = _parse_ocr_url(url).host.rstrip(".") if url else ""
-        if (
-            host == "mistral.ai" or host.endswith(".mistral.ai")
-            or (selected_model or "").lower().startswith("mistral-ocr")
-        ):
-            style = OCRApiStyle.MISTRAL_OCR
-        elif url and _TOOLS_PATH in url:
-            style = OCRApiStyle.DEEPSEEK_TOOLS
-        elif base_url is None and env_url is None:
-            names = set(environ)  # Routing only needs to know whether credentials are configured.
-            ocr_model = selected_model is None or "ocr" in selected_model.rsplit("/", 1)[-1].lower()
-            if ocr_model and "DEEPSEEK_API_KEY" in names and not names.intersection(
-                {"TYPBOOK_OCR_API_KEY", "SILICONFLOW_API_KEY"}
-            ):
-                style = OCRApiStyle.DEEPSEEK_TOOLS
+        style = routing.infer_api_style(base_url, env_url, selected_model, environ)
     default_url = {
         OCRApiStyle.DEEPSEEK_TOOLS: DEEPSEEK_BASE_URL,
         OCRApiStyle.MISTRAL_OCR: MISTRAL_BASE_URL,
@@ -138,98 +112,7 @@ def resolve_ocr_config(
     return OCRConfig(style, url or default_url, selected_model or default_model, purpose)
 
 
-def _parse_ocr_url(base_url: str) -> httpx.URL:
-    try:
-        url = httpx.URL(base_url.rstrip("/"))
-    except httpx.InvalidURL:
-        raise TypbookError("Invalid OCR base URL") from None
-    if (
-        url.scheme not in {"http", "https"} or not url.host
-        or url.userinfo or "?" in base_url or "#" in base_url
-    ):
-        raise TypbookError("Invalid OCR base URL")
-    return url
-
-
-def _ocr_endpoint(base_url: str, style: OCRApiStyle) -> httpx.URL:
-    url = _parse_ocr_url(base_url)
-    suffix = {
-        OCRApiStyle.DEEPSEEK_TOOLS: _TOOLS_PATH.encode("ascii"),
-        OCRApiStyle.MISTRAL_OCR: b"/v1/ocr",
-    }.get(style, b"/chat/completions")
-    path = url.raw_path.rstrip(b"/")
-    if path.endswith(suffix):
-        return url
-    if style == OCRApiStyle.MISTRAL_OCR:
-        path = path.removesuffix(b"/v1")
-    elif not path and is_loopback(url.host):
-        path = b"/v1"
-    return url.copy_with(raw_path=path + suffix)
-
-
-class _HTTPOCRClient:
-    def __init__(
-        self, *, endpoint: httpx.URL, api_key: str | None, timeout: float, concurrency: int,
-        transport: httpx.BaseTransport | None, sleep, abort_on_fatal: bool = False,
-    ):
-        if concurrency < 1:
-            raise ValueError("OCR concurrency must be at least 1")
-        local = is_loopback(endpoint.host)
-        key = api_key if api_key and api_key.strip() else None
-        if not key and not local:
-            raise TypbookError("Specify --api-key or configure TYPBOOK_OCR_API_KEY")
-        if key and (not key.isascii() or any(c.isspace() or not c.isprintable() for c in key)):
-            raise TypbookError("OCR API key must be an ASCII token without spaces")
-        self.endpoint = endpoint
-        self.redactor = Redactor(key)
-        self.sleep = sleep
-        self._abort_on_fatal = abort_on_fatal
-        self._fatal: tuple[int, str, str] | None = None
-        self.http = httpx.Client(
-            transport=transport, trust_env=not local,
-            headers={"Authorization": f"Bearer {key}"} if key else {},
-            timeout=timeout,
-            limits=httpx.Limits(max_connections=concurrency, max_keepalive_connections=concurrency),
-        )
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        self.http.close()
-
-    def _post(self, **kwargs) -> httpx.Response:
-        for attempt in range(3):
-            if failure := self._fatal:
-                raise FatalOCRError(*failure)
-            try:
-                response = self.http.post(self.endpoint, **kwargs)
-            except httpx.TimeoutException:
-                if attempt == 2:
-                    raise TypbookError("OCR request timed out after three attempts") from None
-            except (httpx.RequestError, httpx.InvalidURL, UnicodeError, ValueError):
-                raise TypbookError("Could not send OCR request") from None
-            else:
-                if response.is_success:
-                    return response
-                if response.status_code in _FATAL_STATUSES:
-                    failure = (
-                        response.status_code, self.redactor.text(str(self.endpoint)),
-                        self.redactor.response_detail(response),
-                    )
-                    if self._abort_on_fatal:
-                        self._fatal = failure
-                    raise FatalOCRError(*failure)
-                if attempt == 2 or not (response.status_code == 429 or response.is_server_error):
-                    raise TypbookError(
-                        f"OCR request failed (HTTP {response.status_code}): "
-                        f"{self.redactor.response_detail(response)}"
-                    )
-            self.sleep(0.5 * 2**attempt)
-        raise AssertionError("unreachable")
-
-
-class OpenAIVisionOCRClient(_HTTPOCRClient):
+class OpenAIVisionOCRClient(routing.HTTPOCRClient):
     def __init__(
         self, *, base_url: str | None = None, api_key: str | None = None, model: str | None = None,
         prompt_style: PromptStyle | str = PromptStyle.DEEPSEEK_OCR, prompt: str | None = None,
@@ -238,7 +121,7 @@ class OpenAIVisionOCRClient(_HTTPOCRClient):
     ):
         self.model = model or getenv("TYPBOOK_OCR_MODEL") or DEFAULT_MODEL
         url = base_url or getenv("TYPBOOK_OCR_BASE_URL") or DEFAULT_BASE_URL
-        endpoint = _ocr_endpoint(url, OCRApiStyle.OPENAI_VISION)
+        endpoint = routing.ocr_endpoint(url, OCRApiStyle.OPENAI_VISION)
         key = api_key
         if not key and not is_loopback(endpoint.host):
             key = getenv("TYPBOOK_OCR_API_KEY") or getenv("SILICONFLOW_API_KEY") or getenv("OPENAI_API_KEY")
@@ -277,7 +160,7 @@ class OpenAIVisionOCRClient(_HTTPOCRClient):
             raise TypbookError("Invalid OCR response") from None
 
 
-class MistralOCRClient(_HTTPOCRClient, OCRClient):
+class MistralOCRClient(routing.HTTPOCRClient, OCRClient):
     def __init__(
         self, *, base_url: str | None = None, api_key: str | None = None, model: str | None = None,
         timeout: float = 120.0, concurrency: int = 3, transport: httpx.BaseTransport | None = None,
@@ -285,7 +168,7 @@ class MistralOCRClient(_HTTPOCRClient, OCRClient):
     ):
         self.model = model or getenv("TYPBOOK_OCR_MODEL") or MISTRAL_MODEL
         url = base_url or getenv("TYPBOOK_OCR_BASE_URL") or MISTRAL_BASE_URL
-        endpoint = _ocr_endpoint(url, OCRApiStyle.MISTRAL_OCR)
+        endpoint = routing.ocr_endpoint(url, OCRApiStyle.MISTRAL_OCR)
         key = api_key
         if not key and not is_loopback(endpoint.host):
             key = getenv("TYPBOOK_OCR_API_KEY") or getenv("MISTRAL_API_KEY")
@@ -341,14 +224,14 @@ def _ocr_text(value: object) -> str:
     return ""
 
 
-class DeepSeekToolsOCRClient(_HTTPOCRClient, OCRClient):
+class DeepSeekToolsOCRClient(routing.HTTPOCRClient, OCRClient):
     def __init__(
         self, *, base_url: str | None = None, api_key: str | None = None, purpose: str = DEFAULT_PURPOSE,
         timeout: float = 120.0, concurrency: int = 3, transport: httpx.BaseTransport | None = None,
         sleep=time.sleep,
     ):
         url = base_url or getenv("TYPBOOK_OCR_BASE_URL") or DEEPSEEK_BASE_URL
-        endpoint = _ocr_endpoint(url, OCRApiStyle.DEEPSEEK_TOOLS)
+        endpoint = routing.ocr_endpoint(url, OCRApiStyle.DEEPSEEK_TOOLS)
         key = api_key
         if not key and not is_loopback(endpoint.host):
             key = getenv("TYPBOOK_OCR_API_KEY") or getenv("DEEPSEEK_API_KEY")

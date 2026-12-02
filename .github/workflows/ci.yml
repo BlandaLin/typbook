@@ -11,14 +11,28 @@ permissions:
 jobs:
   checks:
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
         with:
           python-version: '3.12'
-      - run: uv sync --dev
+      - run: uv lock --check
+      - run: uv sync --dev --extra ui
       - run: uv run ruff check src tests
       - run: uv run pytest -v
+      - run: uv build
+      - name: Verify wheel resources
+        run: uv run python .github/scripts/check_wheel.py
+      - name: Scan tracked files for local paths and key prefixes
+        shell: bash
+        run: |
+          if git grep --cached -IlE '(^|[^[:alnum:]_.+-])[[:alpha:]]:[/\\]|/(Users|home)/[^/[:space:]]+|sk-[[:alnum:]]' -- .; then
+            echo "::error::A tracked file contains a local path or key prefix."
+            exit 1
+          else
+            test "$?" -eq 1
+          fi

@@ -72,7 +72,7 @@ def manuscript_id(repo):
 
 
 def test_typst_escapes_untrusted_paragraph_text(repo, book, tmp_path):
-    special = r"#panic $price *bold* _em_ <p> @ref C:\docs [x] `code` /*comment [^1].field[^2](text)"
+    special = r"#panic $price *bold* _em_ <p> @ref book\docs [x] `code` /*comment [^1].field[^2](text)"
     repo.update_translation("p1", special, "drafted")
     output = tmp_path / "manuscript.typ"
     TypstRenderer().render(repo, book.id, output, format="typst", allow_partial=True)

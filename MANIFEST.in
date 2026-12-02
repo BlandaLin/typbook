@@ -1,0 +1,3 @@
+include CHANGELOG.md README.zh-CN.md uv.lock
+include tests/conftest.py
+recursive-include tests/fixtures *.pdf

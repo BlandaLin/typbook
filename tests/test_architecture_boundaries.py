@@ -69,6 +69,16 @@ def test_import_graph():
     assert not violations, "\n".join(violations)
 
 
+def test_module_line_budget():
+    violations = []
+    for module in sorted(PACKAGE.rglob("*.py")):
+        with module.open(encoding="utf-8") as source:
+            line_count = sum(1 for _ in source)
+        if line_count > 340:
+            violations.append(f"{module.relative_to(PACKAGE)} has {line_count} lines (limit 340)")
+    assert not violations, "\n".join(violations)
+
+
 @pytest.mark.parametrize(
     "statement",
     [
