@@ -7,7 +7,7 @@ Thank you for your interest in contributing to Typbook! This guide outlines our 
 Typbook requires **Python 3.11+** and uses [`uv`](https://docs.astral.sh/uv/) for dependency management.
 
 ```sh
-git clone <repository-url>
+git clone https://github.com/BlandaLin/typbook.git
 cd typbook
 uv sync --dev --extra ui
 ```

@@ -4,6 +4,7 @@
 
 <br/>
 
+[![CI](https://github.com/BlandaLin/typbook/actions/workflows/ci.yml/badge.svg)](https://github.com/BlandaLin/typbook/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-141414?style=flat-square&labelColor=F2F0E8)](pyproject.toml)
 [![Version 1.0.0](https://img.shields.io/badge/release-v1.0.0-C84B31?style=flat-square&labelColor=F2F0E8)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-141414?style=flat-square&labelColor=F2F0E8)](LICENSE)
