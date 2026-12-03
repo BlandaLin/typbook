@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320" role="img" aria-label="Typbook — Local-first scholarly book translation and typesetting">
+  <defs>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#EAE7DF" stroke-width="1"/>
+    </pattern>
+  </defs>
+
+  <!-- Archival paper card (crisp on both GitHub light & dark themes) -->
+  <rect x="0.5" y="0.5" width="1199" height="319" rx="6" fill="#FAFAF8" stroke="#DEDBD2" stroke-width="1"/>
+  <rect x="1" y="1" width="1198" height="318" rx="5" fill="url(#grid)" opacity="0.55"/>
+
+  <!-- Top editorial accent bar -->
+  <rect x="1" y="1" width="1198" height="5" fill="#141414"/>
+  <rect x="1" y="1" width="216" height="5" fill="#C84B31"/>
+
+  <!-- Top metadata hairline bar -->
+  <line x1="48" y1="54" x2="1152" y2="54" stroke="#DEDBD2" stroke-width="1"/>
+  <text x="48" y="38" fill="#6B6860" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" letter-spacing="1.6">LOCAL-FIRST SCHOLARLY BOOK ENGINE</text>
+  <text x="1152" y="38" text-anchor="end" fill="#6B6860" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" letter-spacing="1.2">v1.0.0  ·  5 CORE DEPS  ·  MIT</text>
+
+  <!-- Brand title -->
+  <text x="48" y="128" fill="#141414" font-family="Georgia, 'Times New Roman', serif" font-size="60" font-weight="700" letter-spacing="-1.2">Typbook</text>
+  <rect x="308" y="95" width="74" height="24" rx="2" fill="#C84B31"/>
+  <text x="345" y="111" text-anchor="middle" fill="#FAFAF8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" letter-spacing="0.8">STUDIO</text>
+
+  <!-- Subtitle -->
+  <text x="48" y="166" fill="#3A3834" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="18.5" font-weight="400">Translate, proofread, and typeset complete books through one portable SQLite IR.</text>
+
+  <!-- Right-side compact A5 book specimen graphic -->
+  <g transform="translate(880, 74)">
+    <rect x="10" y="10" width="256" height="162" rx="2" fill="#ECEAE2"/>
+    <rect x="0" y="0" width="256" height="162" rx="2" fill="#FFFFFF" stroke="#141414" stroke-width="1.2"/>
+    <line x1="128" y1="0" x2="128" y2="162" stroke="#DEDBD2" stroke-width="1"/>
+    <!-- Left page (Source) -->
+    <text x="16" y="24" fill="#8C887E" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="8.5" letter-spacing="1">SOURCE · EN</text>
+    <line x1="16" y1="32" x2="112" y2="32" stroke="#EAE7DF" stroke-width="1"/>
+    <rect x="16" y="44" width="84" height="5" rx="1" fill="#141414"/>
+    <rect x="16" y="59" width="96" height="3.5" rx="1" fill="#9E9A90"/>
+    <rect x="16" y="69" width="92" height="3.5" rx="1" fill="#9E9A90"/>
+    <rect x="16" y="79" width="95" height="3.5" rx="1" fill="#9E9A90"/>
+    <rect x="16" y="89" width="72" height="3.5" rx="1" fill="#9E9A90"/>
+    <rect x="16" y="105" width="96" height="28" rx="1" fill="#F5F3EC" stroke="#DEDBD2" stroke-width="0.8"/>
+    <line x1="22" y1="115" x2="106" y2="115" stroke="#141414" stroke-width="0.9"/>
+    <line x1="22" y1="124" x2="106" y2="124" stroke="#B8B4A8" stroke-width="0.6"/>
+    <text x="16" y="150" fill="#8C887E" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="8">p. 17 · [^1]</text>
+    <!-- Right page (Edition) -->
+    <text x="144" y="24" fill="#C84B31" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="8.5" letter-spacing="1">EDITION · ZH</text>
+    <line x1="144" y1="32" x2="240" y2="32" stroke="#EAE7DF" stroke-width="1"/>
+    <rect x="144" y="44" width="76" height="5" rx="1" fill="#141414"/>
+    <rect x="154" y="59" width="86" height="3.5" rx="1" fill="#3A3834"/>
+    <rect x="144" y="69" width="96" height="3.5" rx="1" fill="#3A3834"/>
+    <rect x="144" y="79" width="92" height="3.5" rx="1" fill="#3A3834"/>
+    <rect x="144" y="89" width="66" height="3.5" rx="1" fill="#3A3834"/>
+    <rect x="144" y="105" width="96" height="28" rx="1" fill="#FAFAF8" stroke="#C84B31" stroke-width="0.8"/>
+    <line x1="150" y1="115" x2="234" y2="115" stroke="#141414" stroke-width="0.9"/>
+    <line x1="150" y1="124" x2="234" y2="124" stroke="#C84B31" stroke-width="0.6"/>
+    <text x="240" y="150" text-anchor="end" fill="#8C887E" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="8">A5 · B5 · EPUB 3</text>
+  </g>
+
+  <!-- Bottom 4-step pipeline strip -->
+  <line x1="48" y1="210" x2="836" y2="210" stroke="#DEDBD2" stroke-width="1"/>
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">
+    <text x="48" y="236" fill="#C84B31" font-size="11" font-weight="700">01 IMPORT</text>
+    <text x="48" y="256" fill="#3A3834" font-size="11.5">PDF · OCR · EPUB · DOCX · MD</text>
+
+    <line x1="264" y1="222" x2="264" y2="264" stroke="#DEDBD2" stroke-width="1"/>
+    <text x="282" y="236" fill="#C84B31" font-size="11" font-weight="700">02 SQLITE IR</text>
+    <text x="282" y="256" fill="#3A3834" font-size="11.5">Chapters · Notes · Assets</text>
+
+    <line x1="478" y1="222" x2="478" y2="264" stroke="#DEDBD2" stroke-width="1"/>
+    <text x="496" y="236" fill="#C84B31" font-size="11" font-weight="700">03 TRANSLATE</text>
+    <text x="496" y="256" fill="#3A3834" font-size="11.5">Cached · Cross-Model · TM</text>
+
+    <line x1="692" y1="222" x2="692" y2="264" stroke="#DEDBD2" stroke-width="1"/>
+    <text x="710" y="236" fill="#C84B31" font-size="11" font-weight="700">04 PUBLISH</text>
+    <text x="710" y="256" fill="#3A3834" font-size="11.5">Typst PDF · EPUB 3 · Web UI</text>
+  </g>
+
+  <!-- Bottom footer rule -->
+  <line x1="48" y1="286" x2="1152" y2="286" stroke="#EAE7DF" stroke-width="1"/>
+  <text x="48" y="305" fill="#8C887E" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5">DeepSeek · Anthropic Native Cache · OpenAI · Gemini · Mistral OCR · Ollama Local</text>
+  <text x="1152" y="305" text-anchor="end" fill="#8C887E" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5">ZERO-BUILD WORKBENCH · STRICT AST BOUNDARIES</text>
+</svg>

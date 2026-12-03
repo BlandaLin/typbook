@@ -1,11 +1,39 @@
+# Python & virtual environments
 .venv/
 __pycache__/
-*.db*
-.pytest_cache/
-.ruff_cache/
-*.pdf
-!tests/fixtures/*.pdf
-fonts/
-_audit/
+*.py[cod]
+*$py.class
 *.egg-info/
 build/
+dist/
+
+# Test & linter caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Local secrets & environment files
+.env
+.env.*
+!.env.example
+
+# Local workspaces, book databases & exports
+.typbook/
+work/
+fonts/
+_audit/
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.epub
+*.typ
+!src/typbook/renderer/assets/*.typ
+*.pdf
+!tests/fixtures/*.pdf
+
+# OS files
+.DS_Store
+Thumbs.db

@@ -1,0 +1,52 @@
+name: Bug Report
+description: Report a parsing, translation, rendering, CLI, or Web Workbench issue
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! Please do **not** attach copyrighted full books, real API keys, or personal file paths.
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the bug clearly, including what you expected to happen.
+      placeholder: Expected chapter 3 footnotes to link to endnotes, but...
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Affected Area
+      options:
+        - Native PDF parser
+        - Scanned PDF / OCR
+        - EPUB 2/3 parser
+        - DOCX parser
+        - Markdown parser
+        - Translation / Polish / Caching
+        - Glossary / Series Memory / Audit
+        - Typst PDF / EPUB 3 Renderer
+        - Local Web Workbench (typbook ui)
+        - CLI / Packaging
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      description: Exact CLI command or Web Workbench actions (redacted of any local paths or keys).
+      placeholder: |
+        1. typbook parse sample.pdf --db work/book.db
+        2. typbook render work/book.db --format epub --output work/out.epub
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Environment (`typbook doctor` output)
+      description: Run `typbook doctor` and paste the output (redact any local workspace paths).
+      render: text
+    validations:
+      required: false

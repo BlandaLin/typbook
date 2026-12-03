@@ -1,130 +1,177 @@
-# Typbook
+<div align="center">
 
-English · [简体中文](README.zh-CN.md)
+<img src="docs/assets/banner.svg" alt="Typbook — Local-first scholarly book translation and typesetting" width="100%"/>
 
-Translate and typeset scholarly books from one local SQLite database. Import a native PDF, a scanned PDF through OCR, EPUB, DOCX or Markdown. Each chapter keeps its source, translations, approved terms, notes and image assets together. Resume a draft by chapter or paragraph, then publish it as an EPUB 3, print PDF, portable Typst manuscript or Markdown proof.
+<br/>
 
-Typbook carries figures, tables, verse, code, callouts, quotations and notes through to the edition. Stable prompt prefixes support provider caching, and the literary preset can use different providers for drafting and polishing. The CLI and the Swiss Editorial Web Workbench use the same book data and offer three publishing themes.
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-141414?style=flat-square&labelColor=F2F0E8)](pyproject.toml)
+[![Version 1.0.0](https://img.shields.io/badge/release-v1.0.0-C84B31?style=flat-square&labelColor=F2F0E8)](CHANGELOG.md)
+[![License: MIT](https://img.shields.io/badge/license-MIT-141414?style=flat-square&labelColor=F2F0E8)](LICENSE)
+[![Core Deps: 5](https://img.shields.io/badge/core%20deps-5-141414?style=flat-square&labelColor=F2F0E8)](pyproject.toml)
+[![Outputs: Typst PDF & EPUB 3](https://img.shields.io/badge/publish-Typst%20PDF%20%7C%20EPUB%203-141414?style=flat-square&labelColor=F2F0E8)](#publication-themes-and-covers)
+[![Web UI: Zero-Build](https://img.shields.io/badge/workbench-zero--build%20UI-C84B31?style=flat-square&labelColor=F2F0E8)](#swiss-editorial-web-workbench)
+
+**English** · [简体中文](README.zh-CN.md)
+
+[Quick Start](#30-second-quick-start) · [Highlights](#why-typbook) · [Inputs & Languages](#inputs-and-languages) · [Providers](#provider-and-model-matrix) · [CLI Reference](#command-reference) · [Architecture](docs/ARCHITECTURE.md)
+
+</div>
+
+---
+
+**Typbook** translates, proofreads, and typesets complete scholarly books through **one portable local SQLite database**. Import a native PDF, scanned PDF (via OCR), EPUB 2/3, DOCX, or Markdown; review terms and translations by chapter or paragraph with resumable checkpoints; and publish print-ready **Typst PDF**, **EPUB 3**, or **Markdown** editions.
+
+## Why Typbook
+
+| Capability | What it does |
+| --- | --- |
+| **One `.db` = One Book** | Source text, translations, notes, approved glossary terms, cost ledgers, and embedded image `BLOB`s live in a single resumable SQLite file. |
+| **Full-Element Preservation** | Extracts photos, vector chart snapshots, structured three-line tables, verse line breaks, verbatim code/math, callouts, quotations, and linked endnotes. |
+| **Prefix Caching + Split Polish** | Byte-frozen book/chapter prefixes maximize DeepSeek, OpenAI, and native Anthropic cache hits; `literary` mode can draft on a fast model and polish on another provider. |
+| **5-Track Input & Multilingual** | Reads native PDF, scanned OCR, EPUB 2/3, DOCX, and Markdown across `en`/`fr`/`de`/`ru`/`ja`/`zh`, publishing to Simplified Chinese, Traditional Chinese, or English. |
+| **Zero-AI Audit & Series Memory** | Deterministic checks catch source leaks, missing note markers (`[^n]`), fused OCR years, and cross-chapter terminology splits — plus cross-book shared glossaries and fuzzy TM. |
+| **Swiss Editorial Workbench** | Optional local `typbook ui` (zero `node_modules`, loopback-only token auth, zero-disk API keys) with SSE telemetry, asset inspection, keyboard proofreading, and live Typst PDF previews. |
 
 ## 30-second quick start
 
-From a source checkout with Python 3.11+ and uv, import the small PDF included in the test suite. The offline install uses a populated uv cache. On a fresh connected development machine, omit `--offline` from the sync command to install the locked packages.
+Requires **Python 3.11+** and [`uv`](https://docs.astral.sh/uv/). Run against the sample PDF included in the repository:
+
+```sh
+uv sync --extra ui
+uv run typbook parse tests/fixtures/continuation.pdf --db work/book.db
+uv run typbook estimate work/book.db
+uv run typbook render work/book.db --format epub --allow-partial --output work/proof.epub
+uv run typbook doctor
+uv run typbook ui --workspace work --db work/book.db
+```
+
+- Open `work/proof.epub` in any EPUB reader (`--allow-partial` falls back to source text for untranslated paragraphs).
+- The final command opens the local Swiss Editorial Web Workbench at a session-tokenized `127.0.0.1` URL. Press `Ctrl+C` to stop.
+
+<details>
+<summary>Air-gapped / offline environment installation</summary>
+
+If your `uv` cache is already populated from the lockfile, add `--locked --offline` to `uv sync` and `--no-sync --offline` to `uv run`:
 
 ```sh
 uv sync --locked --offline --extra ui
-uv run --no-sync --offline typbook parse tests/fixtures/continuation.pdf --db work/book.db
-uv run --no-sync --offline typbook estimate work/book.db
-uv run --no-sync --offline typbook render work/book.db --format epub --allow-partial --output work/proof.epub
 uv run --no-sync --offline typbook doctor
-uv run --no-sync --offline typbook ui --workspace work --db work/book.db
 ```
 
-Open `work/proof.epub` in an EPUB reader. The proof uses the source text for untranslated passages. The last command opens the same book in the browser at a session-specific loopback URL. Press Ctrl+C in the terminal to stop the workbench. For the examples below, run `typbook` in the activated project environment or prefix it with `uv run --no-sync --offline`.
+</details>
 
-## Five layers
+## Architecture at a glance
 
 ```mermaid
 flowchart TD
-    A["CLI and Web Workbench"] --> B["Import · native PDF, OCR, EPUB, DOCX, Markdown"]
-    B --> C[("Local SQLite IR · chapters, passages, notes, assets, terms, usage")]
-    C <--> D["Translation and review · prepare, draft, polish, audit"]
-    C --> E["Publication · EPUB 3, Typst / PDF, Markdown"]
+    A["CLI & Swiss Editorial Web Workbench"] --> B["Import · Native PDF, OCR, EPUB 2/3, DOCX, Markdown"]
+    B --> C[("Local SQLite IR · Chapters, Passages, Notes, Assets, Terms, Usage")]
+    C <--> D["Translation & QA · Prepare, Draft, Polish, Audit, Consistency, TM"]
+    C --> E["Publication · Typst PDF, EPUB 3, Markdown (3 Themes × 3 Covers)"]
 ```
 
-## Inputs and editions
+Every Python module under `src/typbook/` is capped at `<= 340` lines and guarded by automated AST layer-boundary tests. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design.
 
-| Input | What the importer reads |
+## Inputs and languages
+
+| Input | What the importer preserves |
 | --- | --- |
-| Native PDF | PyMuPDF extracts text and page geometry. The parser joins page continuations and can preserve diagrams and complex tables as image snapshots. |
-| Scanned PDF | `ocr` rasterizes selected pages, saves each successful response and imports the recognized Markdown. Existing transcripts can go straight to `parse`. |
-| EPUB 2 / 3 | The parser reads unencrypted content in spine order, along with navigation, notes, tables and embedded images. |
-| DOCX | The parser reads document properties, styled headings, inline emphasis, footnotes, endnotes, regular tables and embedded figures. |
-| Markdown | UTF-8 manuscripts and OCR transcripts retain heading hierarchy, recognized block roles, local images and optional `<!-- typbook:page 12 -->` page markers. |
+| **Native PDF** | PyMuPDF geometry extraction, pre-merge DRM watermark & blank-page removal, cross-page joins, spatial masking for figures/vector charts, and dual-track table extraction. |
+| **Scanned PDF** | Page-by-page rasterization and checkpointed OCR (DeepSeek Tools, Mistral OCR, or OpenAI-compatible vision) with main-thread figure cropping and Unicode superscript normalization. |
+| **EPUB 2 / 3** | Zero-dependency stdlib container parser reading OPF spine order, `nav.xhtml`/`toc.ncx`, inline emphasis, footnotes/endnotes, tables, and embedded images (with ZIP-slip & DRM checks). |
+| **DOCX** | Zero-dependency stdlib OOXML parser reading core metadata, heading styles, emphasis, `footnotes.xml`/`endnotes.xml`, tables, and embedded media. |
+| **Markdown** | UTF-8 manuscripts and OCR transcripts retaining headings, tables, verse, fenced code/math, callouts, local images, and optional `<!-- typbook:page 12 -->` anchors. |
 
-Choose `--source-lang` from `en`, `fr`, `de`, `ru`, `ja`, `zh`, `zh-Hans` and `zh-Hant`. EPUB and DOCX supply a source language when their metadata is usable. Choose `zh-Hans` (default), `zh-Hant` or `en` for `--target-lang`. The target determines translation conventions, font preferences and labels for the contents, notes and colophon. Use a separate database for each language edition.
+- **`--source-lang`**: `en`, `fr`, `de`, `ru`, `ja`, `zh`, `zh-Hans`, `zh-Hant` (auto-detected from EPUB/DOCX metadata when available).
+- **`--target-lang`**: `zh-Hans` (default), `zh-Hant` (Traditional Chinese typography & quotes), or `en` (reverse scholarly English edition).
 
 ```sh
 typbook parse source.docx --db work/english.db --source-lang zh --target-lang en
-typbook parse source.epub --db work/traditional.db --target-lang zh-Hant
-typbook ocr scan.pdf --db work/scan.db --pages 1-5 --api-style mistral-ocr --dry-run
+typbook parse source.epub --db work/traditional.db --source-lang ru --target-lang zh-Hant
+typbook ocr scan.pdf --db work/scan.db --pages 1-5 --api-style deepseek-tools --dry-run
 ```
 
 ## Provider and model matrix
 
-Translation accepts `--provider auto`, `openai` (Chat Completions protocol) or `anthropic` (native Messages). Use `--base-url` and `--fast-model` for the draft endpoint and model. Model IDs below are examples understood by the corresponding route. Configure a model available on your endpoint and supply credentials for that service through the named environment variable.
+Translation supports `--provider auto`, `openai` (Chat Completions), and `anthropic` (native `/v1/messages`). Unknown or local models run without hardcoded pricing walls (reported as `$0.00` unless overridden via `--pricing`).
 
-| Service | Route / base URL | Model or OCR setting | Credential |
+| Service | Route / Base URL | Example Model / Setting | Credential |
 | --- | --- | --- | --- |
-| DeepSeek | Chat Completions, `https://api.deepseek.com` (default base) | `deepseek-chat`, `deepseek-reasoner`, `deepseek-flash`, `deepseek-v4-pro` | `DEEPSEEK_API_KEY` |
-| Anthropic | Native `--provider anthropic`, `https://api.anthropic.com` | `claude-haiku-4-5`, `claude-sonnet-4-5`, `claude-opus-4-5`. The system block marks an ephemeral cache breakpoint. | `ANTHROPIC_API_KEY` |
-| OpenAI | Chat Completions, `https://api.openai.com/v1` | `gpt-4o-mini`, `gpt-4o` | `OPENAI_API_KEY` |
-| Gemini | OpenAI-compatible, `https://generativelanguage.googleapis.com/v1beta/openai` | `gemini-2.5-flash`, `gemini-2.5-pro` | CLI: `TYPBOOK_API_KEY`. Workbench also accepts `GEMINI_API_KEY` or `GOOGLE_API_KEY`. |
-| OpenRouter | OpenAI-compatible, `https://openrouter.ai/api/v1` | A routed model ID such as `openai/gpt-4o-mini` | `TYPBOOK_API_KEY` |
-| Ollama | Local OpenAI-compatible, `http://localhost:11434/v1` | An installed model such as `qwen2.5:14b` | Optional on loopback |
-| DeepSeek Tools OCR | `--api-style deepseek-tools`, `https://api.deepseek.com/v1/tools/ocr` | `--purpose rich_layout_recognition` | `DEEPSEEK_API_KEY` |
-| Mistral OCR | `--api-style mistral-ocr`, `https://api.mistral.ai/v1/ocr` | `mistral-ocr-latest` | `MISTRAL_API_KEY` |
-| Compatible vision OCR | `--api-style openai-vision`, e.g. `https://api.siliconflow.cn/v1` | `deepseek-ai/DeepSeek-OCR` or a compatible vision model | `TYPBOOK_OCR_API_KEY`, optional on loopback |
+| **DeepSeek** | `https://api.deepseek.com` (default) | `deepseek-chat`, `deepseek-reasoner`, `deepseek-flash` | `DEEPSEEK_API_KEY` |
+| **Anthropic** | Native `--provider anthropic`, `https://api.anthropic.com` | `claude-sonnet-4-5`, `claude-opus-4-5`, `claude-haiku-4-5` (ephemeral cache breakpoint) | `ANTHROPIC_API_KEY` |
+| **OpenAI** | `https://api.openai.com/v1` | `gpt-4o-mini`, `gpt-4o` | `OPENAI_API_KEY` |
+| **Gemini** | `https://generativelanguage.googleapis.com/v1beta/openai` | `gemini-2.5-flash`, `gemini-2.5-pro` | `TYPBOOK_API_KEY` (UI also reads `GEMINI_API_KEY`) |
+| **OpenRouter** | `https://openrouter.ai/api/v1` | e.g. `openai/gpt-4o-mini`, `anthropic/claude-sonnet-4-5` | `TYPBOOK_API_KEY` |
+| **Ollama / LM Studio / vLLM** | `http://localhost:11434/v1` | Any local model, e.g. `qwen2.5:14b` (`<think>` auto-stripped) | Optional on loopback |
+| **DeepSeek Tools OCR** | `--api-style deepseek-tools`, `https://api.deepseek.com/v1/tools/ocr` | `--purpose rich_layout_recognition` | `DEEPSEEK_API_KEY` |
+| **Mistral OCR** | `--api-style mistral-ocr`, `https://api.mistral.ai/v1/ocr` | `mistral-ocr-latest` | `MISTRAL_API_KEY` |
+| **Vision OCR** | `--api-style openai-vision`, e.g. `https://api.siliconflow.cn/v1` | `deepseek-ai/DeepSeek-OCR` or compatible vision model | `TYPBOOK_OCR_API_KEY` (optional on loopback) |
 
-Parsing, estimation, audit and export run locally. A live translation sends passages and context to your configured model service. Cloud OCR sends selected page images. The `--dry-run` option on `translate` and `ocr` previews a run offline. With a running loopback model server and an installed model, translation can also run entirely on the machine.
+### Presets, caching, and heterogeneous polish
 
-### Draft, polish and caching
-
-| Preset | Processing |
+| Preset | Pipeline |
 | --- | --- |
-| `eco` | Draft with a short prompt and the fast model. |
-| `balanced` (default) | Prepare book style, candidate terms and chapter summaries, then draft against the book and chapter context. |
-| `literary` | Add a role-aware polish pass. The polish model can use its own endpoint and credentials. |
+| `eco` | Direct fast-model drafting with a compact prompt. |
+| `balanced` *(default)* | Book style brief + candidate terms + chapter summaries + batched drafting. |
+| `literary` | Adds a role-aware editorial polish pass (`body` vs `blockquote` vs `verse`; skips `endnote`/`reference` by default) using an optional independent polish provider. |
 
-Within each stage, book rules and approved terms form a stable prefix, followed by the chapter summary and batch-specific text. Cache reuse depends on the provider. Anthropic reports cache reads and writes separately. `estimate` uses local reference rates. For an unpriced model, supply a local JSON rate file with `--pricing` to include its cost in estimates and run budgets.
-
-Inspect a DeepSeek draft and Anthropic polish route before running it. Provide `DEEPSEEK_API_KEY` and `TYPBOOK_POLISH_API_KEY` in the execution environment for a live run, then remove `--dry-run`.
+Preview a cross-provider run (DeepSeek draft + Anthropic native-cached polish) offline before spending a cent:
 
 ```sh
-typbook translate work/book.db --preset literary --provider openai --fast-model deepseek-chat --polish-provider anthropic --polish-model claude-sonnet-4-5 --max-cost-usd 5 --dry-run
+typbook translate work/book.db \
+  --preset literary \
+  --provider openai --fast-model deepseek-chat \
+  --polish-provider anthropic --polish-model claude-sonnet-4-5 \
+  --max-cost-usd 5 --dry-run
 ```
-
-`--polish-model` takes precedence over `--smart-model`. `--polish-base-url` also accepts a compatible gateway or local server. To resume, rerun the same command against the book database. `--chapters` and `--paragraphs` restrict the scope. A budget stops new dispatches once reached. In-flight requests still finish and can take the final cost over the threshold.
 
 ## Command reference
 
-| Command | When to use it | Example |
+| Command | Purpose | Example |
 | --- | --- | --- |
-| `parse` | Build the book IR from a text PDF, EPUB, DOCX or Markdown. | `typbook parse manuscript.md --db work/book.db` |
-| `ocr` | Recognize PDF pages. Resume saved work or export a transcript for review. | `typbook ocr scan.pdf --db work/scan.db --pages 1-5 --dry-run` |
-| `estimate` | Compare the three presets or inspect one offline budget. | `typbook estimate work/book.db --preset literary` |
-| `translate` | Draft or polish selected passages and resume from checkpoints. | `typbook translate work/book.db --chapters 1 --dry-run` |
-| `glossary` | Scan terms, approve or exchange CSV/JSON, detect drift and unify variants. | `typbook glossary consistency work/book.db` |
-| `memory` | Share approved terms and past translations between books in a named series. | `typbook memory push work/book.db --series sample --include-tm` |
-| `audit` | Locate untranslated text, altered note markers, missing numbers and terminology drift. | `typbook audit work/book.db --json-out work/audit.json` |
-| `render` | Export EPUB, PDF, Typst source or Markdown. | `typbook render work/book.db --format epub --colophon --output work/book.epub` |
-| `ui` | Open the local Swiss Editorial Web Workbench. | `typbook ui --workspace work --db work/book.db` |
-| `doctor` | Inspect Python packages, Typst, fonts, credential presence and SQLite health. | `typbook doctor --json` |
+| `parse` | Import PDF, EPUB, DOCX, or Markdown into SQLite IR | `typbook parse book.epub --db work/book.db` |
+| `ocr` | Checkpointed page OCR for scanned PDFs | `typbook ocr scan.pdf --db work/scan.db --pages 1-10 --dry-run` |
+| `estimate` | `$0` offline token & cost estimate across presets | `typbook estimate work/book.db --preset literary` |
+| `translate` | Resumable draft & polish with concurrency and USD fuse | `typbook translate work/book.db --chapters 1-3 --max-cost-usd 3` |
+| `glossary` | High-freq term clustering, CSV/JSON exchange, drift & unify | `typbook glossary consistency work/book.db` |
+| `memory` | Share glossaries & fuzzy translation memory across a series | `typbook memory push work/vol1.db --series history --include-tm` |
+| `audit` | Zero-AI QA & rule-scoped requeuing (`--requeue-code`) | `typbook audit work/book.db --json-out work/audit.json` |
+| `render` | Publish Typst PDF, EPUB 3, Typst source, or Markdown | `typbook render work/book.db --format epub --colophon` |
+| `ui` | Launch the local Swiss Editorial Web Workbench | `typbook ui --workspace work --db work/book.db` |
+| `doctor` | Check Python, deps, Typst, CJK fonts, credentials, and DBs | `typbook doctor` |
 
-Use `typbook chapters work/book.db` to find chapter numbers and global paragraph IDs. `typbook status work/book.db` shows translation progress and recorded usage. Each command has a `--help` page.
+Use `typbook chapters work/book.db` to view chapter ranges and paragraph IDs, and `typbook status work/book.db` to inspect progress and cache hit rates.
 
-## From proof to publication
+## Swiss Editorial Web Workbench
 
-1. **Review terms.** Run `glossary scan` before translation, edit the exported candidate list, then run `glossary import` with `--approve`. After drafting, `glossary consistency` shows terms whose translations vary across chapters. `glossary unify` locks a preferred translation and can replace named variants or requeue affected passages.
-2. **Reuse a series.** `memory push --include-tm` saves approved terms and eligible translations in a named series. Use `--series` on the next book to bring in matching language-pair terms. Add `--tm-reuse-exact` to reuse eligible exact matches with matching note markers. Preview the request count with `translate --dry-run`.
-3. **Proofread.** The workbench moves from import and estimates to glossary review and translation, then to side-by-side proofreading and export. Browse images, search across chapters, and save an edit with Ctrl+Enter or Cmd+Enter. A local Typst installation enables PDF page previews. Session keys entered in the workbench stay in process memory.
-4. **Select a layout.** `academic-a5` uses a compact scholarly page. `editorial-b5` uses a wider page and left-aligned chapter openings. `bilingual-spread` with `--mode bilingual` places source and translation side by side, stacking them on narrow EPUB screens. Select a separate `--cover-style` of `classic`, `swiss` or `illustrated`. Supply local artwork with `--cover-image` for the illustrated cover.
+```sh
+typbook ui --workspace work --db work/book.db
+```
+
+1. **01 Ingest & Budget** — Upload or pick PDF/EPUB/DOCX/Markdown, auto-skip front/back matter, inspect preserved figures/tables, and compare offline budgets.
+2. **02 Translate & Terms** — Scan high-frequency terms, import/export CSV/JSON, attach shared series glossaries, configure independent polish slots, and stream live SSE job telemetry (`W1..Wn` channels, cache hit rate, USD spent).
+3. **03 Proof & Publish** — Filter zero-AI audit alerts and cross-chapter term splits, search across chapters, edit side-by-side with `Ctrl+Enter` / `Cmd+Enter` (save & next) and `Alt+↑/↓`, preview real Typst PDF pages, and download PDF / EPUB 3 / Typst / Markdown.
+
+API keys entered in the settings drawer stay strictly in process memory and are never written to disk. See [SECURITY.md](SECURITY.md) for the full local security model.
+
+## Publication themes and covers
+
+| Theme (`--theme`) | Style |
+| --- | --- |
+| `academic-a5` *(default)* | Compact A5 scholarly monograph with classic centered chapter openers and three-line tables. |
+| `editorial-b5` | Spacious B5 humanities layout with left-aligned chapter openings and generous margins for figures/tables. |
+| `bilingual-spread` | Side-by-side two-column bilingual layout (`--mode bilingual`) in B5 PDF and wide EPUB screens, stacking cleanly on mobile readers. |
+
+Pair any theme with `--cover-style classic | swiss | illustrated` (`--cover-image`, `--subtitle`, `--translator`, `--series-name`) plus `--toc`, `--recto` (odd-page chapter starts), `--latin-font`, and `--colophon`:
 
 ```sh
 typbook render work/book.db --format epub --theme bilingual-spread --mode bilingual --cover-style swiss --colophon --output work/parallel.epub
-typbook render work/book.db --format typst --theme editorial-b5 --toc --output work/book.typ
-typbook render work/book.db --format markdown --mode bilingual --output work/proof.md
+typbook render work/book.db --format pdf --theme academic-a5 --font-path fonts --toc --recto --colophon --output work/book.pdf
 ```
 
-EPUB embeds images, navigation and linked notes. Typst source ships with a companion template and any referenced assets. PDF export invokes a local Typst executable and checks fonts. Use `--typst` to select the executable and repeat `--font-path` to add font directories. Run `typbook doctor` from the book workspace to inspect your setup.
+## Contributing, security, and license
 
-## Development and license
-
-```sh
-uv sync --offline --dev --extra ui
-uv lock --offline --check
-uv run --offline ruff check src tests
-uv run --offline pytest -q
-uv build --offline
-```
-
-The test suite checks module boundaries and line counts, EPUB package structure and internal references. CI builds the source archive and wheel on Linux, Windows and macOS and checks that the SQL schema, Typst template and workbench assets are packaged. See the [release history](CHANGELOG.md) and [MIT license](LICENSE).
+- Read [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, coding standards, and the `<= 340`-line / AST layer gates.
+- Read [SECURITY.md](SECURITY.md) for the local workbench security model and vulnerability reporting.
+- See [CHANGELOG.md](CHANGELOG.md) for the full `v0.1.0` – `v1.0.0` release history.
+- Released under the [MIT License](LICENSE).

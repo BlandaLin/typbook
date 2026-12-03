@@ -1,0 +1,26 @@
+name: Feature Request
+description: Propose a cross-book capability, layout theme, provider, or workflow improvement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Workflow Gap
+      description: What scholarly translation or publishing workflow is currently difficult or missing?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the ideal CLI flag, Web Workbench UI, or rendering behavior. Keep it general across books and lean on dependencies.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Optional workarounds or design trade-offs you considered.
+    validations:
+      required: false
