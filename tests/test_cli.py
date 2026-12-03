@@ -69,8 +69,12 @@ def test_chapters_show_global_paragraph_ids_including_dividers(repo, book, db_pa
     result = runner.invoke(app, ["chapters", str(db_path)])
     assert result.exit_code == 0, result.output
     assert "Para IDs" in result.output
-    rows = [line.split("│")[1:-1] for line in result.output.splitlines() if line.startswith("│")]
-    _, empty, first, second = [[cell.strip() for cell in row] for row in rows]
+    rows = [
+        [cell.strip() for cell in line.split("│")[1:-1]]
+        for line in result.output.splitlines()
+        if line.startswith("│")
+    ]
+    empty, first, second = [row for row in rows if row[0] != "#"]
     assert [row[4] for row in (empty, first, second)] == ["-", "1–3", "4–4"]
     assert first[6] == "2"
 

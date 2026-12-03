@@ -1,4 +1,12 @@
+import os
+
 import pytest
+
+# Keep Rich/Typer CLI output free of ANSI escapes in CI runners (e.g. GitHub Actions).
+os.environ.setdefault("_TYPER_FORCE_DISABLE_TERMINAL", "1")
+os.environ.setdefault("NO_COLOR", "1")
+for _color_var in ("FORCE_COLOR", "PY_COLORS", "CLICOLOR_FORCE"):
+    os.environ.pop(_color_var, None)
 
 from typbook.domain.models import BookProfile, BookRecord, ChapterRecord, ParagraphRecord
 from typbook.storage.db import connect, init_db
